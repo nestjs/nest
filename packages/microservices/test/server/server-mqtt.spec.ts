@@ -634,6 +634,42 @@ describe('ServerMqtt', () => {
         expect(callMap.get('alerts/critical')).toEqual({ qos: 2 });
       });
     });
+    describe('under MQTT 5', () => {
+      let connectListener: (connack?: any) => void;
+
+      beforeEach(() => {
+        server = new ServerMqtt({ protocolVersion: 5 });
+        untypedServer = server as any;
+        mqttClient.once = vi.fn((_event, listener) => {
+          connectListener = listener;
+        });
+        untypedServer.messageHandlers = objectToMap({
+          'sensors/+/temp': Object.assign(vi.fn(), { isEventHandler: true }),
+          'sensors/#': Object.assign(vi.fn(), {
+            isEventHandler: true,
+            extras: { qos: 1 },
+          }),
+        });
+      });
+      it('should give each subscription an identifier', () => {
+        server.bindEvents(mqttClient);
+        connectListener({ properties: {} });
+        expect(subscribeSpy.mock.calls).toEqual([
+          ['sensors/+/temp', { properties: { subscriptionIdentifier: 1 } }],
+          ['sensors/#', { qos: 1, properties: { subscriptionIdentifier: 2 } }],
+        ]);
+      });
+      it('should not send identifiers to a broker that does not support them', () => {
+        server.bindEvents(mqttClient);
+        connectListener({
+          properties: { subscriptionIdentifiersAvailable: false },
+        });
+        expect(subscribeSpy.mock.calls).toEqual([
+          ['sensors/+/temp', undefined],
+          ['sensors/#', { qos: 1 }],
+        ]);
+      });
+    });
   });
   describe('getMessageHandler', () => {
     it(`should return function`, () => {
@@ -697,6 +733,160 @@ describe('ServerMqtt', () => {
         null,
       );
       expect(handleEventSpy).toHaveBeenCalled();
+    });
+    describe('with MQTT 5 subscription identifiers', () => {
+      let exact: ReturnType<typeof vi.fn>;
+      let plus: ReturnType<typeof vi.fn>;
+      let hash: ReturnType<typeof vi.fn>;
+
+      beforeEach(() => {
+        server = new ServerMqtt({ protocolVersion: 5 });
+        untypedServer = server as any;
+        exact = vi.fn().mockResolvedValue(undefined);
+        plus = vi.fn().mockResolvedValue(undefined);
+        hash = vi.fn().mockResolvedValue(undefined);
+        server.addHandler('sensors/1/temp', exact, true);
+        server.addHandler('sensors/+/temp', plus, true);
+        server.addHandler('sensors/#', hash, true);
+        let connectListener: (connack?: any) => void = () => {};
+        server.bindEvents({
+          on: vi.fn(),
+          subscribe: vi.fn(),
+          once: vi.fn((_event, listener) => (connectListener = listener)),
+        } as any);
+        connectListener({});
+      });
+      const deliver = (subscriptionIdentifier: number | number[]) =>
+        server.handleMessage(
+          'sensors/1/temp',
+          Buffer.from(JSON.stringify({ data })),
+          null as any,
+          { properties: { subscriptionIdentifier } },
+        );
+
+      it('should run the handler of the subscription each copy was delivered for', async () => {
+        // A broker such as mosquitto sends one copy per matching subscription
+        await deliver(1);
+        await deliver(2);
+        await deliver(3);
+
+        expect(exact).toHaveBeenCalledOnce();
+        expect(plus).toHaveBeenCalledOnce();
+        expect(hash).toHaveBeenCalledOnce();
+      });
+      it('should run every handler a single copy was delivered for', async () => {
+        await deliver([2, 3]);
+
+        expect(exact).not.toHaveBeenCalled();
+        expect(plus).toHaveBeenCalledOnce();
+        expect(hash).toHaveBeenCalledOnce();
+      });
+      it('should ignore an identifier whose filter does not match the topic', async () => {
+        // A persistent session can still hold an identifier of a filter that
+        // was removed, which now stands for another one
+        await server.handleMessage(
+          'sensors/2/humidity',
+          Buffer.from(JSON.stringify({ data })),
+          null as any,
+          { properties: { subscriptionIdentifier: 1 } },
+        );
+
+        expect(exact).not.toHaveBeenCalled();
+      });
+      it('should only answer a request with the message handler', async () => {
+        const sum = vi.fn().mockResolvedValue(3);
+        const event = vi.fn().mockResolvedValue(undefined);
+        server = new ServerMqtt({ protocolVersion: 5 });
+        server.addHandler('rpc/sum', sum, false);
+        server.addHandler('rpc/+', event, true);
+        let connectListener: (connack?: any) => void = () => {};
+        server.bindEvents({
+          on: vi.fn(),
+          subscribe: vi.fn(),
+          once: vi.fn((_event, listener) => (connectListener = listener)),
+        } as any);
+        connectListener({});
+        const publish = vi.fn();
+        vi.spyOn(server, 'getPublisher').mockReturnValue(publish);
+        const request = (subscriptionIdentifier: number) =>
+          server.handleMessage(
+            'rpc/sum',
+            Buffer.from(JSON.stringify({ id, pattern: 'rpc/sum', data })),
+            null as any,
+            { properties: { subscriptionIdentifier } },
+          );
+
+        await request(1);
+        await request(2);
+
+        await new Promise(resolve => setImmediate(resolve));
+        expect(sum).toHaveBeenCalledOnce();
+        expect(event).toHaveBeenCalledOnce();
+        expect(publish).toHaveBeenCalledOnce();
+      });
+      describe('when message handlers overlap', () => {
+        let exactSum: ReturnType<typeof vi.fn>;
+        let anySum: ReturnType<typeof vi.fn>;
+        let publish: ReturnType<typeof vi.fn>;
+        const setUp = (patterns: string[]) => {
+          exactSum = vi.fn().mockResolvedValue(3);
+          anySum = vi.fn().mockResolvedValue(99);
+          server = new ServerMqtt({ protocolVersion: 5 });
+          patterns.forEach((pattern, index) =>
+            server.addHandler(pattern, index === 0 ? exactSum : anySum, false),
+          );
+          let connectListener: (connack?: any) => void = () => {};
+          server.bindEvents({
+            on: vi.fn(),
+            subscribe: vi.fn(),
+            once: vi.fn((_event, listener) => (connectListener = listener)),
+          } as any);
+          connectListener({});
+          publish = vi.fn();
+          vi.spyOn(server, 'getPublisher').mockReturnValue(publish);
+        };
+        const request = (subscriptionIdentifier: number | number[]) =>
+          server.handleMessage(
+            'rpc/sum',
+            Buffer.from(JSON.stringify({ id, pattern: 'rpc/sum', data })),
+            null as any,
+            { properties: { subscriptionIdentifier } },
+          );
+
+        it('should answer a request once, with the exact message handler', async () => {
+          setUp(['rpc/sum', 'rpc/+']);
+
+          await request(2);
+          await request(1);
+
+          await new Promise(resolve => setImmediate(resolve));
+          expect(exactSum).toHaveBeenCalledOnce();
+          expect(anySum).not.toHaveBeenCalled();
+          expect(publish).toHaveBeenCalledOnce();
+          expect(publish.mock.calls[0][0]).toMatchObject({ response: 3 });
+        });
+        it('should answer a single copy for both subscriptions once', async () => {
+          setUp(['rpc/sum', 'rpc/+']);
+
+          await request([1, 2]);
+
+          await new Promise(resolve => setImmediate(resolve));
+          expect(anySum).not.toHaveBeenCalled();
+          expect(publish).toHaveBeenCalledOnce();
+          expect(publish.mock.calls[0][0]).toMatchObject({ response: 3 });
+        });
+        it('should answer a request once when only wildcard handlers match', async () => {
+          setUp(['rpc/+', 'rpc/#']);
+
+          await request(1);
+          await request(2);
+
+          await new Promise(resolve => setImmediate(resolve));
+          expect(exactSum).toHaveBeenCalledOnce();
+          expect(anySum).not.toHaveBeenCalled();
+          expect(publish).toHaveBeenCalledOnce();
+        });
+      });
     });
     it('should dispatch empty topic levels to a wildcard event handler', async () => {
       const handler = vi.fn().mockResolvedValue(undefined);

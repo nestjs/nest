@@ -53,6 +53,11 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     event: keyof MqttEvents;
     callback: MqttEvents[keyof MqttEvents];
   }> = [];
+  /**
+   * The pattern each subscription was made for, by its MQTT 5 subscription
+   * identifier.
+   */
+  protected readonly patternsBySubscriptionId = new Map<number, string>();
 
   constructor(private readonly options: Required<MqttOptions>['options']) {
     super();
@@ -117,8 +122,30 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   public bindEvents(mqttClient: MqttClient) {
     mqttClient.on('message', this.getMessageHandler(mqttClient).bind(this));
 
+    this.patternsBySubscriptionId.clear();
+    if (this.options?.protocolVersion !== 5) {
+      return this.subscribeToPatterns(mqttClient, false);
+    }
+    // A broker delivers a message once for every subscription it matches, or
+    // once for all of them, with only its topic. Under MQTT 5 each
+    // subscription is given an identifier, which the broker sends back with
+    // the message, so that every handler whose filter matched runs, once.
+    // Only once the CONNACK tells that the broker supports them: some (e.g.
+    // AWS IoT Core) disconnect a client that sends one.
+    mqttClient.once(MqttEventsMap.CONNECT, (connack?: Record<string, any>) =>
+      this.subscribeToPatterns(
+        mqttClient,
+        connack?.properties?.subscriptionIdentifiersAvailable !== false,
+      ),
+    );
+  }
+
+  private subscribeToPatterns(
+    mqttClient: MqttClient,
+    useSubscriptionIds: boolean,
+  ) {
     const registeredPatterns = [...this.messageHandlers.keys()];
-    registeredPatterns.forEach(pattern => {
+    registeredPatterns.forEach((pattern, index) => {
       const handler = this.messageHandlers.get(pattern)!;
       const { extras } = handler;
 
@@ -126,10 +153,22 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
         this.options,
         'subscribeOptions',
       );
-      const subscribeOptions =
+      let subscribeOptions =
         extras?.qos !== undefined
           ? { ...globalSubscribeOptions, qos: extras.qos }
           : globalSubscribeOptions;
+
+      if (useSubscriptionIds) {
+        const subscriptionIdentifier = index + 1;
+        this.patternsBySubscriptionId.set(subscriptionIdentifier, pattern);
+        const { properties } = (subscribeOptions ?? {}) as {
+          properties?: Record<string, unknown>;
+        };
+        subscribeOptions = {
+          ...subscribeOptions,
+          properties: { ...properties, subscriptionIdentifier },
+        } as typeof subscribeOptions;
+      }
 
       mqttClient.subscribe(
         this.getSubscriptionTopic(pattern, handler),
@@ -222,8 +261,59 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     }
     const packet = await this.deserializer.deserialize(rawPacket, { channel });
     const mqttContext = new MqttContext([channel, originalPacket!]);
+    const subscribedPatterns = this.getSubscribedPatterns(
+      channel,
+      originalPacket,
+    );
+    if (subscribedPatterns) {
+      await Promise.all(
+        subscribedPatterns.map(pattern =>
+          this.handlePacket(channel, pattern, packet, pub, mqttContext, true),
+        ),
+      );
+      return;
+    }
+    return this.handlePacket(channel, channel, packet, pub, mqttContext);
+  }
+
+  /**
+   * The patterns of the subscriptions a message was delivered for, from the
+   * subscription identifiers the broker sent with it, if any.
+   */
+  private getSubscribedPatterns(
+    channel: string,
+    originalPacket?: Record<string, any>,
+  ): string[] | undefined {
+    const ids = originalPacket?.properties?.subscriptionIdentifier;
+    if (isUndefined(ids) || this.patternsBySubscriptionId.size === 0) {
+      return undefined;
+    }
+    const patterns = ([] as number[])
+      .concat(ids)
+      .map(id => this.patternsBySubscriptionId.get(id))
+      // A persistent session can keep an identifier of a filter that is gone,
+      // now numbered for another one, so check that the filter is the topic's.
+      .filter(
+        (pattern): pattern is string =>
+          !isUndefined(pattern) &&
+          this.matchMqttPattern(
+            this.removeHandlerKeySharedPrefix(pattern),
+            channel,
+          ),
+      );
+    return patterns.length > 0 ? [...new Set(patterns)] : undefined;
+  }
+
+  private async handlePacket(
+    channel: string,
+    pattern: string,
+    packet: ReadPacket,
+    pub: MqttClient,
+    mqttContext: MqttContext,
+    isSubscriptionPattern = false,
+  ): Promise<any> {
     if (isUndefined((packet as IncomingRequest).id)) {
-      return this.handleEvent(channel, packet, mqttContext);
+      return this.handleEvent(pattern, packet, mqttContext);
     }
     this.assertValidPacketId((packet as IncomingRequest).id);
     const publish = this.getPublisher(
@@ -231,7 +321,7 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
       mqttContext,
       (packet as IncomingRequest).id,
     );
-    const handler = this.getHandlerByPattern(channel);
+    const handler = this.getHandlerByPattern(pattern);
 
     if (!handler) {
       const status = 'error';
@@ -241,6 +331,24 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
         err: NO_MESSAGE_HANDLER,
       };
       return publish(noHandlerPacket);
+    }
+    if (
+      isSubscriptionPattern &&
+      !handler.isEventHandler &&
+      handler !== this.getAnsweringMessageHandler(channel)
+    ) {
+      // The broker delivers the request for every message handler whose
+      // filter matches its topic, and a single one answers it
+      return;
+    }
+    if (
+      isSubscriptionPattern &&
+      handler.isEventHandler &&
+      this.isAnsweredByMessageHandler(channel)
+    ) {
+      // The broker delivers the request for the message handler's
+      // subscription as well, and that handler answers it
+      return this.handleEvent(pattern, packet, mqttContext);
     }
     this.warnIfEventHandlerReplies(handler, channel);
     return this.handleRequest(
@@ -269,6 +377,34 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
         );
       })
     );
+  }
+
+  /**
+   * Whether a message handler's filter matches the topic a request was
+   * published to.
+   */
+  private isAnsweredByMessageHandler(topic: string) {
+    return !!this.getAnsweringMessageHandler(topic);
+  }
+
+  /**
+   * The message handler that answers a request published to a topic: the one
+   * subscribed to the topic itself, or else the first whose filter matches it.
+   */
+  private getAnsweringMessageHandler(topic: string) {
+    const exactHandler = this.messageHandlers.get(topic);
+    if (exactHandler && !exactHandler.isEventHandler) {
+      return exactHandler;
+    }
+    for (const [pattern, handler] of this.messageHandlers) {
+      if (
+        !handler.isEventHandler &&
+        this.matchMqttPattern(this.removeHandlerKeySharedPrefix(pattern), topic)
+      ) {
+        return handler;
+      }
+    }
+    return undefined;
   }
 
   public getPublisher(
