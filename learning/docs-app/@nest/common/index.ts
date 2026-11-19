@@ -6,8 +6,11 @@ export * from './services/logger.service.js';
 export type {
   DynamicModule,
   HttpRedirectResponse,
+  InjectionToken,
   ModuleMetadata,
+  Provider,
   RouteConflictPolicy,
   RouteConflictPolicyLevel,
   RouteResolutionStrategy,
+  ValueProvider,
 } from './interfaces/index.js';

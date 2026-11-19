@@ -11,3 +11,4 @@ export const HEADERS_METADATA = '__headers__';
 // 路由执行阶段会读取这个重定向配置。
 export const REDIRECT_METADATA = '__redirect__';
 export const GLOBAL_MODULE_METADATA = '__module:global__';
+export const SELF_DECLARED_DEPS_METADATA = 'self:paramtypes';

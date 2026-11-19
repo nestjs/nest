@@ -2,13 +2,6 @@ import { Controller, Get, Injectable, Module, type DynamicModule } from '@nestjs
 import { NestFactory } from '@nestjs/core';
 import request from 'supertest';
 
-// 当前先在测试中描述动态模块对象的最小形状。
-type DynamicModuleFixture = {
-  module: Function;
-  providers: Function[];
-  exports: Function[];
-};
-
 // 静态声明的 Provider；动态模块处理时不能丢掉它。
 @Injectable()
 class StaticFlagsService {
