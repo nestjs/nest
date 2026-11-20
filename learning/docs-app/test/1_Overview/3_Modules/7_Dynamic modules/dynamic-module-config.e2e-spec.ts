@@ -128,6 +128,37 @@ class BetaFlagsModule {}
 })
 class RepeatedForRootAppModule {}
 
+//-------------------------------------DynamicReExportAppModule---------------------------------------
+
+// CoreModule 配置一次动态模块，并通过模块类重新导出。
+@Module({
+  imports: [FeatureFlagsModule.forRoot(configuredFlags)],
+  exports: [FeatureFlagsModule],
+})
+class DynamicCoreModule {}
+
+@Controller('dynamic-re-export')
+class DynamicReExportController {
+  constructor(private readonly featureFlagsService: FeatureFlagsService) {}
+
+  @Get()
+  getFlags(): FeatureFlags {
+    return this.featureFlagsService.getFlags();
+  }
+}
+
+// 消费者只导入 CoreModule，不直接导入 FeatureFlagsModule。
+@Module({
+  imports: [DynamicCoreModule],
+  controllers: [DynamicReExportController],
+})
+class DynamicReExportConsumerModule {}
+
+@Module({
+  imports: [DynamicReExportConsumerModule],
+})
+class DynamicReExportAppModule {}
+
 describe('Dynamic module configuration', () => {
   it('injects forRoot options through a useValue token', async () => {
     const app = await NestFactory.create(AppModule);
@@ -166,6 +197,18 @@ describe('Dynamic module configuration', () => {
 
       await request(server).get('/alpha-feature-flags').expect(200).expect({ alpha: true });
       await request(server).get('/beta-feature-flags').expect(200).expect({ beta: true });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('shares dynamic module configuration through a re-exported module', async () => {
+    const app = await NestFactory.create(DynamicReExportAppModule);
+
+    try {
+      await app.init();
+
+      await request(app.getHttpServer()).get('/dynamic-re-export').expect(200).expect({ beta: true, legacy: false });
     } finally {
       await app.close();
     }
