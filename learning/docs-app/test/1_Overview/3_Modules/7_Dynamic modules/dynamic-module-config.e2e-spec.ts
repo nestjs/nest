@@ -10,6 +10,8 @@ const configuredFlags: FeatureFlags = {
   legacy: false,
 };
 
+//-------------------------------FeatureFlagsModule---------------------------------
+
 @Injectable()
 class FeatureFlagsService {
   constructor(@Inject(FEATURE_FLAGS) private readonly flags: FeatureFlags) {}
@@ -32,6 +34,8 @@ class FeatureFlagsModule {
   }
 }
 
+//-------------------------------AppModule---------------------------------
+
 @Controller('feature-flags')
 class AppController {
   constructor(private readonly featureFlagsService: FeatureFlagsService) {}
@@ -48,6 +52,8 @@ class AppController {
 })
 class AppModule {}
 
+//-------------------------------IsolatedAppModule---------------------------------
+
 // 这个模块没有 imports FeatureFlagsModule，所以不应看到它导出的 FeatureFlagsService。
 @Controller('isolated-feature-flags')
 class IsolatedController {
@@ -63,6 +69,24 @@ class IsolatedModule {}
   imports: [IsolatedModule],
 })
 class IsolatedAppModule {}
+
+//-------------------------------IsolatedTokenAppModule---------------------------------
+
+// 这个 Provider 所属模块没有导入 FeatureFlagsModule，因此看不到其配置 token。
+@Injectable()
+class IsolatedTokenService {
+  constructor(@Inject(FEATURE_FLAGS) private readonly flags: FeatureFlags) {}
+}
+
+@Module({
+  providers: [IsolatedTokenService],
+})
+class IsolatedTokenModule {}
+
+@Module({
+  imports: [IsolatedTokenModule],
+})
+class IsolatedTokenAppModule {}
 
 describe('Dynamic module configuration', () => {
   it('injects forRoot options through a useValue token', async () => {
@@ -84,5 +108,11 @@ describe('Dynamic module configuration', () => {
         await app.init();
       })(),
     ).rejects.toThrow();
+  });
+
+  it('does not expose FEATURE_FLAGS to a module that does not import it', async () => {
+    await expect(NestFactory.create(IsolatedTokenAppModule)).rejects.toThrow(
+      'IsolatedTokenService 依赖的 FEATURE_FLAGS 未在 IsolatedTokenModule 的 providers 中注册',
+    );
   });
 });
