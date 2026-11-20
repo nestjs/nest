@@ -30,7 +30,8 @@ type ModuleReference = Function | DynamicModule;
 // 每个模块保存自己的 Provider Map，以及显式和全局绑定得到的导入模块。
 type ModuleContext = {
   moduleType: Function;
-  importedModuleTypes: Function[];
+  moduleReference: ModuleReference;
+  importedModuleReferences: ModuleReference[];
   controllerTypes: Function[];
   providerTypes: Provider[];
   exportTypes: Function[];
@@ -320,25 +321,22 @@ function readModuleImports(moduleType: Function): ModuleReference[] {
 
 function collectModuleContexts(rootModuleType: Function): ModuleContext[] {
   const moduleContexts: ModuleContext[] = [];
-  const visitedModuleTypes = new Set<Function>();
+  const visitedModuleReferences = new Set<ModuleReference>();
 
   const visit = (moduleReference: ModuleReference): void => {
-    // 动态模块对象指向它实际代表的 Module 类。
-    const dynamicMetadata = typeof moduleReference === 'function' ? undefined : moduleReference;
-    const moduleType = getModuleType(moduleReference);
-
-    if (visitedModuleTypes.has(moduleType)) {
+    if (visitedModuleReferences.has(moduleReference)) {
       return;
     }
-    visitedModuleTypes.add(moduleType);
+    visitedModuleReferences.add(moduleReference);
 
+    const dynamicMetadata = typeof moduleReference === 'function' ? undefined : moduleReference;
+    const moduleType = getModuleType(moduleReference);
     const importedModuleReferences = [...readModuleImports(moduleType)];
-    const importedModuleTypes = importedModuleReferences.map(getModuleType);
 
-    // // 合并 Module 类上的静态元数据与动态模块对象中的类元数据。
     moduleContexts.push({
       moduleType,
-      importedModuleTypes,
+      moduleReference,
+      importedModuleReferences,
       controllerTypes: mergeClassMetadata(moduleType, 'controllers', dynamicMetadata),
       providerTypes: mergeProviderMetadata(moduleType, dynamicMetadata),
       exportTypes: mergeClassMetadata(moduleType, 'exports', dynamicMetadata),
@@ -353,19 +351,21 @@ function collectModuleContexts(rootModuleType: Function): ModuleContext[] {
 
   visit(rootModuleType);
 
-  // 先收集完显式 imports，才能知道本应用中有哪些全局模块。
   const globalModuleTypes = moduleContexts
     .filter((context) => Reflect.getMetadata(GLOBAL_MODULE_METADATA, context.moduleType) === true)
     .map((context) => context.moduleType);
 
   for (const context of moduleContexts) {
     for (const globalModuleType of globalModuleTypes) {
-      // 全局模块不把自己加入自己的 imports；已有的显式导入也不重复添加。
-      if (context.moduleType === globalModuleType || context.importedModuleTypes.includes(globalModuleType)) {
+      const alreadyImported = context.importedModuleReferences.some(
+        (reference) => getModuleType(reference) === globalModuleType,
+      );
+
+      if (context.moduleType === globalModuleType || alreadyImported) {
         continue;
       }
 
-      context.importedModuleTypes.push(globalModuleType);
+      context.importedModuleReferences.push(globalModuleType);
     }
   }
 
@@ -377,7 +377,6 @@ function resolveProvider(
   providerType: Function,
   moduleContexts: ModuleContext[],
 ): object | undefined {
-  // 先查当前模块自己的 Provider。
   if (context.providers.has(providerType)) {
     const localProvider = context.providers.get(providerType);
     if (typeof localProvider === 'object' && localProvider !== null) {
@@ -386,11 +385,8 @@ function resolveProvider(
     throw new Error(`${context.moduleType.name} 的 ${providerType.name} Provider 实例不是对象`);
   }
 
-  // 本地没有时，只沿当前模块直接导入的模块查找。
-  const importedModuleTypes = context.importedModuleTypes;
-
-  for (const importedModuleType of importedModuleTypes) {
-    const importedContext = moduleContexts.find((candidate) => candidate.moduleType === importedModuleType);
+  for (const importedModuleReference of context.importedModuleReferences) {
+    const importedContext = moduleContexts.find((candidate) => candidate.moduleReference === importedModuleReference);
 
     if (importedContext === undefined) {
       throw new Error(`${context.moduleType.name} 导入的模块上下文未能收集`);
@@ -409,15 +405,13 @@ function findExportedProvider(
   moduleContext: ModuleContext,
   providerType: Function,
   moduleContexts: ModuleContext[],
-  visitedModuleTypes: Set<Function> = new Set<Function>(),
+  visitedModuleReferences: Set<ModuleReference> = new Set<ModuleReference>(),
 ): object | undefined {
-  // 防止再导出关系形成循环。
-  if (visitedModuleTypes.has(moduleContext.moduleType)) {
+  if (visitedModuleReferences.has(moduleContext.moduleReference)) {
     return undefined;
   }
-  visitedModuleTypes.add(moduleContext.moduleType);
+  visitedModuleReferences.add(moduleContext.moduleReference);
 
-  // 当前模块直接导出目标 Provider 时，返回它已有的实例。
   if (moduleContext.exportTypes.includes(providerType)) {
     if (!moduleContext.providers.has(providerType)) {
       throw new Error(`${moduleContext.moduleType.name} 导出了 ${providerType.name}，但没有对应的 Provider 实例`);
@@ -431,20 +425,22 @@ function findExportedProvider(
     return exportedProvider;
   }
 
-  // 只允许沿当前模块明确再导出的 imported module 继续查找。
-  const importedModuleTypes = moduleContext.importedModuleTypes;
-
-  for (const importedModuleType of importedModuleTypes) {
-    if (!moduleContext.exportTypes.includes(importedModuleType)) {
+  for (const importedModuleReference of moduleContext.importedModuleReferences) {
+    if (!moduleContext.exportTypes.includes(getModuleType(importedModuleReference))) {
       continue;
     }
 
-    const importedContext = moduleContexts.find((candidate) => candidate.moduleType === importedModuleType);
+    const importedContext = moduleContexts.find((candidate) => candidate.moduleReference === importedModuleReference);
     if (importedContext === undefined) {
       throw new Error(`${moduleContext.moduleType.name} 再导出的模块上下文未能收集`);
     }
 
-    const exportedProvider = findExportedProvider(importedContext, providerType, moduleContexts, visitedModuleTypes);
+    const exportedProvider = findExportedProvider(
+      importedContext,
+      providerType,
+      moduleContexts,
+      visitedModuleReferences,
+    );
     if (exportedProvider !== undefined) {
       return exportedProvider;
     }

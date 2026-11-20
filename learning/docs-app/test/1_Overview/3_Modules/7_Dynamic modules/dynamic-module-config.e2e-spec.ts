@@ -88,6 +88,46 @@ class IsolatedTokenModule {}
 })
 class IsolatedTokenAppModule {}
 
+//----------------------------RepeatedForRootAppModule-----------------------------------
+
+// 两个消费者模块分别配置 FeatureFlagsModule，预期各自保留自己的配置。
+@Controller('alpha-feature-flags')
+class AlphaFlagsController {
+  constructor(private readonly featureFlagsService: FeatureFlagsService) {}
+
+  @Get()
+  getFlags(): FeatureFlags {
+    return this.featureFlagsService.getFlags();
+  }
+}
+
+@Module({
+  imports: [FeatureFlagsModule.forRoot({ alpha: true })],
+  controllers: [AlphaFlagsController],
+})
+class AlphaFlagsModule {}
+
+@Controller('beta-feature-flags')
+class BetaFlagsController {
+  constructor(private readonly featureFlagsService: FeatureFlagsService) {}
+
+  @Get()
+  getFlags(): FeatureFlags {
+    return this.featureFlagsService.getFlags();
+  }
+}
+
+@Module({
+  imports: [FeatureFlagsModule.forRoot({ beta: true })],
+  controllers: [BetaFlagsController],
+})
+class BetaFlagsModule {}
+
+@Module({
+  imports: [AlphaFlagsModule, BetaFlagsModule],
+})
+class RepeatedForRootAppModule {}
+
 describe('Dynamic module configuration', () => {
   it('injects forRoot options through a useValue token', async () => {
     const app = await NestFactory.create(AppModule);
@@ -114,5 +154,20 @@ describe('Dynamic module configuration', () => {
     await expect(NestFactory.create(IsolatedTokenAppModule)).rejects.toThrow(
       'IsolatedTokenService 依赖的 FEATURE_FLAGS 未在 IsolatedTokenModule 的 providers 中注册',
     );
+  });
+
+  it('creates independent configurations when forRoot is called in separate modules', async () => {
+    const app = await NestFactory.create(RepeatedForRootAppModule);
+
+    try {
+      await app.init();
+
+      const server = app.getHttpServer();
+
+      await request(server).get('/alpha-feature-flags').expect(200).expect({ alpha: true });
+      await request(server).get('/beta-feature-flags').expect(200).expect({ beta: true });
+    } finally {
+      await app.close();
+    }
   });
 });
