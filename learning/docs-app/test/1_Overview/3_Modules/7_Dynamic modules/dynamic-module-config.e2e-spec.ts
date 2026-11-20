@@ -48,6 +48,22 @@ class AppController {
 })
 class AppModule {}
 
+// 这个模块没有 imports FeatureFlagsModule，所以不应看到它导出的 FeatureFlagsService。
+@Controller('isolated-feature-flags')
+class IsolatedController {
+  constructor(private readonly featureFlagsService: FeatureFlagsService) {}
+}
+
+@Module({
+  controllers: [IsolatedController],
+})
+class IsolatedModule {}
+
+@Module({
+  imports: [IsolatedModule],
+})
+class IsolatedAppModule {}
+
 describe('Dynamic module configuration', () => {
   it('injects forRoot options through a useValue token', async () => {
     const app = await NestFactory.create(AppModule);
@@ -59,5 +75,14 @@ describe('Dynamic module configuration', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('does not expose FeatureFlagsService to a module that does not import it', async () => {
+    await expect(
+      (async () => {
+        const app = await NestFactory.create(IsolatedAppModule);
+        await app.init();
+      })(),
+    ).rejects.toThrow();
   });
 });
