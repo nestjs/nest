@@ -65,26 +65,34 @@ export class NestFactory {
       }
     }
 
-    // 值都登记好后，再读取类 Provider 的构造参数并创建实例。
+    // 依赖尚未创建的 Provider 暂缓到下一轮，避免创建结果依赖 providers 数组顺序。
     for (const context of moduleContexts) {
-      for (const providerDefinition of context.providerTypes) {
-        if (typeof providerDefinition !== 'function') {
-          continue;
-        }
+      const unresolvedProviderDefinitions = context.providerTypes.filter(
+        (providerDefinition): providerDefinition is Function => typeof providerDefinition === 'function',
+      );
 
-        const dependencies = readProviderConstructorDependencies(providerDefinition);
-        const argumentsForProvider = dependencies.map((dependency) => {
-          if (!context.providers.has(dependency)) {
-            const dependencyName = typeof dependency === 'function' ? dependency.name : String(dependency);
-            throw new Error(
-              `${providerDefinition.name} 依赖的 ${dependencyName} 未在 ${context.moduleType.name} 的 providers 中注册`,
-            );
+      while (unresolvedProviderDefinitions.length > 0) {
+        let resolvedInThisPass = false;
+
+        for (let index = 0; index < unresolvedProviderDefinitions.length;) {
+          const providerDefinition = unresolvedProviderDefinitions[index];
+          const dependencies = readProviderConstructorDependencies(providerDefinition);
+          const allDependenciesResolved = dependencies.every((dependency) => context.providers.has(dependency));
+
+          if (!allDependenciesResolved) {
+            index += 1;
+            continue;
           }
 
-          return context.providers.get(dependency);
-        });
+          const argumentsForProvider = dependencies.map((dependency) => context.providers.get(dependency));
+          context.providers.set(providerDefinition, Reflect.construct(providerDefinition, argumentsForProvider));
+          unresolvedProviderDefinitions.splice(index, 1);
+          resolvedInThisPass = true;
+        }
 
-        context.providers.set(providerDefinition, Reflect.construct(providerDefinition, argumentsForProvider));
+        if (resolvedInThisPass) {
+          continue;
+        }
       }
     }
 
