@@ -332,7 +332,8 @@ function collectModuleContexts(rootModuleType: Function): ModuleContext[] {
 
     const dynamicMetadata = typeof moduleReference === 'function' ? undefined : moduleReference;
     const moduleType = getModuleType(moduleReference);
-    const importedModuleReferences = [...readModuleImports(moduleType)];
+    // 动态模块对象也可以声明 imports，和模块类上的静态 imports 一起收集。
+    const importedModuleReferences = [...readModuleImports(moduleType), ...(dynamicMetadata?.imports ?? [])];
 
     moduleContexts.push({
       moduleType,
