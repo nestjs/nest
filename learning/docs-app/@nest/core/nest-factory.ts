@@ -37,6 +37,7 @@ type ModuleContext = {
   exportTypes: Function[];
   providers: Map<InjectionToken, unknown>;
   moduleInstance: object | undefined;
+  isGlobal: boolean;
 };
 
 export class NestFactory {
@@ -342,6 +343,8 @@ function collectModuleContexts(rootModuleType: Function): ModuleContext[] {
       exportTypes: mergeClassMetadata(moduleType, 'exports', dynamicMetadata),
       providers: new Map<InjectionToken, unknown>(),
       moduleInstance: undefined,
+      // 全局标记可能来自 @Global()，也可能来自动态模块对象。
+      isGlobal: dynamicMetadata?.global === true || Reflect.getMetadata(GLOBAL_MODULE_METADATA, moduleType) === true,
     });
 
     for (const importedModuleReference of importedModuleReferences) {
@@ -351,21 +354,19 @@ function collectModuleContexts(rootModuleType: Function): ModuleContext[] {
 
   visit(rootModuleType);
 
-  const globalModuleTypes = moduleContexts
-    .filter((context) => Reflect.getMetadata(GLOBAL_MODULE_METADATA, context.moduleType) === true)
-    .map((context) => context.moduleType);
+  const globalModuleReferences = moduleContexts
+    .filter((context) => context.isGlobal)
+    .map((context) => context.moduleReference);
 
   for (const context of moduleContexts) {
-    for (const globalModuleType of globalModuleTypes) {
-      const alreadyImported = context.importedModuleReferences.some(
-        (reference) => getModuleType(reference) === globalModuleType,
-      );
+    for (const globalModuleReference of globalModuleReferences) {
+      const alreadyImported = context.importedModuleReferences.includes(globalModuleReference);
 
-      if (context.moduleType === globalModuleType || alreadyImported) {
+      if (context.moduleReference === globalModuleReference || alreadyImported) {
         continue;
       }
 
-      context.importedModuleReferences.push(globalModuleType);
+      context.importedModuleReferences.push(globalModuleReference);
     }
   }
 

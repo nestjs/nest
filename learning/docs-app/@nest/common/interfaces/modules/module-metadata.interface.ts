@@ -16,4 +16,5 @@ export interface ModuleMetadata {
 
 export interface DynamicModule extends ModuleMetadata {
   module: Function;
+  global?: boolean;
 }
