@@ -65,8 +65,8 @@ export class NestFactory {
       }
     }
 
-    // 依赖尚未创建的 Provider 暂缓到下一轮，避免创建结果依赖 providers 数组顺序。
-    for (const context of moduleContexts) {
+    // 先创建被导入模块的 Provider，再处理导入它的模块。
+    for (const context of [...moduleContexts].reverse()) {
       const unresolvedProviderDefinitions = context.providerTypes.filter(
         (providerDefinition): providerDefinition is Function => typeof providerDefinition === 'function',
       );
@@ -77,14 +77,20 @@ export class NestFactory {
         for (let index = 0; index < unresolvedProviderDefinitions.length;) {
           const providerDefinition = unresolvedProviderDefinitions[index];
           const dependencies = readProviderConstructorDependencies(providerDefinition);
-          const allDependenciesResolved = dependencies.every((dependency) => context.providers.has(dependency));
+          const argumentsForProvider = dependencies.map((dependency) => {
+            if (typeof dependency !== 'function') {
+              return context.providers.get(dependency);
+            }
+
+            return resolveProvider(context, dependency, moduleContexts);
+          });
+          const allDependenciesResolved = argumentsForProvider.every((provider) => provider !== undefined);
 
           if (!allDependenciesResolved) {
             index += 1;
             continue;
           }
 
-          const argumentsForProvider = dependencies.map((dependency) => context.providers.get(dependency));
           context.providers.set(providerDefinition, Reflect.construct(providerDefinition, argumentsForProvider));
           unresolvedProviderDefinitions.splice(index, 1);
           resolvedInThisPass = true;
