@@ -14,6 +14,8 @@ import {
   type RouteConflictPolicy,
   type RouteResolutionStrategy,
   type ValueProvider,
+  type MiddlewareConsumer,
+  type NestMiddleware,
 } from '../common/index.js';
 import {
   GLOBAL_MODULE_METADATA,
@@ -39,6 +41,15 @@ type ModuleContext = {
   moduleInstance: object | undefined;
   isGlobal: boolean;
 };
+
+type MiddlewareRoute = {
+  middlewareType: Function;
+  path: string;
+};
+
+function isNestMiddleware(value: unknown): value is NestMiddleware {
+  return typeof value === 'object' && value !== null && 'use' in value && typeof value.use === 'function';
+}
 
 export class NestFactory {
   // options.rawBody 为 true 时，保留原始请求体，供 @RawBody() 读取。
@@ -146,6 +157,32 @@ export class NestFactory {
       context.moduleInstance = Reflect.construct(context.moduleType, argumentsForModule) as object;
     }
 
+    const middlewareRoutes: MiddlewareRoute[] = [];
+
+    const middlewareConsumer: MiddlewareConsumer = {
+      apply: (...middlewareTypes) => ({
+        forRoutes: (...routes) => {
+          for (const middlewareType of middlewareTypes) {
+            for (const path of routes) {
+              middlewareRoutes.push({ middlewareType, path });
+            }
+          }
+        },
+      }),
+    };
+
+    for (const context of moduleContexts) {
+      const moduleInstance = context.moduleInstance;
+      if (!moduleInstance) {
+        continue;
+      }
+
+      const configure = (moduleInstance as { configure?: unknown }).configure;
+      if (typeof configure === 'function') {
+        configure.call(moduleInstance, middlewareConsumer);
+      }
+    }
+
     const httpServer = express();
     httpServer.use(
       express.json({
@@ -166,6 +203,28 @@ export class NestFactory {
 
     // 控制器实例化仍在 create() 里，路由注册推迟到 app.init()。
     const registerRoutes = (): void => {
+      for (const { middlewareType, path } of middlewareRoutes) {
+        const middlewarePath = path.startsWith('/') ? path : `/${path}`;
+        const middlewareInstance: unknown = Reflect.construct(middlewareType, []);
+
+        if (
+          typeof middlewareInstance !== 'object' ||
+          middlewareInstance === null ||
+          !('use' in middlewareInstance) ||
+          typeof middlewareInstance.use !== 'function'
+        ) {
+          throw new Error(`${middlewareType.name} 不是有效的 Middleware`);
+        }
+
+        if (!isNestMiddleware(middlewareInstance)) {
+          throw new Error(`${middlewareType.name} 不是有效的 Middleware`);
+        }
+
+        httpServer.use(middlewarePath, (req, res, next) => {
+          middlewareInstance.use(req, res, next);
+        });
+      }
+
       const controllers = moduleContexts.flatMap((context) =>
         context.controllerTypes.map((controllerType) => {
           const dependencies = readConstructorDependencies(controllerType);

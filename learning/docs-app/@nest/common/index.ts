@@ -13,4 +13,8 @@ export type {
   RouteConflictPolicyLevel,
   RouteResolutionStrategy,
   ValueProvider,
+  MiddlewareConsumer,
+  MiddlewareConfigProxy,
+  NestMiddleware,
+  NestModule,
 } from './interfaces/index.js';
