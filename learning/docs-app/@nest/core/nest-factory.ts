@@ -25,13 +25,13 @@ import { RouteConflictException } from './errors/exceptions/route-conflict.excep
 import { RouteConflictDetector } from './router/route-conflict-detector.js';
 import { RouteSpecificitySorter } from './router/route-specificity-sorter.js';
 
-type ModuleReference = Function | DynamicModule;
+type ResolvedModuleReference = Function | DynamicModule;
+type ModuleReference = ResolvedModuleReference | Promise<DynamicModule>;
 
-// 每个模块保存自己的 Provider Map，以及显式和全局绑定得到的导入模块。
 type ModuleContext = {
   moduleType: Function;
-  moduleReference: ModuleReference;
-  importedModuleReferences: ModuleReference[];
+  moduleReference: ResolvedModuleReference;
+  importedModuleReferences: ResolvedModuleReference[];
   controllerTypes: Function[];
   providerTypes: Provider[];
   exportTypes: Function[];
@@ -54,7 +54,7 @@ export class NestFactory {
     const factoryLogger = new Logger(NestFactory.name);
     factoryLogger.log('Starting Nest application...');
 
-    const moduleContexts = collectModuleContexts(moduleType);
+    const moduleContexts = await collectModuleContexts(moduleType);
 
     // 先登记所有 useValue；这样类 Provider 即使排在数组前面，也能找到配置值。
     for (const context of moduleContexts) {
@@ -325,7 +325,7 @@ function isDynamicModule(value: unknown): value is DynamicModule {
   return typeof value === 'object' && value !== null && 'module' in value && typeof value.module === 'function';
 }
 
-function getModuleType(moduleReference: ModuleReference): Function {
+function getModuleType(moduleReference: ResolvedModuleReference): Function {
   return typeof moduleReference === 'function' ? moduleReference : moduleReference.module;
 }
 
@@ -337,48 +337,53 @@ function readModuleImports(moduleType: Function): ModuleReference[] {
 
   if (
     Array.isArray(value) &&
-    value.every((item): item is ModuleReference => typeof item === 'function' || isDynamicModule(item))
+    value.every(
+      (item): item is ModuleReference => typeof item === 'function' || isDynamicModule(item) || item instanceof Promise,
+    )
   ) {
     return value;
   }
 
-  throw new Error(`${moduleType.name} 的 imports 元数据必须是 Module 或 DynamicModule 数组`);
+  throw new Error(`${moduleType.name} 的 imports 元数据必须是 Module、DynamicModule 或 Promise 数组`);
 }
 
-function collectModuleContexts(rootModuleType: Function): ModuleContext[] {
+async function collectModuleContexts(rootModuleType: Function): Promise<ModuleContext[]> {
   const moduleContexts: ModuleContext[] = [];
-  const visitedModuleReferences = new Set<ModuleReference>();
+  const visitedModuleReferences = new Set<ResolvedModuleReference>();
 
-  const visit = (moduleReference: ModuleReference): void => {
-    if (visitedModuleReferences.has(moduleReference)) {
+  const visit = async (moduleReference: ModuleReference): Promise<void> => {
+    const resolvedModuleReference = await moduleReference;
+
+    if (visitedModuleReferences.has(resolvedModuleReference)) {
       return;
     }
-    visitedModuleReferences.add(moduleReference);
+    visitedModuleReferences.add(resolvedModuleReference);
 
-    const dynamicMetadata = typeof moduleReference === 'function' ? undefined : moduleReference;
-    const moduleType = getModuleType(moduleReference);
-    // 动态模块对象也可以声明 imports，和模块类上的静态 imports 一起收集。
-    const importedModuleReferences = [...readModuleImports(moduleType), ...(dynamicMetadata?.imports ?? [])];
+    const dynamicMetadata = typeof resolvedModuleReference === 'function' ? undefined : resolvedModuleReference;
+    const moduleType = getModuleType(resolvedModuleReference);
+    const importedModuleReferences = await Promise.all([
+      ...readModuleImports(moduleType),
+      ...(dynamicMetadata?.imports ?? []),
+    ]);
 
     moduleContexts.push({
       moduleType,
-      moduleReference,
+      moduleReference: resolvedModuleReference,
       importedModuleReferences,
       controllerTypes: mergeClassMetadata(moduleType, 'controllers', dynamicMetadata),
       providerTypes: mergeProviderMetadata(moduleType, dynamicMetadata),
       exportTypes: mergeClassMetadata(moduleType, 'exports', dynamicMetadata),
       providers: new Map<InjectionToken, unknown>(),
       moduleInstance: undefined,
-      // 全局标记可能来自 @Global()，也可能来自动态模块对象。
       isGlobal: dynamicMetadata?.global === true || Reflect.getMetadata(GLOBAL_MODULE_METADATA, moduleType) === true,
     });
 
     for (const importedModuleReference of importedModuleReferences) {
-      visit(importedModuleReference);
+      await visit(importedModuleReference);
     }
   };
 
-  visit(rootModuleType);
+  await visit(rootModuleType);
 
   const globalModuleReferences = moduleContexts
     .filter((context) => context.isGlobal)

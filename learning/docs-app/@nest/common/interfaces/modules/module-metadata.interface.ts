@@ -8,7 +8,7 @@ export interface ValueProvider {
 export type Provider = Function | ValueProvider;
 
 export interface ModuleMetadata {
-  imports?: Array<Function | DynamicModule>;
+  imports?: Array<Function | DynamicModule | Promise<DynamicModule>>;
   controllers?: Function[];
   providers?: Provider[];
   exports?: Function[];
