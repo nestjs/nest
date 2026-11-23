@@ -99,6 +99,17 @@ export class NestFactory {
         if (resolvedInThisPass) {
           continue;
         }
+
+        const unresolvedProviderDefinition = unresolvedProviderDefinitions[0];
+        const unresolvedToken = readProviderConstructorDependencies(unresolvedProviderDefinition).find(
+          (dependency) => typeof dependency !== 'function' && !context.providers.has(dependency),
+        );
+
+        if (unresolvedToken !== undefined) {
+          throw new Error(
+            `${unresolvedProviderDefinition.name} 依赖的 ${String(unresolvedToken)} 未在 ${context.moduleType.name} 的 providers 中注册`,
+          );
+        }
       }
     }
 

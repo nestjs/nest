@@ -35,6 +35,8 @@ describe('Dependency injection (interface types)', () => {
     const app = await NestFactory.create(CatsModule);
 
     // 初始化时，学习版会用运行时的 Object 类型查找 Provider，因而解析失败。
-    await expect(app.init()).rejects.toThrow('CatsController 依赖的 Object 未在 providers 中注册');
+    await expect(app.init()).rejects.toThrow(
+      'CatsController 依赖的 Object 未在 CatsModule 的 providers 或直接导入模块 exports 中注册',
+    );
   });
 });

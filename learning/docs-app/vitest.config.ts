@@ -8,6 +8,7 @@ export default defineConfig({
     root: './',
     projects: [
       {
+        resolve: { tsconfigPaths: true },
         test: {
           name: 'unit',
           include: ['**/*.spec.ts'],
