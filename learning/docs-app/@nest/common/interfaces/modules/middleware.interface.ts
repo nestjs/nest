@@ -1,11 +1,17 @@
 import type { NextFunction, Request, Response } from 'express';
+import type { RequestMethod } from '../../enums/request-method.enum.js';
+
+export interface MiddlewareRouteInfo {
+  path: string;
+  method?: RequestMethod;
+}
 
 export interface NestMiddleware {
   use(req: Request, res: Response, next: NextFunction): void;
 }
 
 export interface MiddlewareConfigProxy {
-  forRoutes(...routes: string[]): void;
+  forRoutes(...routes: Array<string | MiddlewareRouteInfo>): void;
 }
 
 export interface MiddlewareConsumer {

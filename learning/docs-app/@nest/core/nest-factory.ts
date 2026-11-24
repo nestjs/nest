@@ -16,6 +16,8 @@ import {
   type ValueProvider,
   type MiddlewareConsumer,
   type NestMiddleware,
+  type MiddlewareRouteInfo,
+  RequestMethod,
 } from '../common/index.js';
 import {
   GLOBAL_MODULE_METADATA,
@@ -45,6 +47,7 @@ type ModuleContext = {
 type MiddlewareRoute = {
   middlewareType: Function;
   path: string;
+  method?: RequestMethod;
 };
 
 function isNestMiddleware(value: unknown): value is NestMiddleware {
@@ -163,8 +166,14 @@ export class NestFactory {
       apply: (...middlewareTypes) => ({
         forRoutes: (...routes) => {
           for (const middlewareType of middlewareTypes) {
-            for (const path of routes) {
-              middlewareRoutes.push({ middlewareType, path });
+            for (const route of routes) {
+              const routeInfo: MiddlewareRouteInfo = typeof route === 'string' ? { path: route } : route;
+
+              middlewareRoutes.push({
+                middlewareType,
+                path: routeInfo.path,
+                method: routeInfo.method,
+              });
             }
           }
         },
@@ -203,25 +212,20 @@ export class NestFactory {
 
     // 控制器实例化仍在 create() 里，路由注册推迟到 app.init()。
     const registerRoutes = (): void => {
-      for (const { middlewareType, path } of middlewareRoutes) {
+      for (const { middlewareType, path, method } of middlewareRoutes) {
         const middlewarePath = path.startsWith('/') ? path : `/${path}`;
         const middlewareInstance: unknown = Reflect.construct(middlewareType, []);
-
-        if (
-          typeof middlewareInstance !== 'object' ||
-          middlewareInstance === null ||
-          !('use' in middlewareInstance) ||
-          typeof middlewareInstance.use !== 'function'
-        ) {
-          throw new Error(`${middlewareType.name} 不是有效的 Middleware`);
-        }
 
         if (!isNestMiddleware(middlewareInstance)) {
           throw new Error(`${middlewareType.name} 不是有效的 Middleware`);
         }
 
         httpServer.use(middlewarePath, (req, res, next) => {
-          middlewareInstance.use(req, res, next);
+          if (method !== undefined && req.method !== RequestMethod[method]) {
+            return next();
+          }
+
+          return middlewareInstance.use(req, res, next);
         });
       }
 

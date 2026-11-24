@@ -17,4 +17,5 @@ export type {
   MiddlewareConfigProxy,
   NestMiddleware,
   NestModule,
+  MiddlewareRouteInfo,
 } from './interfaces/index.js';
