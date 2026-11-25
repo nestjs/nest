@@ -295,6 +295,41 @@ describe('ParseDatePipe', () => {
           expect(target.transform(value)).toEqual(new Date(value));
         }
       });
+
+      it('should throw for a day past its month end wherever new Date() reads the parts of the date', () => {
+        for (const value of [
+          // A time before the date or between its parts
+          '10:00 02/29/2023',
+          '10:00 Feb 29 2023',
+          'Feb 29 10:00 2023',
+          '29 Feb 10:00:00.123 2023',
+          // The year between the month and the day, or the month last
+          'Feb 2023 29',
+          '29 2023 Feb',
+          '2023 29 Feb',
+          // Text in parentheses, and a UTC offset with minutes
+          '(due) Feb 29 2023',
+          'Feb 29 2023 10:00 GMT+03:30',
+        ]) {
+          expect(() => target.transform(value)).toThrow(BadRequestException);
+        }
+      });
+
+      it('should accept the last day of each month wherever new Date() reads the parts of the date', () => {
+        for (const value of [
+          '10:00 02/29/2024',
+          '10:00 Feb 29 2024',
+          'Feb 28 10:00 2023',
+          '29 Feb 10:00:00.123 2024',
+          'Feb 2024 29',
+          '29 2024 Feb',
+          '2024 29 Feb',
+          '(due) Feb 29 2024',
+          'Feb 28 2023 10:00 GMT+03:30',
+        ]) {
+          expect(target.transform(value)).toEqual(new Date(value));
+        }
+      });
     });
     describe('when empty value', () => {
       it('should throw an error', () => {
