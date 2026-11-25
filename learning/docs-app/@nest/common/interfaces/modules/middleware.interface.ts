@@ -19,5 +19,5 @@ export interface MiddlewareConsumer {
 }
 
 export interface NestModule {
-  configure(consumer: MiddlewareConsumer): void;
+  configure(consumer: MiddlewareConsumer): void | Promise<void>;
 }

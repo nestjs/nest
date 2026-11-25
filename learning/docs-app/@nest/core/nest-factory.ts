@@ -188,7 +188,7 @@ export class NestFactory {
 
       const configure = (moduleInstance as { configure?: unknown }).configure;
       if (typeof configure === 'function') {
-        configure.call(moduleInstance, middlewareConsumer);
+        await configure.call(moduleInstance, middlewareConsumer);
       }
     }
 
