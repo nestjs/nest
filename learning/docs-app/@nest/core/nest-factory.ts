@@ -24,6 +24,8 @@ import {
   OPTIONAL_DEPS_METADATA,
   PROPERTY_DEPS_METADATA,
   SELF_DECLARED_DEPS_METADATA,
+  CONTROLLER_WATERMARK,
+  PATH_METADATA,
 } from '../common/constants.js';
 import { RouteConflictException } from './errors/exceptions/route-conflict.exception.js';
 import { RouteConflictDetector } from './router/route-conflict-detector.js';
@@ -167,13 +169,40 @@ export class NestFactory {
         forRoutes: (...routes) => {
           for (const middlewareType of middlewareTypes) {
             for (const route of routes) {
-              const routeInfo: MiddlewareRouteInfo = typeof route === 'string' ? { path: route } : route;
+              let routeInfos: MiddlewareRouteInfo[];
 
-              middlewareRoutes.push({
-                middlewareType,
-                path: routeInfo.path,
-                method: routeInfo.method,
-              });
+              if (typeof route === 'string') {
+                routeInfos = [{ path: route }];
+              } else if (typeof route === 'function') {
+                const isController = Reflect.getMetadata(CONTROLLER_WATERMARK, route);
+
+                if (!isController) {
+                  throw new Error(`${route.name} 缺少 @Controller() 装饰器`);
+                }
+
+                const controllerPath: unknown = Reflect.getMetadata(PATH_METADATA, route);
+
+                if (typeof controllerPath === 'string') {
+                  routeInfos = [{ path: controllerPath }];
+                } else if (
+                  Array.isArray(controllerPath) &&
+                  controllerPath.every((path): path is string => typeof path === 'string')
+                ) {
+                  routeInfos = controllerPath.map((path) => ({ path }));
+                } else {
+                  throw new Error(`${route.name} 的控制器路径必须是字符串或字符串数组`);
+                }
+              } else {
+                routeInfos = [route];
+              }
+
+              for (const routeInfo of routeInfos) {
+                middlewareRoutes.push({
+                  middlewareType,
+                  path: routeInfo.path,
+                  method: routeInfo.method,
+                });
+              }
             }
           }
         },
