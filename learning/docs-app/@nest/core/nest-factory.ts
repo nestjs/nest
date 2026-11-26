@@ -205,6 +205,7 @@ export class NestFactory {
               }
             }
           }
+          return middlewareConsumer;
         },
       }),
     };
