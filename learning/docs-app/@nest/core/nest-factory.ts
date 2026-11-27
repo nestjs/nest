@@ -17,6 +17,7 @@ import {
   type MiddlewareConsumer,
   type NestMiddleware,
   type MiddlewareRouteInfo,
+  type MiddlewareConfigProxy,
   RequestMethod,
 } from '../common/index.js';
 import {
@@ -50,6 +51,7 @@ type MiddlewareRoute = {
   middlewareType: Function;
   path: string;
   method?: RequestMethod;
+  excludedRoutes: MiddlewareRouteInfo[];
 };
 
 function isNestMiddleware(value: unknown): value is NestMiddleware {
@@ -165,49 +167,62 @@ export class NestFactory {
     const middlewareRoutes: MiddlewareRoute[] = [];
 
     const middlewareConsumer: MiddlewareConsumer = {
-      apply: (...middlewareTypes) => ({
-        forRoutes: (...routes) => {
-          for (const middlewareType of middlewareTypes) {
-            for (const route of routes) {
-              let routeInfos: MiddlewareRouteInfo[];
+      apply: (...middlewareTypes) => {
+        const excludedRoutes: MiddlewareRouteInfo[] = [];
 
-              if (typeof route === 'string') {
-                routeInfos = [{ path: route }];
-              } else if (typeof route === 'function') {
-                const isController = Reflect.getMetadata(CONTROLLER_WATERMARK, route);
+        const configProxy: MiddlewareConfigProxy = {
+          exclude: (...routes) => {
+            excludedRoutes.push(...routes.map((route) => (typeof route === 'string' ? { path: route } : route)));
 
-                if (!isController) {
-                  throw new Error(`${route.name} 缺少 @Controller() 装饰器`);
-                }
+            return configProxy;
+          },
+          forRoutes: (...routes) => {
+            for (const middlewareType of middlewareTypes) {
+              for (const route of routes) {
+                let routeInfos: MiddlewareRouteInfo[];
 
-                const controllerPath: unknown = Reflect.getMetadata(PATH_METADATA, route);
+                if (typeof route === 'string') {
+                  routeInfos = [{ path: route }];
+                } else if (typeof route === 'function') {
+                  const isController = Reflect.getMetadata(CONTROLLER_WATERMARK, route);
 
-                if (typeof controllerPath === 'string') {
-                  routeInfos = [{ path: controllerPath }];
-                } else if (
-                  Array.isArray(controllerPath) &&
-                  controllerPath.every((path): path is string => typeof path === 'string')
-                ) {
-                  routeInfos = controllerPath.map((path) => ({ path }));
+                  if (!isController) {
+                    throw new Error(`${route.name} 缺少 @Controller() 装饰器`);
+                  }
+
+                  const controllerPath: unknown = Reflect.getMetadata(PATH_METADATA, route);
+
+                  if (typeof controllerPath === 'string') {
+                    routeInfos = [{ path: controllerPath }];
+                  } else if (
+                    Array.isArray(controllerPath) &&
+                    controllerPath.every((path): path is string => typeof path === 'string')
+                  ) {
+                    routeInfos = controllerPath.map((path) => ({ path }));
+                  } else {
+                    throw new Error(`${route.name} 的控制器路径必须是字符串或字符串数组`);
+                  }
                 } else {
-                  throw new Error(`${route.name} 的控制器路径必须是字符串或字符串数组`);
+                  routeInfos = [route];
                 }
-              } else {
-                routeInfos = [route];
-              }
 
-              for (const routeInfo of routeInfos) {
-                middlewareRoutes.push({
-                  middlewareType,
-                  path: routeInfo.path,
-                  method: routeInfo.method,
-                });
+                for (const routeInfo of routeInfos) {
+                  middlewareRoutes.push({
+                    middlewareType,
+                    path: routeInfo.path,
+                    method: routeInfo.method,
+                    excludedRoutes: [...excludedRoutes],
+                  });
+                }
               }
             }
-          }
-          return middlewareConsumer;
-        },
-      }),
+
+            return middlewareConsumer;
+          },
+        };
+
+        return configProxy;
+      },
     };
 
     for (const context of moduleContexts) {
@@ -242,7 +257,7 @@ export class NestFactory {
 
     // 控制器实例化仍在 create() 里，路由注册推迟到 app.init()。
     const registerRoutes = (): void => {
-      for (const { middlewareType, path, method } of middlewareRoutes) {
+      for (const { middlewareType, path, method, excludedRoutes } of middlewareRoutes) {
         const middlewarePath = path.startsWith('/') ? path : `/${path}`;
         const middlewareInstance: unknown = Reflect.construct(middlewareType, []);
 
@@ -252,6 +267,20 @@ export class NestFactory {
 
         httpServer.use(middlewarePath, (req, res, next) => {
           if (method !== undefined && req.method !== RequestMethod[method]) {
+            return next();
+          }
+
+          const requestPath = (req.originalUrl.split('?')[0] ?? '/').replace(/^\/+|\/+$/g, '');
+
+          const isExcluded = excludedRoutes.some((excludedRoute) => {
+            const excludedPath = excludedRoute.path.replace(/^\/+|\/+$/g, '');
+            const matchesMethod =
+              excludedRoute.method === undefined || req.method === RequestMethod[excludedRoute.method];
+
+            return requestPath === excludedPath && matchesMethod;
+          });
+
+          if (isExcluded) {
             return next();
           }
 

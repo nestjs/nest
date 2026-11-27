@@ -9,8 +9,8 @@ import { createServer } from 'node:http';
 @Module({})
 class EmptyModule {}
 
-describe('Application initialization logs', () => {
-  it('logs application startup when NestFactory.create is called', async () => {
+describe('应用初始化日志', () => {
+  it('调用 NestFactory.create 时输出应用启动日志', async () => {
     const log = vi.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
 
     try {
@@ -24,7 +24,7 @@ describe('Application initialization logs', () => {
     }
   });
 
-  it('logs readiness once after successful initialization', async () => {
+  it('初始化成功后只输出一次就绪日志', async () => {
     const log = vi.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
 
     try {
@@ -40,7 +40,7 @@ describe('Application initialization logs', () => {
     }
   });
 
-  it('does not log readiness when route registration fails', async () => {
+  it('路由注册失败时不输出就绪日志', async () => {
     const log = vi.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
 
     try {
@@ -57,8 +57,8 @@ describe('Application initialization logs', () => {
   });
 });
 
-describe('Application listen logs', () => {
-  it('logs and propagates an HTTP listen error', async () => {
+describe('应用监听日志', () => {
+  it('监听 HTTP 端口出错时记录错误并向上抛出', async () => {
     const httpServer = express();
     const failingServer = createServer();
     const listenError = new Error('listen EADDRINUSE');

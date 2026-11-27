@@ -11,6 +11,7 @@ export interface NestMiddleware {
 }
 
 export interface MiddlewareConfigProxy {
+  exclude(...routes: Array<string | MiddlewareRouteInfo>): MiddlewareConfigProxy;
   forRoutes(...routes: Array<string | MiddlewareRouteInfo | Function>): MiddlewareConsumer;
 }
 
