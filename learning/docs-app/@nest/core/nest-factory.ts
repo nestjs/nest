@@ -19,6 +19,7 @@ import {
   type MiddlewareRouteInfo,
   type MiddlewareConfigProxy,
   RequestMethod,
+  HttpException,
 } from '../common/index.js';
 import {
   GLOBAL_MODULE_METADATA,
@@ -313,7 +314,15 @@ export class NestFactory {
             return next();
           }
 
-          return middlewareHandler(req, res, next);
+          try {
+            return middlewareHandler(req, res, next);
+          } catch (error) {
+            if (error instanceof HttpException) {
+              return res.status(error.getStatus()).json(error.getResponse());
+            }
+
+            return next(error);
+          }
         });
       }
 
