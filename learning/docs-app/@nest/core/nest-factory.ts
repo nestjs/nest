@@ -276,10 +276,20 @@ export class NestFactory {
     const registerRoutes = (): void => {
       for (const { middlewareType, path, method, excludedRoutes } of middlewareRoutes) {
         const middlewarePath = path.startsWith('/') ? path : `/${path}`;
-        const middlewareInstance: unknown = Reflect.construct(middlewareType, []);
+        const middlewarePrototype = middlewareType.prototype as { use?: unknown } | undefined;
+        let middlewareHandler: NestMiddleware['use'];
 
-        if (!isNestMiddleware(middlewareInstance)) {
-          throw new Error(`${middlewareType.name} 不是有效的 Middleware`);
+        if (typeof middlewarePrototype?.use === 'function') {
+          const middlewareInstance: unknown = Reflect.construct(middlewareType, []);
+
+          if (!isNestMiddleware(middlewareInstance)) {
+            throw new Error(`${middlewareType.name} 不是有效的 Middleware`);
+          }
+
+          middlewareHandler = middlewareInstance.use.bind(middlewareInstance);
+        } else {
+          // 函数 Middleware 在请求到来时直接调用，不实例化。
+          middlewareHandler = middlewareType as NestMiddleware['use'];
         }
 
         httpServer.use(middlewarePath, (req, res, next) => {
@@ -303,7 +313,7 @@ export class NestFactory {
             return next();
           }
 
-          return middlewareInstance.use(req, res, next);
+          return middlewareHandler(req, res, next);
         });
       }
 
