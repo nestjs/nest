@@ -58,6 +58,24 @@ function isNestMiddleware(value: unknown): value is NestMiddleware {
   return typeof value === 'object' && value !== null && 'use' in value && typeof value.use === 'function';
 }
 
+function matchesExcludedPath(pattern: string, requestPath: string): boolean {
+  const normalizedPattern = pattern.replace(/^\/+|\/+$/g, '');
+
+  const regexSource = normalizedPattern
+    .split(/(\*[\w]+)/g)
+    .map((part) => {
+      // 命名通配符至少匹配一个字符，并可跨越路径分隔符。
+      if (/^\*[\w]+$/.test(part)) {
+        return '.+';
+      }
+
+      return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    })
+    .join('');
+
+  return new RegExp(`^${regexSource}$`).test(requestPath);
+}
+
 export class NestFactory {
   // options.rawBody 为 true 时，保留原始请求体，供 @RawBody() 读取。
   static async create(
@@ -273,11 +291,10 @@ export class NestFactory {
           const requestPath = (req.originalUrl.split('?')[0] ?? '/').replace(/^\/+|\/+$/g, '');
 
           const isExcluded = excludedRoutes.some((excludedRoute) => {
-            const excludedPath = excludedRoute.path.replace(/^\/+|\/+$/g, '');
             const matchesMethod =
               excludedRoute.method === undefined || req.method === RequestMethod[excludedRoute.method];
 
-            return requestPath === excludedPath && matchesMethod;
+            return matchesExcludedPath(excludedRoute.path, requestPath) && matchesMethod;
           });
 
           if (isExcluded) {
