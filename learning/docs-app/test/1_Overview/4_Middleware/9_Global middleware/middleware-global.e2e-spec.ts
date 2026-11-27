@@ -14,26 +14,38 @@ function logger(_req: Request, _res: Response, next: NextFunction): void {
 class CatsController {
   @Get()
   findAll(): string[] {
-    executionOrder.push('controller');
+    executionOrder.push('cats-controller');
+    return executionOrder;
+  }
+}
+
+@Controller('dogs')
+class DogsController {
+  @Get()
+  findAll(): string[] {
+    executionOrder.push('dogs-controller');
     return executionOrder;
   }
 }
 
 @Module({
-  controllers: [CatsController],
+  controllers: [CatsController, DogsController],
 })
 class AppModule {}
 
 describe('Global middleware', () => {
-  it('runs app.use middleware before the Controller', async () => {
-    executionOrder.length = 0;
+  it('runs app.use middleware before every Controller route', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {
       app.use(logger);
       await app.init();
 
-      await request(app.getHttpServer()).get('/cats').expect(200).expect(['middleware', 'controller']);
+      executionOrder.length = 0;
+      await request(app.getHttpServer()).get('/cats').expect(200).expect(['middleware', 'cats-controller']);
+
+      executionOrder.length = 0;
+      await request(app.getHttpServer()).get('/dogs').expect(200).expect(['middleware', 'dogs-controller']);
     } finally {
       await app.close();
     }
