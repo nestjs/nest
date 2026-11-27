@@ -58,13 +58,12 @@ function isNestMiddleware(value: unknown): value is NestMiddleware {
   return typeof value === 'object' && value !== null && 'use' in value && typeof value.use === 'function';
 }
 
-function matchesExcludedPath(pattern: string, requestPath: string): boolean {
+function matchesExcludedPath(pattern: string, requestPath: string, caseSensitive: boolean): boolean {
   const normalizedPattern = pattern.replace(/^\/+|\/+$/g, '');
 
   const regexSource = normalizedPattern
     .split(/(\*[\w]+)/g)
     .map((part) => {
-      // 命名通配符至少匹配一个字符，并可跨越路径分隔符。
       if (/^\*[\w]+$/.test(part)) {
         return '.+';
       }
@@ -73,7 +72,7 @@ function matchesExcludedPath(pattern: string, requestPath: string): boolean {
     })
     .join('');
 
-  return new RegExp(`^${regexSource}$`).test(requestPath);
+  return new RegExp(`^${regexSource}$`, caseSensitive ? '' : 'i').test(requestPath);
 }
 
 export class NestFactory {
@@ -294,7 +293,10 @@ export class NestFactory {
             const matchesMethod =
               excludedRoute.method === undefined || req.method === RequestMethod[excludedRoute.method];
 
-            return matchesExcludedPath(excludedRoute.path, requestPath) && matchesMethod;
+            return (
+              matchesExcludedPath(excludedRoute.path, requestPath, httpServer.enabled('case sensitive routing')) &&
+              matchesMethod
+            );
           });
 
           if (isExcluded) {
