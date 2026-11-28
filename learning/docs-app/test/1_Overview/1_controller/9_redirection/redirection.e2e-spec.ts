@@ -38,22 +38,22 @@ class RedirectionController {
 @Module({ controllers: [RedirectionController] })
 class RedirectionModule {}
 
-describe('Redirection', () => {
-  it('redirects to the decorator URL with the specified status code', async () => {
+describe('路由：重定向（@Redirect 与原生 response.redirect）', () => {
+  it('会按 @Redirect 指定的目标地址和状态码进行重定向', async () => {
     const app = await NestFactory.create(RedirectionModule);
     await app.init();
 
     await request(app.getHttpServer()).get('/cats').expect(301).expect('Location', 'https://nestjs.com');
   });
 
-  it('defaults to 302 when the decorator status code is omitted', async () => {
+  it('@Redirect 未传状态码时，默认使用 302 跳转', async () => {
     const app = await NestFactory.create(RedirectionModule);
     await app.init();
 
     await request(app.getHttpServer()).get('/cats/docs').expect(302).expect('Location', 'https://docs.nestjs.com');
   });
 
-  it('uses redirect values returned by the handler instead of decorator values', async () => {
+  it('方法返回 { url, statusCode } 时，会覆盖 @Redirect 装饰器上的配置', async () => {
     const app = await NestFactory.create(RedirectionModule);
     await app.init();
 
@@ -63,7 +63,7 @@ describe('Redirection', () => {
       .expect('Location', 'https://docs.nestjs.com/v5/');
   });
 
-  it('redirects through the native Express response object', async () => {
+  it('也可以直接调用原生 response.redirect() 完成重定向', async () => {
     const app = await NestFactory.create(RedirectionModule);
     await app.init();
 
