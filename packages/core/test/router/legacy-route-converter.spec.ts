@@ -58,6 +58,12 @@ describe('LegacyRouteConverter', () => {
         LegacyRouteConverter.tryConvert('/users/*', { logs: true });
         expect(warnSpy).toHaveBeenCalled();
       });
+
+      it('should convert the trailing * when an earlier * is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/*/b/*', { logs: false }),
+        ).toBe('/a/*path2/b/{*path}');
+      });
     });
 
     describe('+ wildcard', () => {

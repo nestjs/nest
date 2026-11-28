@@ -32,7 +32,13 @@ export class LegacyRouteConverter {
       : () => {};
 
     if (normalizedRoute.endsWith('/(.*)/')) {
-      const convertedRoute = route.replace('(.*)', '{*path}');
+      const index = route.lastIndexOf('(.*)');
+      const convertedRoute =
+        route
+          .slice(0, index)
+          .replaceAll(/\/\*(?=\/)/g, (_match, offset) => `/*path${offset}`) +
+        '{*path}' +
+        route.slice(index + 4);
       // Skip printing warning for the "all" wildcard.
       if (normalizedRoute !== '/(.*)/') {
         printWarning(route, convertedRoute);
@@ -41,7 +47,13 @@ export class LegacyRouteConverter {
     }
 
     if (normalizedRoute.endsWith('/*/')) {
-      const convertedRoute = route.replace('*', '{*path}');
+      const index = route.lastIndexOf('*');
+      const convertedRoute =
+        route
+          .slice(0, index)
+          .replaceAll(/\/\*(?=\/)/g, (_match, offset) => `/*path${offset}`) +
+        '{*path}' +
+        route.slice(index + 1);
       // Skip printing warning for the "all" wildcard.
       if (normalizedRoute !== '/*/') {
         printWarning(route, convertedRoute);
