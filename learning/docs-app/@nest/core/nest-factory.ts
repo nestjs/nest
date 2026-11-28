@@ -314,14 +314,19 @@ export class NestFactory {
             return next();
           }
 
-          try {
-            return middlewareHandler(req, res, next);
-          } catch (error) {
+          const handleMiddlewareError = (error: unknown): void => {
             if (error instanceof HttpException) {
-              return res.status(error.getStatus()).json(error.getResponse());
+              res.status(error.getStatus()).json(error.getResponse());
+              return;
             }
 
-            return next(error);
+            next(error);
+          };
+
+          try {
+            return Promise.resolve(middlewareHandler(req, res, next)).catch(handleMiddlewareError);
+          } catch (error) {
+            handleMiddlewareError(error);
           }
         });
       }

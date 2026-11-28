@@ -7,7 +7,7 @@ export interface MiddlewareRouteInfo {
 }
 
 export interface NestMiddleware {
-  use(req: Request, res: Response, next: NextFunction): void;
+  use(req: Request, res: Response, next: NextFunction): void | Promise<void>;
 }
 
 export interface MiddlewareConfigProxy {
