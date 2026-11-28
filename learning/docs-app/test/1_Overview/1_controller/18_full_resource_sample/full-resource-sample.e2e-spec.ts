@@ -16,8 +16,8 @@ class FullResourceSampleController {
 @Module({ controllers: [FullResourceSampleController] })
 class FullResourceSampleModule {}
 
-describe('Full resource sample', () => {
-  it('injects the route parameter and request body into their update arguments', async () => {
+describe('完整资源更新示例：同时提取路径参数与请求体（@Param 与 @Body）', () => {
+  it('发送 PUT 请求时，会将路径参数 id 和请求体数据一起注入更新方法', async () => {
     const app = await NestFactory.create(FullResourceSampleModule);
     await app.init();
 

@@ -16,14 +16,14 @@ class UnregisteredCatsController {
 })
 class EmptyModule {}
 
-describe('Controller registration', () => {
+describe('控制器注册：未注册到模块的控制器不会挂载路由', () => {
   let app: NestApplication;
 
   afterEach(async () => {
     await app.close();
   });
 
-  it('does not mount routes of controllers not registered in the module', async () => {
+  it('没有注册进模块的控制器，其路由不会被挂载，访问时会返回 404', async () => {
     app = await NestFactory.create(EmptyModule);
     await app.listen(0);
 

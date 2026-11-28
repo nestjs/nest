@@ -16,8 +16,8 @@ class NativeResponseMetadataController {
 @Module({ controllers: [NativeResponseMetadataController] })
 class NativeResponseMetadataModule {}
 
-describe('Library-specific response metadata', () => {
-  it('applies @HttpCode and @Header with non-passthrough @Res', async () => {
+describe('原生响应与响应元数据：非 passthrough 模式下仍生效的 @HttpCode 与 @Header', () => {
+  it('使用非 passthrough 的 @Res() 时，仍会先应用 @HttpCode 和 @Header，再由控制器发送原生响应内容', async () => {
     const app = await NestFactory.create(NativeResponseMetadataModule);
     await app.init();
 
