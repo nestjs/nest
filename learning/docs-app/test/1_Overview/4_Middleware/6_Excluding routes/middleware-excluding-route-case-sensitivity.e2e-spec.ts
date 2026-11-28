@@ -32,8 +32,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Excluding middleware with case-insensitive routing', () => {
-  it('matches the exclusion regardless of path casing when routing is case-insensitive', async () => {
+describe('中间件排除路由（大小写不敏感）：关闭大小写敏感后的路径排除匹配', () => {
+  it('路由不区分大小写时，访问不同大小写的路径（如 /Cats）也会命中排除规则并跳过中间件', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 

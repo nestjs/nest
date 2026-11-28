@@ -33,8 +33,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware next(error) handling', () => {
-  it('returns 401 when middleware passes UnauthorizedException to next', async () => {
+describe('中间件通过 next(error) 传递异常：交由错误处理链响应', () => {
+  it('中间件调用 next(new UnauthorizedException()) 传递异常时，会返回 401 状态码和对应的错误响应体', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

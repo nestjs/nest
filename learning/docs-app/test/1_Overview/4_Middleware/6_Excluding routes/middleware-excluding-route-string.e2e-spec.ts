@@ -32,8 +32,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Excluding middleware by string path', () => {
-  it('skips middleware for the excluded path', async () => {
+describe('中间件按字符串路径排除：exclude(path)', () => {
+  it('访问被 exclude 排除的路径时，会跳过中间件直接执行控制器', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 

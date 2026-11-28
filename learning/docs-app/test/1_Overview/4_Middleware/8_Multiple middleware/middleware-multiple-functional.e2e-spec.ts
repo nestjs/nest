@@ -34,8 +34,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Multiple functional middleware', () => {
-  it('runs function middleware sequentially in the configured order', async () => {
+describe('多个函数式中间件：按配置顺序依次执行', () => {
+  it('在 apply() 中传入多个中间件函数时，会按声明顺序依次执行，最后再进入控制器处理函数', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 

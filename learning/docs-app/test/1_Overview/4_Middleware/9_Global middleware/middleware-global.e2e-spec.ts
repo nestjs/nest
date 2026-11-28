@@ -33,8 +33,8 @@ class DogsController {
 })
 class AppModule {}
 
-describe('Global middleware', () => {
-  it('runs app.use middleware before every Controller route', async () => {
+describe('全局中间件：通过 app.use() 注册作用于所有路由', () => {
+  it('使用 app.use() 挂载全局中间件后，访问任意控制器的路由都会先执行中间件再进入路由处理函数', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

@@ -38,8 +38,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Excluding middleware by route method', () => {
-  it('skips GET while applying middleware to POST on the same path', async () => {
+describe('中间件按请求方法排除：exclude({ path, method })', () => {
+  it('排除指定请求方法（如 GET）后，该方法的请求会跳过中间件，而同路径其他方法（如 POST）仍会触发中间件', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 

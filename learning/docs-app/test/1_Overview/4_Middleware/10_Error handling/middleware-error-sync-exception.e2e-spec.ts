@@ -32,8 +32,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware synchronous exception handling', () => {
-  it('returns 401 when middleware throws UnauthorizedException', async () => {
+describe('中间件同步异常处理：同步中间件直接抛出 HTTP 异常', () => {
+  it('同步中间件直接抛出 UnauthorizedException 时，会返回 401 状态码和对应的错误响应体', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

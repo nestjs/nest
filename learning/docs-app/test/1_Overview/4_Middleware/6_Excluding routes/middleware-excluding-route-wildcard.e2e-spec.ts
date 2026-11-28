@@ -38,8 +38,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Excluding middleware by wildcard path', () => {
-  it('skips middleware for matching subpaths only', async () => {
+describe('中间件按通配符路径排除：exclude(通配符子路径)', () => {
+  it('配置 exclude("cats/*splat") 时，仅跳过匹配通配符子路径（如 /cats/breed）的中间件，根路径（/cats）仍会正常执行中间件', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

@@ -29,8 +29,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Functional middleware', () => {
-  it('runs the function middleware before the Controller', async () => {
+describe('函数式中间件：直接传入函数作为中间件', () => {
+  it('支持将普通函数传入 apply() 作为中间件，并在控制器处理函数之前执行', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 
