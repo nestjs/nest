@@ -42,8 +42,8 @@ class CatsController {
 })
 class CatsModule {}
 
-describe('Provider application scope', () => {
-  it('creates separate provider instances for separate applications', async () => {
+describe('依赖注入：不同应用实例之间的 Provider 实例相互隔离', () => {
+  it('分别创建两个独立应用时，各自拥有独立的 Provider 实例，数据不会跨应用共享', async () => {
     const firstApp = await NestFactory.create(CatsModule);
     const secondApp = await NestFactory.create(CatsModule);
     await firstApp.init();

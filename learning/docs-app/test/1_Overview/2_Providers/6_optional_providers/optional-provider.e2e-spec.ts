@@ -25,8 +25,8 @@ class CatsController {
 })
 class CatsModule {}
 
-describe('Optional providers', () => {
-  it('uses the controller fallback when the optional provider is missing', async () => {
+describe('依赖注入：@Optional() 可选依赖缺失时的兜底处理', () => {
+  it('可选 Provider 未注册时，不会阻止应用启动，注入值为 undefined 且会走控制器的兜底返回', async () => {
     const app = await NestFactory.create(CatsModule);
     await app.init();
 

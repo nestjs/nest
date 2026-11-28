@@ -36,8 +36,8 @@ class CatsController {
 })
 class CatsModule {}
 
-describe('Property-based injection between providers', () => {
-  it('injects one provider into another provider property', async () => {
+describe('依赖注入：Provider 之间的属性注入（@Inject）', () => {
+  it('会将另一个已注册 Provider 的实例注入到目标 Provider 的属性上，并正常调用其方法', async () => {
     const app = await NestFactory.create(CatsModule);
     await app.init();
 

@@ -27,8 +27,8 @@ class CatsController {
 })
 class CatsModule {}
 
-describe('Property-based injection', () => {
-  it('injects a registered provider into a controller property', async () => {
+describe('依赖注入：基于属性的注入（@Inject）', () => {
+  it('会将已注册的 Provider 实例注入到控制器的属性上，并在处理请求时正常使用', async () => {
     const app = await NestFactory.create(CatsModule);
     await app.init();
 
