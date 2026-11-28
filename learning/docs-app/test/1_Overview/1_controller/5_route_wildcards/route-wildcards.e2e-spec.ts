@@ -40,8 +40,8 @@ class MiddleWildcardController {
 @Module({ controllers: [MiddleWildcardController] })
 class MiddleWildcardModule {}
 
-describe('Route wildcards', () => {
-  it('matches a trailing wildcard with zero or more characters', async () => {
+describe('路由：通配符与字面量路径匹配', () => {
+  it('尾部通配符 abcd/* 可以匹配空子路径以及多级子路径', async () => {
     const app = await NestFactory.create(RouteWildcardsModule);
     await app.init();
 
@@ -50,7 +50,7 @@ describe('Route wildcards', () => {
     }
   });
 
-  it('treats hyphens and dots in string paths literally', async () => {
+  it('路径中的连字符 - 和点号 . 会按字面量精确匹配，不匹配其他字符', async () => {
     const app = await NestFactory.create(LiteralCharactersModule);
     await app.init();
 
@@ -62,7 +62,7 @@ describe('Route wildcards', () => {
     await request(httpServer).get('/abcdXef').expect(404);
   });
 
-  it('matches a named wildcard in the middle of a path', async () => {
+  it('路径中间的可选命名通配符 ab{*splat}cd，能匹配无内容、单段或多层嵌套路径', async () => {
     const app = await NestFactory.create(MiddleWildcardModule);
     await app.init();
 
