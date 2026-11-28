@@ -40,8 +40,8 @@ class AppController {
 })
 class AppModule {}
 
-describe('Module re-exporting', () => {
-  it('makes a provider available through a re-exported module', async () => {
+describe('依赖注入：通过模块再导出（re-export）获取底层模块导出的 Provider', () => {
+  it('模块只导入再导出共享模块的中间模块时，也能正常解析并注入底层导出的 Provider', async () => {
     const app = await NestFactory.create(AppModule);
     await app.init();
 

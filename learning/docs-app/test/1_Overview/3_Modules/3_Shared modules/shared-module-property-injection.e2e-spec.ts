@@ -66,8 +66,8 @@ class ConsumerBModule {}
 })
 class AppModule {}
 
-describe('Shared modules with property injection', () => {
-  it('shares one exported provider instance across importing modules', async () => {
+describe('依赖注入：多个模块导入共享模块并使用属性注入时的实例共享', () => {
+  it('不同模块通过 @Inject 注入同一个导出的 Provider 时，会共享同一个实例和状态', async () => {
     const app = await NestFactory.create(AppModule);
     await app.init();
 

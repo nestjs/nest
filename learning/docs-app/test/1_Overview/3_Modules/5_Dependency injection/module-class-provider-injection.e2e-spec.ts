@@ -23,8 +23,8 @@ class CatsModule {
   }
 }
 
-describe('Module dependency injection', () => {
-  it('injects a provider into the module constructor', async () => {
+describe('依赖注入：Module 构造函数注入', () => {
+  it('会将模块 providers 中创建的 Provider 实例注入到 Module 自身的构造函数中，且与原实例一致', async () => {
     CatsService.instance = undefined;
     CatsModule.injectedCatsService = undefined;
 

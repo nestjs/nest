@@ -65,8 +65,8 @@ class ConsumerBModule {}
 })
 class AppModule {}
 
-describe('Shared modules', () => {
-  it('shares one exported provider instance across importing modules', async () => {
+describe('依赖注入：多模块导入共享模块时共用导出的单例 Provider', () => {
+  it('多个模块各自导入导出同一 Provider 的共享模块后，通过构造函数注入会共享同一个实例和计数状态', async () => {
     const app = await NestFactory.create(AppModule);
     await app.init();
 

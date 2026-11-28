@@ -110,15 +110,15 @@ class DeepAppModule {}
 })
 class AppModule {}
 
-describe('Feature modules', () => {
-  it('registers controllers and providers from an imported module', async () => {
+describe('特性模块与多层嵌套模块导入', () => {
+  it('会注册并挂载所导入特性模块中的 Controller 和 Provider', async () => {
     const app = await NestFactory.create(AppModule);
     await app.init();
 
     await request(app.getHttpServer()).get('/cats').expect(200).expect(['Milo']);
   });
 
-  it('discovers a controller through three nested imports', async () => {
+  it('经过三层嵌套 imports 时，仍能发现并挂载最深层模块的 Controller', async () => {
     const app = await NestFactory.create(DeepAppModule);
     await app.init();
 
@@ -126,7 +126,7 @@ describe('Feature modules', () => {
     await request(app.getHttpServer()).get('/cats').expect(200).expect(['Milo']);
   });
 
-  it('registers controllers and providers at every nested module level', async () => {
+  it('在多层嵌套模块结构中，根模块、各中间模块和最深层模块的 Controller 与 Provider 都会各自生效', async () => {
     const app = await NestFactory.create(DeepAppModule);
     await app.init();
 

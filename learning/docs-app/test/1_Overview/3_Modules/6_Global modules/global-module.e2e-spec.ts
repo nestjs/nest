@@ -44,8 +44,8 @@ class ConsumerModule {}
 })
 class AppModule {}
 
-describe('Global modules', () => {
-  it('makes an exported provider available without importing its module', async () => {
+describe('全局模块（@Global）：无需显式导入即可消费导出的 Provider', () => {
+  it('模块未在 imports 中显式导入 @Global() 模块时，仍可直接注入其 exports 导出的 Provider', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {
