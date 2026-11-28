@@ -29,8 +29,8 @@ class RequestPayloadsPipeController {
 @Module({ controllers: [RequestPayloadsPipeController] })
 class RequestPayloadsPipeModule {}
 
-describe('Request payload DTO metatype', () => {
-  it('passes the DTO class to a pipe for a body parameter', async () => {
+describe('请求载荷：管道接收 DTO 元类型（metadata.metatype）', () => {
+  it('处理 @Body 参数时，会把 DTO 类的构造函数通过 metadata.metatype 传给管道', async () => {
     const app = await NestFactory.create(RequestPayloadsPipeModule);
     await app.init();
 

@@ -25,8 +25,8 @@ class RequestPayloadsController {
   }
 }
 
-describe('Request payload DTO metadata', () => {
-  it('retains a DTO class and erases an interface in runtime parameter types', () => {
+describe('请求载荷：DTO 类与接口在运行时参数类型元数据中的表现', () => {
+  it('使用 class 作为 DTO 参数类型时会保留构造函数，使用 interface 时会被擦除为 Object', () => {
     const classParamTypes = Reflect.getMetadata(
       'design:paramtypes',
       RequestPayloadsController.prototype,

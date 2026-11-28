@@ -17,8 +17,8 @@ class StateSharingController {
 @Module({ controllers: [StateSharingController] })
 class StateSharingModule {}
 
-describe('State sharing', () => {
-  it('reuses the controller instance across requests in one application', async () => {
+describe('状态共享：默认单例实例跨请求复用', () => {
+  it('同一个应用里多次请求同一接口时，会复用同一个控制器实例并累加实例状态', async () => {
     const app = await NestFactory.create(StateSharingModule);
     await app.init();
 

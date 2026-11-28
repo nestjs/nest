@@ -21,15 +21,15 @@ class AsynchronicityController {
 @Module({ controllers: [AsynchronicityController] })
 class AsynchronicityModule {}
 
-describe('Asynchronicity', () => {
-  it('resolves a Promise returned by the route handler', async () => {
+describe('异步响应：Promise 与 Observable 处理', () => {
+  it('路由处理函数返回 Promise 时，会等它完成后再把结果返回给客户端', async () => {
     const app = await NestFactory.create(AsynchronicityModule);
     await app.init();
 
     await request(app.getHttpServer()).get('/async/promise').expect(200).expect({ value: 'resolved' });
   });
 
-  it('returns the last value from an Observable after it completes', async () => {
+  it('路由处理函数返回 Observable 时，会在流结束后返回最后一个值', async () => {
     const app = await NestFactory.create(AsynchronicityModule);
     await app.init();
 
