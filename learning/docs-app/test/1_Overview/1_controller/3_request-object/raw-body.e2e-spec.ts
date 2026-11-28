@@ -19,9 +19,9 @@ class RawBodyFixtureController {
 })
 class RawBodyFixtureModule {}
 
-describe('Request data (@RawBody)', () => {
+describe('请求数据：读取原始请求体（@RawBody）', () => {
   // 开启 rawBody 后，@RawBody() 应拿到未经 JSON 解析的原始字节；空格等格式原样保留。
-  it('injects the unparsed request body when rawBody is enabled', async () => {
+  it('开启 rawBody 时，@RawBody() 会拿到未经过 JSON 解析的原始请求体并保留空格格式', async () => {
     const app = await NestFactory.create(RawBodyFixtureModule, { rawBody: true });
     await app.init();
 

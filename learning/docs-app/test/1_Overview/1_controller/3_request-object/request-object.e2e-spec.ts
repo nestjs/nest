@@ -36,9 +36,9 @@ class RequestObjectFixtureController {
 })
 class RequestObjectFixtureModule {}
 
-describe('Request object (@Req, @Request)', () => {
+describe('请求对象：读取底层请求信息（@Req、@Request）', () => {
   // 验证 @Req() 将底层 Express Request 注入参数，供处理方法读取请求信息。
-  it('injects the HTTP method and URL through @Req', async () => {
+  it('通过 @Req() 拿到请求对象后，能正确读取请求方法和 URL', async () => {
     const app = await NestFactory.create(RequestObjectFixtureModule);
     await app.init();
 
@@ -49,7 +49,7 @@ describe('Request object (@Req, @Request)', () => {
   });
 
   // @Request() 是 @Req() 的别名，应注入同一个类型的请求对象。
-  it('injects the HTTP method and URL through the @Request alias', async () => {
+  it('通过 @Request() 别名也能拿到请求对象，正确读取请求方法和 URL', async () => {
     const app = await NestFactory.create(RequestObjectFixtureModule);
     await app.init();
 

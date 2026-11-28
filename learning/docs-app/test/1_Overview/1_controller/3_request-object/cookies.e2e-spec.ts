@@ -45,7 +45,7 @@ class CookiesFixtureController {
 })
 class CookiesFixtureModule {}
 
-describe('Request context (@Cookies, @SignedCookies)', () => {
+describe('请求上下文：读取普通 Cookie 与签名 Cookie', () => {
   // 与实际项目一致：用 app.use(cookieParser(secret)) 注册真实 middleware，再 init() 注册路由。
   async function createApp() {
     const app = await NestFactory.create(CookiesFixtureModule);
@@ -55,7 +55,7 @@ describe('Request context (@Cookies, @SignedCookies)', () => {
   }
 
   // 不传 name 时，注入完整的 Cookie 对象。
-  it('injects all cookies when @Cookies has no key', async () => {
+  it('不指定名称时，@Cookies() 会拿到全部 Cookie 对象', async () => {
     const app = await createApp();
 
     await request(app.getHttpServer())
@@ -66,7 +66,7 @@ describe('Request context (@Cookies, @SignedCookies)', () => {
   });
 
   // 传入 name 时，只注入对应的 Cookie 值。
-  it('injects a cookie by key', async () => {
+  it('指定名称时，@Cookies("name") 只提取对应的 Cookie 值', async () => {
     const app = await createApp();
 
     await request(app.getHttpServer())
@@ -77,7 +77,7 @@ describe('Request context (@Cookies, @SignedCookies)', () => {
   });
 
   // 不传 name 时，只注入签名验证通过的 Cookie，未签名的 age 不应出现。
-  it('injects all signed cookies when @SignedCookies has no key', async () => {
+  it('不指定名称时，@SignedCookies() 只返回验签通过的 Cookie，忽略未签名的项', async () => {
     const app = await createApp();
 
     await request(app.getHttpServer())
@@ -88,7 +88,7 @@ describe('Request context (@Cookies, @SignedCookies)', () => {
   });
 
   // 传入 name 时，只注入对应的已验证签名 Cookie 值。
-  it('injects a signed cookie by key', async () => {
+  it('指定名称时，@SignedCookies("name") 只提取验签通过的对应值', async () => {
     const app = await createApp();
 
     await request(app.getHttpServer())

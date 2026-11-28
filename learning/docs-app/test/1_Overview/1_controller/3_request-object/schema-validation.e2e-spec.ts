@@ -60,9 +60,9 @@ class SchemaValidationController {
 @Module({ controllers: [SchemaValidationController] })
 class SchemaValidationModule {}
 
-describe('Request data (Standard Schema validation)', () => {
+describe('请求数据：Standard Schema 参数校验（StandardSchemaValidationPipe）', () => {
   // 请求中的 name 应由 schema 转成大写，再交给控制器并返回。
-  it('passes the value returned by the schema to the handler', async () => {
+  it('校验通过后，会把 schema 转换后的值传给控制器并返回', async () => {
     const app = await NestFactory.create(SchemaValidationModule);
     await app.init();
 
@@ -74,14 +74,14 @@ describe('Request data (Standard Schema validation)', () => {
   });
 
   // schema 返回 issues 时，请求应被拒绝，并以 400 响应。
-  it('returns 400 when schema validation fails', async () => {
+  it('校验不通过（返回 issues）时，会拦截请求并返回 400', async () => {
     const app = await NestFactory.create(SchemaValidationModule);
     await app.init();
 
     await request(app.getHttpServer()).post('/schema-validation').send({ name: 123 }).expect(400);
   });
 
-  it('awaits asynchronous schema validation and passes its result to the handler', async () => {
+  it('支持异步 schema 校验，等校验完成后把转换结果传给控制器', async () => {
     const app = await NestFactory.create(SchemaValidationModule);
     await app.init();
 

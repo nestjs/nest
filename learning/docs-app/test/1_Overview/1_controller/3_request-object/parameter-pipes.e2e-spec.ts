@@ -39,14 +39,15 @@ class PipesController {
 @Module({ controllers: [PipesController] })
 class PipesModule {}
 
-describe('Request data (parameter pipes)', () => {
-  it('runs the pipes from the options and passes the result to the handler', async () => {
+describe('请求数据：参数级管道（@Body({ pipes })）', () => {
+  it('会先执行 @Body 选项里的管道，再把处理结果传给控制器方法', async () => {
     const app = await NestFactory.create(PipesModule);
     await app.init();
 
     await request(app.getHttpServer()).post('/pipes').send({ name: 'Milo' }).expect(201).expect({ name: 'MILO' });
   });
-  it('passes the parameter schema to the pipe through metadata', async () => {
+
+  it('会把 @Body 选项里的 schema 放进 metadata 传给管道', async () => {
     const app = await NestFactory.create(PipesModule);
     await app.init();
 

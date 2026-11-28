@@ -52,9 +52,9 @@ class SchemaMetadataFixtureController {
   }
 }
 
-describe('Request data (schema metadata)', () => {
+describe('请求数据：参数装饰器的元数据记录（schema 与 pipes）', () => {
   // 装饰器只负责记录元数据：schema 应出现在该参数的 options 里，且不会被执行或改写。
-  it('records the schema passed to @Body in the parameter metadata', () => {
+  it('会把传给 @Body({ schema }) 的 schema 存入参数元数据中', () => {
     const metadata = Reflect.getMetadata(
       PARAM_DECORATORS_METADATA,
       SchemaMetadataFixtureController.prototype,
@@ -65,7 +65,7 @@ describe('Request data (schema metadata)', () => {
     expect(metadata[0].options.schema).toBe(nameSchema);
   });
 
-  it('records the schema passed to @Query in the parameter metadata', () => {
+  it('会把传给 @Query({ schema }) 的 schema 存入参数元数据中', () => {
     const metadata = Reflect.getMetadata(
       PARAM_DECORATORS_METADATA,
       SchemaMetadataFixtureController.prototype,
@@ -76,7 +76,7 @@ describe('Request data (schema metadata)', () => {
     expect(metadata[0].options.schema).toBe(nameSchema);
   });
 
-  it('records the schema passed to @Param in the parameter metadata', () => {
+  it('会把 @Param 的参数名 name 和 schema 一起存入参数元数据中', () => {
     const metadata = Reflect.getMetadata(
       PARAM_DECORATORS_METADATA,
       SchemaMetadataFixtureController.prototype,
@@ -88,14 +88,14 @@ describe('Request data (schema metadata)', () => {
     expect(metadata[0].options.name).toBe('id');
   });
 
-  it('records the schema passed to @RawBody in the parameter metadata', () => {
+  it('会把传给 @RawBody({ schema }) 的 schema 存入参数元数据中', () => {
     const metadata = Reflect.getMetadata(PARAM_DECORATORS_METADATA, SchemaMetadataFixtureController.prototype, 'raw');
 
     expect(metadata[0].decorator).toBe('RawBody');
     expect(metadata[0].options.schema).toBe(nameSchema);
   });
 
-  it('records the pipes passed to @Body in the parameter metadata', () => {
+  it('会把传给 @Body({ pipes }) 的管道列表存入参数元数据中', () => {
     const metadata = Reflect.getMetadata(
       PARAM_DECORATORS_METADATA,
       SchemaMetadataFixtureController.prototype,

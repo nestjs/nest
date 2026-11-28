@@ -32,9 +32,9 @@ class SessionSetupFixtureController {
 })
 class SessionSetupFixtureModule {}
 
-describe('Request context (session middleware setup)', () => {
+describe('请求上下文：Session 中间件与 @Session() 注入', () => {
   // middleware 必须先于控制器路由执行，才能为后续 @Session() 用例提供请求数据。
-  it('runs custom middleware before controller routes', async () => {
+  it('自定义中间件会在路由之前执行，先给 request 挂上 session 数据', async () => {
     const app = await NestFactory.create(SessionSetupFixtureModule);
     app.use((request: ExpressRequest, _response: ExpressResponse, next: NextFunction) => {
       Object.assign(request, { session: { userId: 'cat-42' } });
@@ -46,7 +46,7 @@ describe('Request context (session middleware setup)', () => {
   });
 
   // session 由前置 middleware 设置，再由 @Session() 注入控制器参数。
-  it('injects the session through @Session', async () => {
+  it('能通过 @Session() 装饰器拿到中间件写入的 session 对象', async () => {
     const app = await NestFactory.create(SessionSetupFixtureModule);
     app.use((request: ExpressRequest, _response: ExpressResponse, next: NextFunction) => {
       Object.assign(request, { session: { userId: 'cat-42' } });
@@ -59,7 +59,7 @@ describe('Request context (session middleware setup)', () => {
 
   // 与实际项目写法一致：create() 返回后用 app.use() 注册真实 session middleware，
   // 再 init() 注册路由，所以 middleware 会排在路由前面。
-  it('persists session data when middleware is registered with app.use', async () => {
+  it('接入真实的 express-session 后，多次请求间 session 数据可以持续累计', async () => {
     const app = await NestFactory.create(SessionSetupFixtureModule);
 
     app.use(

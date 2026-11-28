@@ -47,9 +47,9 @@ class RequestDataFixtureController {
 })
 class RequestDataFixtureModule {}
 
-describe('Request data (@Param, @Query, @Body)', () => {
+describe('请求数据：提取路径参数、查询参数与请求体（@Param、@Query、@Body）', () => {
   // 路径中的 :id 应按参数名注入为字符串。
-  it('injects a route parameter by key', async () => {
+  it('指定参数名时，@Param("id") 会提取路径里的单个参数', async () => {
     const app = await NestFactory.create(RequestDataFixtureModule);
     await app.init();
 
@@ -59,7 +59,7 @@ describe('Request data (@Param, @Query, @Body)', () => {
   });
 
   // 不传 key 时，@Param() 应注入完整的路由参数对象。
-  it('injects all route parameters when @Param has no key', async () => {
+  it('不指定参数名时，@Param() 会返回包含所有路径参数的对象', async () => {
     const app = await NestFactory.create(RequestDataFixtureModule);
     await app.init();
 
@@ -69,7 +69,7 @@ describe('Request data (@Param, @Query, @Body)', () => {
   });
 
   // @Query('name') 只提取查询字符串中指定的字段。
-  it('injects a query parameter by key', async () => {
+  it('指定字段名时，@Query("name") 会提取查询字符串里的对应值', async () => {
     const app = await NestFactory.create(RequestDataFixtureModule);
     await app.init();
 
@@ -79,7 +79,7 @@ describe('Request data (@Param, @Query, @Body)', () => {
   });
 
   // 不传 key 时，@Query() 应注入全部查询参数。
-  it('injects all query parameters when @Query has no key', async () => {
+  it('不指定字段名时，@Query() 会返回包含全部查询参数的对象', async () => {
     const app = await NestFactory.create(RequestDataFixtureModule);
     await app.init();
 
@@ -90,7 +90,7 @@ describe('Request data (@Param, @Query, @Body)', () => {
   });
 
   // @Body() 不传 key 时，应注入解析后的完整 JSON 请求体；POST 默认状态码为 201。
-  it('injects the request body when @Body has no key', async () => {
+  it('不指定字段名时，@Body() 会拿到完整的 JSON 请求体（POST 默认返回 201）', async () => {
     const app = await NestFactory.create(RequestDataFixtureModule);
     await app.init();
 
@@ -106,7 +106,7 @@ describe('Request data (@Param, @Query, @Body)', () => {
   });
 
   // @Body('name') 只提取请求体中指定的属性。
-  it('injects a request body property by key', async () => {
+  it('指定字段名时，@Body("name") 只提取请求体里的 name 字段', async () => {
     const app = await NestFactory.create(RequestDataFixtureModule);
     await app.init();
 

@@ -62,9 +62,9 @@ class HostRoutingFixtureController {
 })
 class HostRoutingFixtureModule {}
 
-describe('Request context (@Headers)', () => {
+describe('请求上下文：请求头与客户端 IP（@Headers、@Ip）', () => {
   // 按名称提取单个请求头。
-  it('injects a request header by key', async () => {
+  it('指定请求头名称时，@Headers("x-trace-id") 会提取对应的头信息', async () => {
     const app = await NestFactory.create(RequestContextFixtureModule);
     await app.init();
 
@@ -74,7 +74,7 @@ describe('Request context (@Headers)', () => {
   });
 
   // 不传名称时，@Headers() 注入完整请求头对象。
-  it('injects all request headers when @Headers has no key', async () => {
+  it('不指定名称时，@Headers() 会拿到包含所有请求头的对象', async () => {
     const app = await NestFactory.create(RequestContextFixtureModule);
     await app.init();
 
@@ -84,7 +84,7 @@ describe('Request context (@Headers)', () => {
   });
 
   // @Ip() 注入底层请求对象识别出的客户端 IP。
-  it('injects the client IP address', async () => {
+  it('能通过 @Ip() 拿到非空的客户端 IP 地址字符串', async () => {
     const app = await NestFactory.create(RequestContextFixtureModule);
     await app.init();
 
@@ -98,9 +98,9 @@ describe('Request context (@Headers)', () => {
   });
 });
 
-describe('Request context (host routing prerequisite)', () => {
+describe('请求上下文：Host 域名路由匹配前提', () => {
   // Host 路由除了 URL 路径外，还必须匹配请求的 Host 头。
-  it('matches a route by host', async () => {
+  it('只有请求 Host 符合域名规则时才命中路由，不匹配则返回 404', async () => {
     const app = await NestFactory.create(HostRoutingFixtureModule);
     await app.init();
 
@@ -114,9 +114,9 @@ describe('Request context (host routing prerequisite)', () => {
   });
 });
 
-describe('Request context (@HostParam)', () => {
+describe('请求上下文：提取 Host 动态参数（@HostParam）', () => {
   // 从匹配的 Host 名称中提取动态部分 account。
-  it('injects a host parameter by key', async () => {
+  it('指定参数名时，@HostParam("account") 会提取出子域名里的 account 值', async () => {
     const app = await NestFactory.create(HostRoutingFixtureModule);
     await app.init();
 
@@ -128,7 +128,7 @@ describe('Request context (@HostParam)', () => {
   });
 
   // 不指定参数名时，@HostParam() 注入全部 Host 动态参数。
-  it('injects all host parameters when @HostParam has no key', async () => {
+  it('不指定参数名时，@HostParam() 会返回包含所有 Host 动态参数的对象', async () => {
     const app = await NestFactory.create(HostRoutingFixtureModule);
     await app.init();
 
