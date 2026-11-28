@@ -46,8 +46,8 @@ class ConsumerModule {}
 })
 class RootModule {}
 
-describe('Provider constructor injection from imported modules', () => {
-  it('resolves a provider exported by an imported module', async () => {
+describe('依赖注入：从导入模块解析导出的 Provider', () => {
+  it('模块导入其他模块并消费其 exports 导出的 Provider 时，构造函数依赖能正常解析并生效', async () => {
     const app = await NestFactory.create(RootModule);
 
     try {

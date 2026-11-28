@@ -48,8 +48,8 @@ class CatsReaderController {
 })
 class CatsModule {}
 
-describe('Dependency injection (singleton providers)', () => {
-  it('shares one provider instance between dependent controllers', async () => {
+describe('依赖注入：默认单例 Provider 跨控制器共享实例', () => {
+  it('多个控制器注入同一个 Provider 时，会共享同一个单例实例及内部状态', async () => {
     const app = await NestFactory.create(CatsModule);
     await app.init();
 

@@ -35,8 +35,8 @@ class ConsumerController {
 })
 class ProviderOrderModule {}
 
-describe('Provider constructor injection order', () => {
-  it('resolves a provider dependency even when it is registered later', async () => {
+describe('依赖注入：Provider 注册顺序不影响依赖解析', () => {
+  it('即使依赖方在 providers 数组中写在被依赖方前面，也能先解析依赖并正常注入', async () => {
     const app = await NestFactory.create(ProviderOrderModule);
 
     try {

@@ -26,8 +26,8 @@ class CatsController {
 })
 class CatsModule {}
 
-describe('Providers', () => {
-  it('injects a registered provider into a controller', async () => {
+describe('依赖注入：Provider 注册与控制器构造函数注入', () => {
+  it('会将模块 providers 中注册的 Service 实例注入到控制器的构造函数中，并在请求时正常调用', async () => {
     const app = await NestFactory.create(CatsModule);
     await app.init();
 

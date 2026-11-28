@@ -30,8 +30,8 @@ class CatsController {
 })
 class CatsModule {}
 
-describe('Dependency injection (interface types)', () => {
-  it('fails when an interface does not provide a runtime injection token', async () => {
+describe('依赖注入：使用 interface 声明依赖时因缺少运行时注入令牌而失败', () => {
+  it('构造函数依赖 interface 且未提供运行时令牌时，初始化会因查找 Object 失败而报错', async () => {
     const app = await NestFactory.create(CatsModule);
 
     // 初始化时，学习版会用运行时的 Object 类型查找 Provider，因而解析失败。

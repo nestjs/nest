@@ -43,8 +43,8 @@ class CatsController {
 })
 class CatsModule {}
 
-describe('Services', () => {
-  it('stores a cat through the service and returns it on a later request', async () => {
+describe('Service 层状态与业务复用：跨请求保存与读取数据', () => {
+  it('通过 Service 写入数据后，后续请求可以读取到之前保存的内容', async () => {
     const app = await NestFactory.create(CatsModule);
     await app.init();
 
