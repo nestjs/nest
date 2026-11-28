@@ -34,8 +34,8 @@ class IsolatedTokenModule {}
 })
 class IsolatedTokenAppModule {}
 
-describe('Dynamic module visibility', () => {
-  it('does not expose FeatureFlagsService to a module that does not import it', async () => {
+describe('动态模块可见性：未导入模块时的依赖隔离与报错', () => {
+  it('未导入 FeatureFlagsModule 的模块无法注入 FeatureFlagsService，启动或初始化时会抛出异常', async () => {
     await expect(
       (async () => {
         const app = await NestFactory.create(IsolatedAppModule);
@@ -44,7 +44,7 @@ describe('Dynamic module visibility', () => {
     ).rejects.toThrow();
   });
 
-  it('does not expose FEATURE_FLAGS to a module that does not import it', async () => {
+  it('未导入 FeatureFlagsModule 的模块无法解析 FEATURE_FLAGS token，创建应用时会抛出未注册错误', async () => {
     await expect(NestFactory.create(IsolatedTokenAppModule)).rejects.toThrow(
       'IsolatedTokenService 依赖的 FEATURE_FLAGS 未在 IsolatedTokenModule 的 providers 中注册',
     );

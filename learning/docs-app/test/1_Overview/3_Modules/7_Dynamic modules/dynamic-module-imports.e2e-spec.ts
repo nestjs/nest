@@ -44,8 +44,8 @@ class DynamicFeatureModule {
 })
 class AppModule {}
 
-describe('Dynamic module imports', () => {
-  it('resolves providers from imports declared on the dynamic module object', async () => {
+describe('动态模块导入：通过 DynamicModule 配置对象上的 imports 解析依赖', () => {
+  it('DynamicModule 返回对象中声明了 imports 时，其控制器可正常注入被导入模块导出的 Provider', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

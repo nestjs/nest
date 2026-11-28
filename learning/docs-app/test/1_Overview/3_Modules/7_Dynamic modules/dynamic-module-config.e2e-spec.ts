@@ -26,8 +26,8 @@ class AppController {
 })
 class AppModule {}
 
-describe('Dynamic module configuration', () => {
-  it('injects forRoot options through a useValue token', async () => {
+describe('动态模块配置：通过 forRoot() 传入同步配置选项', () => {
+  it('会将 forRoot() 传入的配置注入到动态模块服务中，并在请求时返回对应的配置值', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

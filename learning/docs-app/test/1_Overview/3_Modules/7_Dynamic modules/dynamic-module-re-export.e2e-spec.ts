@@ -38,8 +38,8 @@ class DynamicReExportConsumerModule {}
 })
 class DynamicReExportAppModule {}
 
-describe('Dynamic module re-export', () => {
-  it('shares dynamic module configuration through a re-exported module', async () => {
+describe('动态模块再导出：通过中间模块 exports 传递动态模块配置与服务', () => {
+  it('中间模块导入动态模块并用 exports 再导出后，只导入中间模块的消费者也能注入其服务并读取配置', async () => {
     const app = await NestFactory.create(DynamicReExportAppModule);
 
     try {

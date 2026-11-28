@@ -56,8 +56,8 @@ class AppController {
 })
 class AppModule {}
 
-describe('Dynamic module metadata', () => {
-  it('merges dynamic providers with static module metadata', async () => {
+describe('动态模块元数据合并：静态与动态 Provider 及 exports 共同生效', () => {
+  it('会将模块静态元数据与 forRoot() 返回的动态元数据合并，使消费者可同时注入静态和动态导出的 Provider', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

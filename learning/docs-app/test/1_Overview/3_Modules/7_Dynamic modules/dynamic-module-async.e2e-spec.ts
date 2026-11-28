@@ -32,8 +32,8 @@ class AppController {
 })
 class AppModule {}
 
-describe('Asynchronous dynamic module configuration', () => {
-  it('resolves a dynamic module returned by a Promise', async () => {
+describe('异步动态模块配置：等待 Promise 解析的 DynamicModule', () => {
+  it('forRoot() 返回 Promise<DynamicModule> 时，会等待异步解析完成后再注册模块与提供服务', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

@@ -35,8 +35,8 @@ class GlobalFeatureFlagsConsumerModule {}
 })
 class GlobalFeatureFlagsAppModule {}
 
-describe('Dynamic global module', () => {
-  it('makes exported providers available without an explicit import', async () => {
+describe('全局动态模块：声明 global: true 后的跨模块服务可见性', () => {
+  it('动态模块配置对象带上 global: true 时，未显式导入该模块的消费者也能注入其导出的服务', async () => {
     const app = await NestFactory.create(GlobalFeatureFlagsAppModule);
 
     try {

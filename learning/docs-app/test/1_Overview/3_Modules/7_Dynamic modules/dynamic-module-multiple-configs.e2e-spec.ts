@@ -42,8 +42,8 @@ class BetaFlagsModule {}
 })
 class RepeatedForRootAppModule {}
 
-describe('Dynamic module multiple configurations', () => {
-  it('creates independent configurations when forRoot is called in separate modules', async () => {
+describe('动态模块多配置隔离：在不同模块中多次调用 forRoot()', () => {
+  it('多个模块各自传入不同配置调用 forRoot() 时，配置彼此独立且不会互相覆盖', async () => {
     const app = await NestFactory.create(RepeatedForRootAppModule);
 
     try {
