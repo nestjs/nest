@@ -101,9 +101,9 @@ class AllCatsController {
 @Module({ controllers: [AllCatsController] })
 class AllCatsModule {}
 
-describe('Resources', () => {
+describe('路由：HTTP 请求方法装饰器（@Get/@Post/@Put/@Delete/@Patch/@Options/@Head/@QueryMethod/@All）', () => {
   // 同一路径的 GET 与 POST 应分别命中各自的控制器方法。
-  it('routes GET and POST requests to their corresponding handlers', async () => {
+  it('同一路径下的 GET 和 POST 请求会各自命中对应的处理方法', async () => {
     const app = await NestFactory.create(CatsModule);
     await app.init();
 
@@ -112,35 +112,35 @@ describe('Resources', () => {
     await request(app.getHttpServer()).post('/cats').expect(201).expect('This action adds a new cat');
   });
 
-  it('routes PUT requests to the matching handler', async () => {
+  it('PUT 请求会命中 @Put 对应的处理方法', async () => {
     const app = await NestFactory.create(PutCatsModule);
     await app.init();
 
     await request(app.getHttpServer()).put('/cats').expect(200).expect('This action updates a cat');
   });
 
-  it('routes DELETE requests to the matching handler', async () => {
+  it('DELETE 请求会命中 @Delete 对应的处理方法', async () => {
     const app = await NestFactory.create(DeleteCatsModule);
     await app.init();
 
     await request(app.getHttpServer()).delete('/cats').expect(200).expect('This action removes a cat');
   });
 
-  it('routes PATCH requests to the matching handler', async () => {
+  it('PATCH 请求会命中 @Patch 对应的处理方法', async () => {
     const app = await NestFactory.create(PatchCatsModule);
     await app.init();
 
     await request(app.getHttpServer()).patch('/cats').expect(200).expect('This action partially updates a cat');
   });
 
-  it('routes OPTIONS requests to the matching handler', async () => {
+  it('OPTIONS 请求会命中 @Options 对应的处理方法', async () => {
     const app = await NestFactory.create(OptionsCatsModule);
     await app.init();
 
     await request(app.getHttpServer()).options('/cats').expect(200).expect('This action handles OPTIONS');
   });
 
-  it('routes HEAD requests to the matching handler', async () => {
+  it('HEAD 请求会命中 @Head 对应的处理方法并返回 200', async () => {
     headHandlerCalls = 0;
     const app = await NestFactory.create(HeadCatsModule);
     await app.init();
@@ -149,7 +149,7 @@ describe('Resources', () => {
     expect(headHandlerCalls).toBe(1);
   });
 
-  it('routes QUERY requests to the matching handler', async () => {
+  it('QUERY 请求会命中 @QueryMethod 对应的处理方法并返回响应文本', async () => {
     const app = await NestFactory.create(QueryCatsModule);
     await app.init();
 
@@ -186,7 +186,7 @@ describe('Resources', () => {
     }
   });
 
-  it('routes different HTTP methods to the @All handler', async () => {
+  it('GET、POST、DELETE 等多种请求方法都会统一交给 @All 处理器处理', async () => {
     allHandlerCalls = 0;
     const app = await NestFactory.create(AllCatsModule);
     await app.init();
