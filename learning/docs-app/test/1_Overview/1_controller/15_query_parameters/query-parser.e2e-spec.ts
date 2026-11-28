@@ -14,8 +14,8 @@ class QueryParserController {
 @Module({ controllers: [QueryParserController] })
 class QueryParserModule {}
 
-describe('Query parser', () => {
-  it('configures the Express extended parser through the Nest application', async () => {
+describe('查询解析器：通过 app.set("query parser", "extended") 解析复杂查询参数', () => {
+  it('支持链式调用 app.set("query parser", "extended").init()，并将嵌套对象和数组查询参数解析为结构化数据', async () => {
     const app = await NestFactory.create(QueryParserModule);
 
     // 用 NestApplication 公共入口配置 parser，并检查 app.set() 可继续链式调用。

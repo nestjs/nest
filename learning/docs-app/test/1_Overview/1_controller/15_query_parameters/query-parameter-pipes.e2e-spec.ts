@@ -20,8 +20,8 @@ class QueryParameterPipesController {
 @Module({ controllers: [QueryParameterPipesController] })
 class QueryParameterPipesModule {}
 
-describe('Query parameter pipes', () => {
-  it('converts a numeric query parameter in the pipe', async () => {
+describe('查询参数管道：@Query({ pipes }) 转换参数类型', () => {
+  it('会先通过 @Query 选项里的管道把数字查询参数转成 number 类型，再传给处理方法', async () => {
     const app = await NestFactory.create(QueryParameterPipesModule);
     await app.init();
 
