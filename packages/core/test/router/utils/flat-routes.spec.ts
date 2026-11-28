@@ -130,17 +130,26 @@ describe('flattenRoutePaths', () => {
   });
 
   it('should not mutate the routes it flattens', () => {
-    class ChildModule {}
+    const ChildModule = 'ChildModule' as any;
+    const GrandModule = 'GrandModule' as any;
     const routes = [
       {
         path: '/parent',
-        children: [{ path: '/child', module: ChildModule }],
+        children: [
+          {
+            path: '/child',
+            module: ChildModule,
+            children: [{ path: 'grand', module: GrandModule }],
+          },
+        ],
       },
     ];
+    const snapshot = structuredClone(routes);
 
     const first = flattenRoutePaths(routes);
     const second = flattenRoutePaths(routes);
 
     expect(second).toEqual(first);
+    expect(routes).toEqual(snapshot);
   });
 });
