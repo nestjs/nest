@@ -15,8 +15,8 @@ class StatusCodeController {
 @Module({ controllers: [StatusCodeController] })
 class StatusCodeModule {}
 
-describe('Status code', () => {
-  it('uses the status code specified by @HttpCode instead of POST default 201', async () => {
+describe('响应状态码：@HttpCode 覆盖默认状态码', () => {
+  it('使用 @HttpCode(204) 时，POST 请求会返回 204 而不是默认的 201', async () => {
     const app = await NestFactory.create(StatusCodeModule);
     await app.init();
 

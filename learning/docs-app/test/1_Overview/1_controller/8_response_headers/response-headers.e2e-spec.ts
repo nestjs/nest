@@ -15,8 +15,8 @@ class ResponseHeadersController {
 @Module({ controllers: [ResponseHeadersController] })
 class ResponseHeadersModule {}
 
-describe('Response headers', () => {
-  it('sets a method-level header and keeps the standard response', async () => {
+describe('响应头：@Header 设置自定义响应头', () => {
+  it('使用 @Header 添加响应头时，仍会正常返回 201 状态码和响应内容', async () => {
     const app = await NestFactory.create(ResponseHeadersModule);
     await app.init();
 
