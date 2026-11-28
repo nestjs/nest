@@ -1,3 +1,5 @@
+import { Test } from '@nestjs/testing';
+import { WebSocketGateway } from '@nestjs/websockets';
 import { EventEmitter, once } from 'events';
 import { createServer } from 'http';
 import { type AddressInfo, connect } from 'net';
@@ -20,6 +22,47 @@ import { WsExceptionsHandler } from '../../websockets/exceptions/ws-exceptions-h
 import { WebSocketsController } from '../../websockets/web-sockets-controller.js';
 
 describe('WsAdapter', () => {
+  it('should leave message frames to gateways without subscribed handlers', async () => {
+    @WebSocketGateway({ path: '/raw' })
+    class RawGateway {
+      handleConnection(client: WebSocket) {
+        client.on('message', (data, isBinary) => {
+          client.send(data, { binary: isBinary });
+        });
+      }
+    }
+
+    const testingModule = await Test.createTestingModule({
+      providers: [RawGateway],
+    }).compile();
+    const app = testingModule.createNestApplication({ logger: false });
+    const messageParser = vi.fn(() => undefined);
+    app.useWebSocketAdapter(new WsAdapter(app, { messageParser }));
+
+    let client: WebSocket | undefined;
+    try {
+      await app.listen(0, '127.0.0.1');
+      const { port } = app.getHttpServer().address() as AddressInfo;
+      client = new WebSocket(`ws://127.0.0.1:${port}/raw`);
+      await once(client, 'open');
+
+      const binaryFrame = Buffer.from([0x00, 0x01, 0x02, 0xff]);
+      const binaryReply = once(client, 'message');
+      client.send(binaryFrame);
+      expect(await binaryReply).toEqual([binaryFrame, true]);
+
+      const textFrame = 'not json';
+      const textReply = once(client, 'message');
+      client.send(textFrame);
+      expect(await textReply).toEqual([Buffer.from(textFrame), false]);
+
+      expect(messageParser).not.toHaveBeenCalled();
+    } finally {
+      client?.terminate();
+      await app.close();
+    }
+  });
+
   describe('bindMessageHandler', () => {
     const collect = (source: Observable<any>) =>
       lastValueFrom(source.pipe(toArray()));

@@ -380,6 +380,10 @@ export class WebSocketsController {
     client: T,
     instance: NestGateway,
   ) {
+    if (subscribersMap.length === 0) {
+      return;
+    }
+
     const adapter = this.config.getIoAdapter();
     const handlers = subscribersMap.map(
       ({ callback, message, isAckHandledManually }) => ({
