@@ -1,5 +1,6 @@
 import { KafkaHeaders } from '../../enums/kafka-headers.enum.js';
 import { MaxKafkaHeadersExceededException } from '../../errors/max-kafka-headers-exceeded.exception.js';
+import { KafkaParser } from '../../helpers/kafka-parser.js';
 import { KafkaRequestSerializer } from '../../serializers/kafka-request.serializer.js';
 
 describe('KafkaRequestSerializer', () => {
@@ -100,6 +101,104 @@ describe('KafkaRequestSerializer', () => {
         headers: {},
         value: '{"name":"complex"}',
       });
+    });
+
+    it('date', async () => {
+      const date = new Date(0);
+
+      expect(await instance.serialize(date)).toEqual({
+        headers: {},
+        value: date.toString(),
+      });
+    });
+  });
+
+  describe('serialize an object with .toString() and .toJSON()', () => {
+    // A Mongoose document has both: its toString() gives the inspect() text,
+    // and its toJSON() gives the plain object that the other transports send
+    class DocumentLike {
+      constructor(private readonly json: unknown) {}
+      public toString(): string {
+        return "{ name: 'Ada' }";
+      }
+      public toJSON(): unknown {
+        return this.json;
+      }
+    }
+
+    it('should send the JSON when .toJSON() returns an object', async () => {
+      expect(
+        await instance.serialize(new DocumentLike({ name: 'Ada' })),
+      ).toEqual({
+        headers: {},
+        value: '{"name":"Ada"}',
+      });
+    });
+
+    it('should send the JSON when .toJSON() returns an array', async () => {
+      expect(await instance.serialize(new DocumentLike(['Ada']))).toEqual({
+        headers: {},
+        value: '["Ada"]',
+      });
+    });
+
+    it('should use the .toJSON() of the values in the returned object', async () => {
+      expect(
+        await instance.serialize(
+          new DocumentLike({ name: 'Ada', createdAt: new Date(0) }),
+        ),
+      ).toEqual({
+        headers: {},
+        value: '{"name":"Ada","createdAt":"1970-01-01T00:00:00.000Z"}',
+      });
+    });
+
+    it('should send the .toString() text when .toJSON() returns a string', async () => {
+      expect(await instance.serialize(new DocumentLike('Ada'))).toEqual({
+        headers: {},
+        value: "{ name: 'Ada' }",
+      });
+    });
+
+    it('should send the .toString() text when .toJSON() returns null', async () => {
+      expect(await instance.serialize(new DocumentLike(null))).toEqual({
+        headers: {},
+        value: "{ name: 'Ada' }",
+      });
+    });
+
+    it('should call .toJSON() once, with the key JSON.stringify gives the root', async () => {
+      const document = new DocumentLike({ name: 'Ada' });
+      const toJSON = vi.spyOn(document, 'toJSON');
+
+      await instance.serialize(document);
+
+      expect(toJSON).toHaveBeenCalledTimes(1);
+      expect(toJSON).toHaveBeenCalledWith('');
+    });
+
+    it('should send the JSON of the key and of the value of a kafka message', async () => {
+      expect(
+        await instance.serialize({
+          key: new DocumentLike({ id: 1 }),
+          value: new DocumentLike({ name: 'Ada' }),
+        }),
+      ).toEqual({
+        headers: {},
+        key: '{"id":1}',
+        value: '{"name":"Ada"}',
+      });
+    });
+
+    it('should be parsed back as an object', async () => {
+      const { value } = await instance.serialize(
+        new DocumentLike({ name: 'Ada', roles: ['admin'] }),
+      );
+
+      expect(
+        new KafkaParser().parse({ value: Buffer.from(value), headers: {} })
+          .value,
+      ).toEqual({ name: 'Ada', roles: ['admin'] });
     });
   });
 
