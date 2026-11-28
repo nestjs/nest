@@ -46,8 +46,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware named route wildcard', () => {
-  it('runs middleware for routes with wildcard suffixes', async () => {
+describe('中间件命名通配符路由：匹配带通配符后缀的子路径', () => {
+  it('配置为 abcd/*splat 时，访问匹配通配符后缀的路由会先执行中间件再进入控制器', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 

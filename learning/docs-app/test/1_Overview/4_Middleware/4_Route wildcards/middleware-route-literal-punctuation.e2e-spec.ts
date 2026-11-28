@@ -46,8 +46,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware route punctuation', () => {
-  it('treats hyphens and dots as literal path characters', async () => {
+describe('中间件路由标点符号：连字符与点号的字面量匹配', () => {
+  it('会将路径中的连字符（-）和点号（.）当作普通字面字符精确匹配，不会把它们当成通配符或任意字符', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

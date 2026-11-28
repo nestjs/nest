@@ -41,8 +41,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware optional route wildcard', () => {
-  it('matches the base path only with an optional wildcard', async () => {
+describe('中间件可选通配符路由：匹配基础路径', () => {
+  it('配置为 abcd/{*splat} 的可选通配符中间件会匹配 /abcd/ 基础路径，而必填通配符 abcd/*splat 不会触发', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 
