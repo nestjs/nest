@@ -2,6 +2,7 @@
 // 这是 TypeScript 装饰器的必要前置条件；不加载它，后续 Reflect.getMetadata() 会返回 undefined。
 import 'reflect-metadata';
 import express from 'express';
+import type { NextFunction } from 'express';
 import { ExpressAdapter } from '../platform-express/adapters/express-adapter.js';
 import { NestApplication } from './nest-application.js';
 import { RouterExplorer } from './router/router-explorer.js';
@@ -323,8 +324,17 @@ export class NestFactory {
             next(error);
           };
 
+          const middlewareNext: NextFunction = (error?: unknown) => {
+            if (error === undefined || error === null) {
+              next();
+              return;
+            }
+
+            handleMiddlewareError(error);
+          };
+
           try {
-            return Promise.resolve(middlewareHandler(req, res, next)).catch(handleMiddlewareError);
+            return Promise.resolve(middlewareHandler(req, res, middlewareNext)).catch(handleMiddlewareError);
           } catch (error) {
             handleMiddlewareError(error);
           }
