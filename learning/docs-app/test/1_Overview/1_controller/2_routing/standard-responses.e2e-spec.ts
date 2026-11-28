@@ -41,9 +41,9 @@ class StandardResponsesFixtureController {
 })
 class StandardResponsesFixtureModule {}
 
-describe('Routing (standard responses)', () => {
+describe('路由：标准响应处理', () => {
   // 返回对象时，框架应发送 JSON 响应体。
-  it('serializes an object return value as JSON', async () => {
+  it('返回普通对象时，会序列化成 JSON 返回', async () => {
     const app = await NestFactory.create(StandardResponsesFixtureModule);
     await app.init();
 
@@ -51,7 +51,7 @@ describe('Routing (standard responses)', () => {
   });
 
   // 返回数组时，框架应发送 JSON 数组响应体。
-  it('serializes an array return value as JSON', async () => {
+  it('返回数组时，会序列化成 JSON 数组返回', async () => {
     const app = await NestFactory.create(StandardResponsesFixtureModule);
     await app.init();
 
@@ -62,7 +62,7 @@ describe('Routing (standard responses)', () => {
   });
 
   // 返回字符串时，框架应直接发送字符串内容。
-  it('sends a string return value directly', async () => {
+  it('返回字符串时，会原样直接发给客户端', async () => {
     const app = await NestFactory.create(StandardResponsesFixtureModule);
     await app.init();
 
@@ -70,7 +70,7 @@ describe('Routing (standard responses)', () => {
   });
 
   // Supertest 的数字 .expect() 参数会被解释为状态码，因此改查响应文本。
-  it('sends a number return value directly', async () => {
+  it('返回数字时，响应正文会直接输出对应的文本内容', async () => {
     const app = await NestFactory.create(StandardResponsesFixtureModule);
     await app.init();
 
@@ -83,7 +83,7 @@ describe('Routing (standard responses)', () => {
   });
 
   // 自定义状态码生效时，标准流程仍应发送控制器返回的 JSON。
-  it('uses the status code specified by @HttpCode', async () => {
+  it('用 @HttpCode(202) 覆盖默认状态码后，仍会正常返回 JSON 数据', async () => {
     const app = await NestFactory.create(StandardResponsesFixtureModule);
     await app.init();
 

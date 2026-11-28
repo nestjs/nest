@@ -14,8 +14,8 @@ class RouteLoggingController {
 @Module({ controllers: [RouteLoggingController] })
 class RouteLoggingModule {}
 
-describe('Route registration logs', () => {
-  it('logs the method and path when a route is registered', async () => {
+describe('路由注册日志', () => {
+  it('注册路由时会打印对应的请求方法和完整路径', async () => {
     const log = vi.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
 
     try {

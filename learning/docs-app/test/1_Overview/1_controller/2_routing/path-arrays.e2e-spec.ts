@@ -16,9 +16,9 @@ class PathArraysFixtureController {
 })
 class PathArraysFixtureModule {}
 
-describe('Routing (path arrays)', () => {
+describe('路由：路径数组组合匹配', () => {
   // 四种路径组合都应命中同一个控制器方法。
-  it('registers every controller-prefix and method-path combination', async () => {
+  it('控制器前缀数组与方法路径数组会两两组合，4 条路径都能正常命中', async () => {
     const app = await NestFactory.create(PathArraysFixtureModule);
     // 路由在 init() 时才注册，请求前必须先初始化应用。
     await app.init();

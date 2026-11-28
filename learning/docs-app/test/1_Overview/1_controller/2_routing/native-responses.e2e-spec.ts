@@ -51,9 +51,9 @@ class NativeResponsesFixtureController {
 })
 class NativeResponsesFixtureModule {}
 
-describe('Routing (native responses)', () => {
+describe('路由（原生响应）', () => {
   // 验证 @Res() 注入成功，响应由控制器调用原生 send() 发出。
-  it('sends a response through the native response object', async () => {
+  it('通过原生响应对象发送响应', async () => {
     const app = await NestFactory.create(NativeResponsesFixtureModule);
     await app.init();
 
@@ -61,7 +61,7 @@ describe('Routing (native responses)', () => {
   });
 
   // 响应体来自原生 send()，而不是控制器返回的字符串。
-  it('ignores the return value when using non-passthrough @Res', async () => {
+  it('使用非 passthrough 的 @Res 时忽略返回值', async () => {
     const app = await NestFactory.create(NativeResponsesFixtureModule);
     await app.init();
 
@@ -69,7 +69,7 @@ describe('Routing (native responses)', () => {
   });
 
   // 状态码和响应头由控制器设置，JSON 响应体仍由框架发送。
-  it('keeps standard response handling with passthrough @Res', async () => {
+  it('使用 passthrough 的 @Res 时保留标准响应处理', async () => {
     const app = await NestFactory.create(NativeResponsesFixtureModule);
     await app.init();
 
@@ -81,21 +81,21 @@ describe('Routing (native responses)', () => {
   });
 
   // @Response() 作为别名，应能像 @Res() 一样直接发送响应。
-  it('sends a response through the @Response alias', async () => {
+  it('通过 @Response 别名发送响应', async () => {
     const app = await NestFactory.create(NativeResponsesFixtureModule);
     await app.init();
 
     await request(app.getHttpServer()).get('/cats/response-alias').expect(200).expect('Sent by response alias');
   });
 
-  it('uses the POST default status after passthrough sets another status', async () => {
+  it('passthrough 修改状态码后仍使用 POST 默认状态码', async () => {
     const app = await NestFactory.create(NativeResponsesFixtureModule);
     await app.init();
 
     await request(app.getHttpServer()).post('/cats/passthrough-post').expect(201).expect({ name: 'Mimi' });
   });
 
-  it('uses @HttpCode after passthrough sets another status', async () => {
+  it('passthrough 修改状态码后仍使用 @HttpCode 指定的状态码', async () => {
     const app = await NestFactory.create(NativeResponsesFixtureModule);
     await app.init();
 
