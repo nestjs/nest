@@ -32,8 +32,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Applying middleware', () => {
-  it('runs configured middleware before the route handler', async () => {
+describe('中间件基础绑定：为指定路由配置中间件', () => {
+  it('会在路由处理函数之前先执行已绑定的中间件', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 

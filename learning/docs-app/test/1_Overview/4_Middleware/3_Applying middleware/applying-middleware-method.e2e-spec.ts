@@ -38,8 +38,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Applying middleware by request method', () => {
-  it('applies middleware only to the configured HTTP method', async () => {
+describe('中间件按请求方法绑定（RequestMethod）', () => {
+  it('仅为配置了匹配 HTTP 方法（如 GET）的请求执行中间件，其他请求方法（如 POST）会跳过中间件', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 

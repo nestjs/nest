@@ -47,8 +47,8 @@ class AppModule {
   }
 }
 
-describe('Asynchronous middleware configuration', () => {
-  it('waits for async configure before completing app creation', async () => {
+describe('中间件异步配置：等待 async configure 完成后再结束应用创建', () => {
+  it('在异步 configure 未放行前不会提前完成应用创建，放行后中间件会按预期生效并在控制器前执行', async () => {
     executionOrder.length = 0;
     const appPromise = NestFactory.create(AppModule);
     let appCreationFinished = false;
