@@ -52,8 +52,8 @@ class UserRoutesController {
 @Module({ controllers: [UserRoutesController] })
 class UserRoutesModule {}
 
-describe('Route specificity', () => {
-  it('registers a literal route before a wildcard and keeps the wildcard fallback', async () => {
+describe('路由精确度排序（specificity）', () => {
+  it('静态路由会先于通配符注册并优先命中，其他路径仍由通配符兜底', async () => {
     const app = await NestFactory.create(ReportRoutesModule, {
       routeResolutionStrategy: 'specificity',
     });
@@ -66,7 +66,7 @@ describe('Route specificity', () => {
     await request(server).get('/reports/archive').expect(200).expect('wildcard route');
   });
 
-  it('preserves declaration order for equally specific routes', async () => {
+  it('精确度相同的路由会保留原本的声明顺序', async () => {
     const app = await NestFactory.create(EqualSpecificityModule, {
       routeResolutionStrategy: 'specificity',
     });
@@ -76,7 +76,7 @@ describe('Route specificity', () => {
     await request(app.getHttpServer()).get('/accounts/42').expect(200).expect('first parameter route');
   });
 
-  it('allows specificity to resolve a shadow conflict under the error policy', async () => {
+  it('开启 specificity 排序后，即使 shadow 策略为 error，先写 :id 再写 me 也能正常初始化并按精确度匹配', async () => {
     const app = await NestFactory.create(UserRoutesModule, {
       routeResolutionStrategy: 'specificity',
       routeConflictPolicy: { shadow: 'error' },

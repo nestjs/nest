@@ -7,12 +7,12 @@ const logCases = [
   { level: 'error', channel: 'error' },
 ] as const;
 
-describe('Logger', () => {
+describe('日志器：Logger 输出通道与上下文前缀', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it.each(logCases)('writes $level messages with the logger context', ({ level, channel }) => {
+  it.each(logCases)('调用 $level 方法时会走对应的 console.$channel 通道并带上上下文前缀', ({ level, channel }) => {
     const output = vi.spyOn(console, channel).mockImplementation(() => undefined);
     const logger = new Logger('RouteConflictDetector');
 

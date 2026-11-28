@@ -129,15 +129,15 @@ class MultiSegmentWildcardRoutesController {
 @Module({ controllers: [MultiSegmentWildcardRoutesController] })
 class MultiSegmentWildcardRoutesModule {}
 
-describe('Route conflicts and resolution order', () => {
-  it('uses declaration order by default when a parameter route shadows a static route', async () => {
+describe('路由冲突检测与解析顺序', () => {
+  it('默认按声明顺序注册时，写在前面的参数路由会遮蔽后面的静态路由', async () => {
     const app = await NestFactory.create(UsersModule);
     await app.init();
 
     await request(app.getHttpServer()).get('/users/me').expect(200).expect('parameter route');
   });
 
-  it('rejects initialization when shadow conflicts use the error policy', async () => {
+  it('shadow 设为 error 时，参数路由遮蔽静态路由会在初始化时抛错', async () => {
     const app = await NestFactory.create(UsersModule, {
       routeConflictPolicy: { shadow: 'error' },
     });
@@ -145,7 +145,7 @@ describe('Route conflicts and resolution order', () => {
     await expect(app.init()).rejects.toThrow('Conflicting HTTP routes detected');
   });
 
-  it('rejects initialization when two parameter routes can match the same request', async () => {
+  it('shadow 设为 error 时，两个能匹配同一请求的参数路由也会被视为重叠并抛错', async () => {
     const app = await NestFactory.create(OverlappingParameterRoutesModule, {
       routeConflictPolicy: { shadow: 'error' },
     });
@@ -154,7 +154,7 @@ describe('Route conflicts and resolution order', () => {
     await expect(app.init()).rejects.toThrow('GET /accounts/:id overlaps GET /accounts/:slug');
   });
 
-  it('rejects initialization when duplicate conflicts use the error policy', async () => {
+  it('duplicate 设为 error 时，方法、路径、host 完全相同的重复路由会在初始化时抛错', async () => {
     const app = await NestFactory.create(DuplicateModule, {
       routeConflictPolicy: { duplicate: 'error' },
     });
@@ -162,7 +162,7 @@ describe('Route conflicts and resolution order', () => {
     await expect(app.init()).rejects.toThrow('Conflicting HTTP routes detected');
   });
 
-  it('includes all duplicate conflicts in the initialization error', async () => {
+  it('duplicate 设为 error 时，初始化异常会把所有重复路由冲突汇总在一起报出', async () => {
     const app = await NestFactory.create(AggregatedDuplicateModule, {
       routeConflictPolicy: { duplicate: 'error' },
     });
@@ -171,7 +171,7 @@ describe('Route conflicts and resolution order', () => {
     await expect(app.init()).rejects.toThrow(/GET \/aggregate\/first[\s\S]*GET \/aggregate\/second/);
   });
 
-  it('reports duplicate conflicts through Logger.warn and continues initialization', async () => {
+  it('duplicate 设为 warn 时，会通过 Logger.warn 打印告警但不阻止初始化', async () => {
     const warning = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
 
     try {
@@ -187,7 +187,7 @@ describe('Route conflicts and resolution order', () => {
     }
   });
 
-  it('reports shadow conflicts through Logger.warn and continues initialization', async () => {
+  it('shadow 设为 warn 时，会通过 Logger.warn 打印遮蔽告警但不阻止初始化', async () => {
     const warning = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
 
     try {
@@ -203,7 +203,7 @@ describe('Route conflicts and resolution order', () => {
     }
   });
 
-  it('does not log duplicate conflicts when the policy is off', async () => {
+  it('duplicate 设为 off 时，静默忽略重复路由且不打印警告', async () => {
     const warning = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
 
     try {
@@ -219,7 +219,7 @@ describe('Route conflicts and resolution order', () => {
     }
   });
 
-  it('does not log shadow conflicts when the policy is off', async () => {
+  it('shadow 设为 off 时，静默忽略参数路由与静态路由的重叠且不打印警告', async () => {
     const warning = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
 
     try {
@@ -235,7 +235,7 @@ describe('Route conflicts and resolution order', () => {
     }
   });
 
-  it('prioritizes a static route with the specificity strategy', async () => {
+  it('开启 specificity 排序策略时，静态路由会优先于先声明的参数路由匹配', async () => {
     const app = await NestFactory.create(UsersModule, {
       routeResolutionStrategy: 'specificity',
     });
@@ -245,7 +245,7 @@ describe('Route conflicts and resolution order', () => {
     await request(app.getHttpServer()).get('/users/me').expect(200).expect('static route');
   });
 
-  it('rejects initialization when All and GET methods overlap on the same path', async () => {
+  it('shadow 设为 error 时，同一路径上 @All 与 @Get 方法重叠会阻止初始化并报错', async () => {
     const app = await NestFactory.create(AllAndGetRoutesModule, {
       routeConflictPolicy: { shadow: 'error' },
     });
@@ -254,7 +254,7 @@ describe('Route conflicts and resolution order', () => {
     await expect(app.init()).rejects.toThrow(/ALL .* overlaps GET /);
   });
 
-  it('rejects initialization when a wildcard route overlaps a static route', async () => {
+  it('shadow 设为 error 时，通配符路由与单段静态路由重叠会阻止初始化并报错', async () => {
     const app = await NestFactory.create(WildcardAndStaticRoutesModule, {
       routeConflictPolicy: { shadow: 'error' },
     });
@@ -263,7 +263,7 @@ describe('Route conflicts and resolution order', () => {
     await expect(app.init()).rejects.toThrow(/GET .*overlaps GET .*summary/);
   });
 
-  it('rejects initialization when a trailing wildcard overlaps a deeper static route', async () => {
+  it('shadow 设为 error 时，尾部通配符与更深层级的静态路径重叠会阻止初始化并报错', async () => {
     const app = await NestFactory.create(MultiSegmentWildcardRoutesModule, {
       routeConflictPolicy: { shadow: 'error' },
     });

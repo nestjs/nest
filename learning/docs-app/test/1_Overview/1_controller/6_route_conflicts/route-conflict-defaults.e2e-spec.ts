@@ -40,8 +40,8 @@ class HostSpecificReportsController {
 })
 class HostOverlapModule {}
 
-describe('Default route conflict policy', () => {
-  it('keeps duplicate routes silent when no policy is configured', async () => {
+describe('路由冲突策略：默认行为', () => {
+  it('未配置冲突策略时，存在重复路由也会静默初始化且不打印警告', async () => {
     const warning = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
 
     try {
@@ -56,8 +56,8 @@ describe('Default route conflict policy', () => {
   });
 });
 
-describe('Host route conflict detection', () => {
-  it('rejects initialization when a hostless route overlaps a host-specific route', async () => {
+describe('路由冲突检测：Host 域名重叠', () => {
+  it('配置 shadow: "error" 时，无 host 限制的路由与指定 host 的路由重叠会阻止初始化并报错', async () => {
     const app = await NestFactory.create(HostOverlapModule, {
       routeConflictPolicy: { shadow: 'error' },
     });
