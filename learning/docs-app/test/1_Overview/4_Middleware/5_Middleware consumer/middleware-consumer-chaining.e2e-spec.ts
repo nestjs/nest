@@ -49,8 +49,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware consumer chaining', () => {
-  it('continues configuration through the consumer returned by forRoutes', async () => {
+describe('中间件消费者链式调用：通过 forRoutes() 返回值继续配置', () => {
+  it('支持在 forRoutes() 之后继续链式调用 apply() 和 forRoutes()，并为不同控制器绑定各自的中间件', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

@@ -40,8 +40,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware consumer multiple Middleware', () => {
-  it('runs all configured middleware in order before the Controller', async () => {
+describe('中间件批量注册多个中间件：按声明顺序依次执行', () => {
+  it('在 apply() 中传入多个中间件时，会按传入顺序依次执行所有中间件，最后再进入控制器', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 

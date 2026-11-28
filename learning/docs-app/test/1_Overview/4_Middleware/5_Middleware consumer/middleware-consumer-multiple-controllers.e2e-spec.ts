@@ -41,8 +41,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware consumer multiple Controllers', () => {
-  it('applies middleware to every specified Controller', async () => {
+describe('中间件批量绑定多个控制器：forRoutes(ControllerA, ControllerB)', () => {
+  it('会将中间件同时应用到传入 forRoutes() 的所有控制器上，访问各自路由时都会先执行中间件', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {

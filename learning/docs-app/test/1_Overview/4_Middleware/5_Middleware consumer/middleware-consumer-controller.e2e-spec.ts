@@ -41,8 +41,8 @@ class AppModule implements NestModule {
   }
 }
 
-describe('Middleware consumer Controller route', () => {
-  it('applies middleware only to the specified Controller', async () => {
+describe('中间件按控制器类绑定：forRoutes(Controller)', () => {
+  it('只对传入 forRoutes() 的目标控制器生效，其他控制器的路由不会触发该中间件', async () => {
     executionOrder.length = 0;
     const app = await NestFactory.create(AppModule);
 
