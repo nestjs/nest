@@ -161,15 +161,59 @@ describe('streaming body', () => {
   });
 
   describe('openStreamingBody', () => {
+    it('should release the reader when a ReadableStream completes', async () => {
+      const stream = ReadableStream.from(['chunk']);
+      const iterator = openStreamingBody(stream);
+
+      await expect(iterator.next()).resolves.toEqual({
+        done: false,
+        value: 'chunk',
+      });
+      expect(stream.locked).toBe(true);
+      await expect(iterator.next()).resolves.toEqual({
+        done: true,
+        value: undefined,
+      });
+      expect(stream.locked).toBe(false);
+      await expect(iterator.return()).resolves.toBeUndefined();
+    });
+
+    it('should release the reader without swallowing a read error', async () => {
+      const error = new Error('read failed');
+      const stream = new ReadableStream({
+        pull(controller) {
+          controller.error(error);
+        },
+      });
+      const iterator = openStreamingBody(stream);
+
+      await expect(iterator.next()).rejects.toBe(error);
+      expect(stream.locked).toBe(false);
+    });
+
     it('should cancel a ReadableStream while a read is in progress', async () => {
       const onCancel = vi.fn();
-      const iterator = openStreamingBody(quietWebStream(onCancel));
+      const stream = quietWebStream(onCancel);
+      const iterator = openStreamingBody(stream);
       const read = iterator.next();
 
       await iterator.return();
 
       expect(onCancel).toHaveBeenCalledTimes(1);
       await expect(read).resolves.toEqual({ done: true, value: undefined });
+      expect(stream.locked).toBe(false);
+    });
+
+    it('should release the reader even when cancellation rejects', async () => {
+      const error = new Error('cleanup failed');
+      const stream = new ReadableStream({
+        cancel: () => Promise.reject(error),
+      });
+      const iterator = openStreamingBody(stream);
+
+      const cancellation = iterator.return();
+      expect(stream.locked).toBe(false);
+      await expect(cancellation).rejects.toBe(error);
     });
 
     it('should destroy a Readable while a read is in progress', async () => {
@@ -243,10 +287,12 @@ describe('streaming body', () => {
   describe('cancelStreamingBody', () => {
     it('should cancel the body of a Response', async () => {
       const onCancel = vi.fn();
+      const response = new Response(quietWebStream(onCancel));
 
-      await cancelStreamingBody(new Response(quietWebStream(onCancel)));
+      await cancelStreamingBody(response);
 
       expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(response.body?.locked).toBe(false);
     });
 
     it('should accept a Response with a null body', async () => {

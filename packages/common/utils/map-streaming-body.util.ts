@@ -69,15 +69,40 @@ function isBinary(value: unknown): boolean {
  */
 function openStreamingBody(body: any): BodyIterator {
   if (isFunction(body.getReader)) {
-    const reader = body.getReader();
+    let reader: ReadableStreamDefaultReader<unknown> | undefined =
+      body.getReader();
+    const release = () => {
+      reader?.releaseLock();
+      reader = undefined;
+    };
+    const cancel = async (reason?: unknown) => {
+      try {
+        return reader?.cancel(reason);
+      } finally {
+        // Cancel settles pending reads before the source's cleanup completes.
+        release();
+      }
+    };
     return {
-      next: () => reader.read(),
+      next: async () => {
+        try {
+          const result = await reader?.read();
+          if (result && !result.done) {
+            return result;
+          }
+          release();
+          return { done: true, value: undefined };
+        } catch (error) {
+          release();
+          throw error;
+        }
+      },
       return: async value => {
-        await reader.cancel();
+        await cancel();
         return { done: true, value };
       },
       throw: async error => {
-        await reader.cancel(error);
+        await cancel(error);
         throw error;
       },
     };

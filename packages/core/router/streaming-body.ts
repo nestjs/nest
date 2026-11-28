@@ -94,8 +94,36 @@ export function listenForStreamError(value: unknown): void {
  */
 export function openStreamingBody(source: BodySource): StreamingBodyIterator {
   if (isFunction((source as ReadableStream).getReader)) {
-    const reader = (source as ReadableStream).getReader();
-    return { next: () => reader.read(), return: () => reader.cancel() };
+    let reader: ReadableStreamDefaultReader<unknown> | undefined = (
+      source as ReadableStream
+    ).getReader();
+    const release = () => {
+      reader?.releaseLock();
+      reader = undefined;
+    };
+    return {
+      next: async () => {
+        try {
+          const result = await reader?.read();
+          if (result && !result.done) {
+            return result;
+          }
+          release();
+          return { done: true, value: undefined };
+        } catch (error) {
+          release();
+          throw error;
+        }
+      },
+      return: async () => {
+        try {
+          return reader?.cancel();
+        } finally {
+          // Cancel settles pending reads before the source's cleanup completes.
+          release();
+        }
+      },
+    };
   }
   const iterator = source[Symbol.asyncIterator]();
   return {

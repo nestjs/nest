@@ -249,8 +249,9 @@ describe('ClassSerializerInterceptor', () => {
             getType: () => 'http',
           } as ExecutionContext;
           const bytes = Buffer.from('bytes');
+          const source = create([...users(), 'text', bytes]);
           const next: CallHandler = {
-            handle: () => of(create([...users(), 'text', bytes])),
+            handle: () => of(source),
           };
 
           const result = await firstValueFrom(
@@ -263,6 +264,9 @@ describe('ClassSerializerInterceptor', () => {
             'text',
             bytes,
           ]);
+          if (source instanceof ReadableStream) {
+            expect(source.locked).toBe(false);
+          }
         },
       );
 
