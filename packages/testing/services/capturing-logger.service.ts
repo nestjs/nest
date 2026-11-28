@@ -4,6 +4,7 @@ import {
   LOG_LEVELS,
   type LogLevel,
 } from '@nestjs/common';
+import { isFunction } from '@nestjs/common/internal';
 import { inspect, isDeepStrictEqual } from 'util';
 
 /**
@@ -204,9 +205,9 @@ export class CapturingLogger extends ConsoleLogger {
         : this.getContextAndMessagesToPrint(args);
     // Evaluated once, for the entry and for printing.
     const resolvedMessages = parsed.messages.map(message =>
-      this.resolveMessage(message),
+      this.resolveCapturedMessage(message),
     );
-    const { messages, error } = this.extractJsonError(resolvedMessages);
+    const { messages, error } = this.extractCapturedError(resolvedMessages);
     const params = 'params' in parsed ? parsed.params : undefined;
     const stack =
       'stack' in parsed && typeof parsed.stack === 'string'
@@ -244,6 +245,42 @@ export class CapturingLogger extends ConsoleLogger {
         this.printStackTrace(stack!);
       }
     }
+  }
+
+  // ConsoleLogger has resolveMessage() and extractJsonError() since 12.1.1.
+  // An older "@nestjs/common" does not implement them, hence the copies below.
+  private resolveCapturedMessage(message: unknown): unknown {
+    if (isFunction(this.resolveMessage)) {
+      return this.resolveMessage(message);
+    }
+    if (isFunction(message)) {
+      const messageAsStr = Function.prototype.toString.call(message);
+      const isClass = messageAsStr.startsWith('class ');
+      if (isClass) {
+        return message.name;
+      }
+      return this.resolveCapturedMessage(message());
+    }
+    return message;
+  }
+
+  private extractCapturedError(messages: unknown[]): {
+    messages: unknown[];
+    error?: Error;
+  } {
+    if (isFunction(this.extractJsonError)) {
+      return this.extractJsonError(messages);
+    }
+    const errorIndex = messages.findIndex(message => message instanceof Error);
+    if (errorIndex === -1) {
+      return { messages };
+    }
+    const error = messages[errorIndex] as Error;
+    const remainingMessages =
+      errorIndex === 0
+        ? [error.message, ...messages.slice(1)]
+        : messages.filter((_, index) => index !== errorIndex);
+    return { messages: remainingMessages, error };
   }
 }
 

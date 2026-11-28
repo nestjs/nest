@@ -192,6 +192,32 @@ describe('CapturingLogger', () => {
 
       expect(logger.entries).toEqual([]);
     });
+
+    it('should use an overridden resolveMessage', () => {
+      class Sub extends CapturingLogger {
+        protected override resolveMessage(message: unknown): unknown {
+          return `sub:${String(message)}`;
+        }
+      }
+      const sub = new Sub();
+
+      sub.log('hello');
+
+      expect(sub.entries[0].message).toBe('sub:hello');
+    });
+
+    it('should use an overridden extractJsonError', () => {
+      class Sub extends CapturingLogger {
+        protected override extractJsonError(messages: unknown[]) {
+          return { messages: ['sub', ...messages] };
+        }
+      }
+      const sub = new Sub();
+
+      sub.error(new Error('Payment failed'));
+
+      expect(sub.entries[0].message).toBe('sub');
+    });
   });
 
   describe('queries', () => {
@@ -385,5 +411,117 @@ describe('CapturingLogger', () => {
       expect(Logger.isLevelEnabled('log')).toBe(false);
       expect(Logger.isLevelEnabled('warn')).toBe(true);
     });
+  });
+
+  // ConsoleLogger has resolveMessage() and extractJsonError() since 12.1.1.
+  // @nestjs/testing still accepts @nestjs/common ^12.0.0.
+  describe('with an @nestjs/common older than 12.1.1', () => {
+    const descriptors = new Map<string, PropertyDescriptor>();
+    // The methods of a ConsoleLogger from 12.1.1 on, to compare the copies with.
+    const newer = () =>
+      Object.fromEntries(
+        [...descriptors].map(([name, descriptor]) => [name, descriptor.value]),
+      );
+
+    beforeEach(() => {
+      for (const name of ['resolveMessage', 'extractJsonError']) {
+        descriptors.set(
+          name,
+          Object.getOwnPropertyDescriptor(ConsoleLogger.prototype, name)!,
+        );
+        Reflect.deleteProperty(ConsoleLogger.prototype, name);
+      }
+    });
+
+    afterEach(() => {
+      for (const [name, descriptor] of descriptors) {
+        Object.defineProperty(ConsoleLogger.prototype, name, descriptor);
+      }
+    });
+
+    it('should record a string message', () => {
+      logger.log('hello', 'App');
+
+      expect(logger.entries[0]).toMatchObject({
+        level: 'log',
+        message: 'hello',
+        context: 'App',
+      });
+    });
+
+    it('should evaluate a lazy message once', () => {
+      const message = vi.fn(() => 'expensive');
+
+      logger.debug(message);
+
+      expect(message).toHaveBeenCalledOnce();
+      expect(logger.entries[0].message).toBe('expensive');
+    });
+
+    it('should resolve a lazy message that returns another', () => {
+      logger.log(() => () => 'nested');
+
+      expect(logger.entries[0].message).toBe('nested');
+    });
+
+    it('should record a class message as its name', () => {
+      class Order {}
+
+      logger.log(Order);
+
+      expect(logger.entries[0].message).toBe('Order');
+    });
+
+    it('should use the message of an error logged as the message', () => {
+      const error = new Error('Payment failed');
+
+      logger.error(error);
+
+      expect(logger.entries[0]).toMatchObject({
+        level: 'error',
+        message: 'Payment failed',
+        error,
+      });
+    });
+
+    it('should keep an error passed after the message', () => {
+      const error = new Error('Payment failed');
+
+      logger.error('Checkout failed', error, 'Checkout');
+
+      expect(logger.entries[0]).toMatchObject({
+        message: 'Checkout failed',
+        context: 'Checkout',
+        error,
+      });
+    });
+
+    it.each([
+      ['a string', 'hello'],
+      ['a lazy message', () => 'lazy'],
+      ['a nested lazy message', () => () => 'nested'],
+      ['a class', class Order {}],
+    ])('should resolve %s as ConsoleLogger does', (_, message) => {
+      expect(logger['resolveCapturedMessage'](message)).toEqual(
+        newer().resolveMessage(message),
+      );
+    });
+
+    it.each([
+      ['no error', ['Checkout failed']],
+      ['an error as the message', [new Error('Payment failed')]],
+      [
+        'an error after the message',
+        ['Checkout failed', new Error('Payment failed'), 'retry'],
+      ],
+      ['two errors', [new Error('Payment failed'), new Error('Timeout')]],
+    ])(
+      'should extract the error from %s as ConsoleLogger does',
+      (_, messages) => {
+        expect(logger['extractCapturedError'](messages)).toEqual(
+          newer().extractJsonError(messages),
+        );
+      },
+    );
   });
 });
