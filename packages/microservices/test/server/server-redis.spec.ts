@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events';
 import { of } from 'rxjs';
-import { NO_MESSAGE_HANDLER } from '../../constants.js';
+import { NO_MESSAGE_HANDLER, REDIS_CLOSE_TIMEOUT } from '../../constants.js';
 import { BaseRpcContext } from '../../ctx-host/base-rpc.context.js';
 import { RedisContext } from '../../ctx-host/index.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
@@ -209,6 +209,66 @@ describe('ServerRedis', () => {
       expect(failingPub.disconnect).toHaveBeenCalledOnce();
       expect(sub.quit).toHaveBeenCalledOnce();
     });
+    describe('when Redis does not answer', () => {
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('should disconnect both clients after one "REDIS_CLOSE_TIMEOUT"', async () => {
+        const silentPub = createSilentClient();
+        const silentSub = createSilentClient();
+        untypedServer.pubClient = silentPub;
+        untypedServer.subClient = silentSub;
+        let isClosed = false;
+
+        const closing = server.close().then(() => (isClosed = true));
+        await vi.advanceTimersByTimeAsync(REDIS_CLOSE_TIMEOUT - 1);
+
+        expect(isClosed).toBe(false);
+        expect(silentPub.disconnect).not.toHaveBeenCalled();
+        expect(silentSub.disconnect).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await closing;
+
+        expect(silentPub.disconnect).toHaveBeenCalledOnce();
+        expect(silentSub.disconnect).toHaveBeenCalledOnce();
+      });
+
+      it('should not make the client that answers wait for the other one', async () => {
+        const silentPub = createSilentClient();
+        const answeringSub = { quit: vi.fn(), disconnect: vi.fn() };
+        untypedServer.pubClient = silentPub;
+        untypedServer.subClient = answeringSub;
+
+        const closing = server.close();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(answeringSub.quit).toHaveBeenCalledOnce();
+
+        await vi.advanceTimersByTimeAsync(REDIS_CLOSE_TIMEOUT);
+        await closing;
+
+        expect(silentPub.disconnect).toHaveBeenCalledOnce();
+        expect(answeringSub.disconnect).not.toHaveBeenCalled();
+      });
+
+      it('should neither wait nor leave a timer behind when Redis answers', async () => {
+        const answeringPub = { quit: vi.fn(), disconnect: vi.fn() };
+        const answeringSub = { quit: vi.fn(), disconnect: vi.fn() };
+        untypedServer.pubClient = answeringPub;
+        untypedServer.subClient = answeringSub;
+
+        await server.close();
+
+        expect(vi.getTimerCount()).toBe(0);
+        expect(answeringPub.disconnect).not.toHaveBeenCalled();
+        expect(answeringSub.disconnect).not.toHaveBeenCalled();
+      });
+    });
     it('should not unsubscribe nor wait without "gracefulShutdown"', async () => {
       const subscriber = { quit: vi.fn(), unsubscribe: vi.fn() };
       untypedServer.subClient = subscriber;
@@ -317,6 +377,65 @@ describe('ServerRedis', () => {
         const neverListened = new ServerRedis({ gracefulShutdown: true });
 
         await expect(neverListened.close()).resolves.toBeUndefined();
+      });
+
+      describe('when Redis does not confirm that the subscriber unsubscribed', () => {
+        beforeEach(() => {
+          vi.useFakeTimers();
+        });
+        afterEach(() => {
+          vi.useRealTimers();
+        });
+
+        it.each([
+          { command: 'unsubscribe', options: {} },
+          { command: 'punsubscribe', options: { wildcards: true } },
+        ] as const)(
+          'should disconnect the subscriber after "REDIS_CLOSE_TIMEOUT", then go on closing ("$command")',
+          async ({ command, options }) => {
+            const { gracefulServer, publisher, waitSpy } =
+              createGracefulServer(options);
+            const silentSubscriber = createSilentClient();
+            Object.assign(gracefulServer, { subClient: silentSubscriber });
+
+            const closing = gracefulServer.close();
+            await vi.advanceTimersByTimeAsync(REDIS_CLOSE_TIMEOUT - 1);
+
+            expect(silentSubscriber[command]).toHaveBeenCalledOnce();
+            expect(silentSubscriber.disconnect).not.toHaveBeenCalled();
+            expect(waitSpy).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(1);
+            await closing;
+
+            const [disconnected] =
+              silentSubscriber.disconnect.mock.invocationCallOrder;
+            const [waited] = waitSpy.mock.invocationCallOrder;
+            const [publisherClosed] = publisher.quit.mock.invocationCallOrder;
+            expect(disconnected).toBeLessThan(waited);
+            expect(waited).toBeLessThan(publisherClosed);
+          },
+        );
+
+        it('should leave the publisher open for the handlers in flight', async () => {
+          const { gracefulServer, publisher, waitSpy } = createGracefulServer();
+          Object.assign(publisher, { disconnect: vi.fn() });
+          Object.assign(gracefulServer, { subClient: createSilentClient() });
+          let finish!: () => void;
+          waitSpy.mockReturnValue(new Promise<void>(res => (finish = res)));
+
+          const closing = gracefulServer.close();
+          await vi.advanceTimersByTimeAsync(REDIS_CLOSE_TIMEOUT);
+
+          expect(waitSpy).toHaveBeenCalledOnce();
+          expect(publisher.quit).not.toHaveBeenCalled();
+          expect((publisher as any).disconnect).not.toHaveBeenCalled();
+
+          finish();
+          await closing;
+
+          expect(publisher.quit).toHaveBeenCalledOnce();
+        });
       });
     });
   });
@@ -1017,3 +1136,27 @@ describe('ServerRedis', () => {
     });
   });
 });
+
+/**
+ * Stands in for an ioredis client whose server does not answer: its commands
+ * stay pending until it is disconnected, which fails them as ioredis does.
+ */
+function createSilentClient() {
+  let isDisconnected = false;
+  const failCommands: Array<(err: Error) => void> = [];
+  const sendCommand = () =>
+    isDisconnected
+      ? Promise.reject(new Error('Connection is closed.'))
+      : new Promise((_, reject) => failCommands.push(reject));
+  return {
+    quit: vi.fn(sendCommand),
+    unsubscribe: vi.fn(sendCommand),
+    punsubscribe: vi.fn(sendCommand),
+    disconnect: vi.fn(() => {
+      isDisconnected = true;
+      failCommands
+        .splice(0)
+        .forEach(fail => fail(new Error('Connection is closed.')));
+    }),
+  };
+}

@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import { AddressInfo, createServer } from 'net';
 import { ClientRedis } from '../../client/client-redis.js';
+import { REDIS_CLOSE_TIMEOUT } from '../../constants.js';
 
 /**
  * Stands in for an ioredis client. Like ioredis, it emits the connection
@@ -757,6 +758,75 @@ describe('ClientRedis', () => {
       expect(untypedClient.pubClient).toBeNull();
       expect(untypedClient.subClient).toBeNull();
       expect(untypedClient.isManuallyClosed).toBe(false);
+    });
+    describe('when Redis does not answer', () => {
+      // Its commands stay pending until it is disconnected, which fails them
+      // as ioredis does
+      function createSilentClient() {
+        let failQuit: ((err: Error) => void) | undefined;
+        return {
+          quit: vi.fn(() => new Promise((_, reject) => (failQuit = reject))),
+          disconnect: vi.fn(() =>
+            failQuit?.(new Error('Connection is closed.')),
+          ),
+        };
+      }
+
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('should disconnect both clients after one "REDIS_CLOSE_TIMEOUT"', async () => {
+        const silentPub = createSilentClient();
+        const silentSub = createSilentClient();
+        untypedClient.pubClient = silentPub;
+        untypedClient.subClient = silentSub;
+        let isClosed = false;
+
+        const closing = client.close().then(() => (isClosed = true));
+        await vi.advanceTimersByTimeAsync(REDIS_CLOSE_TIMEOUT - 1);
+
+        expect(isClosed).toBe(false);
+        expect(silentPub.disconnect).not.toHaveBeenCalled();
+        expect(silentSub.disconnect).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await closing;
+
+        expect(silentPub.disconnect).toHaveBeenCalledOnce();
+        expect(silentSub.disconnect).toHaveBeenCalledOnce();
+      });
+
+      it('should not make the client that answers wait for the other one', async () => {
+        const silentPub = createSilentClient();
+        sub.disconnect = vi.fn();
+        untypedClient.pubClient = silentPub;
+
+        const closing = client.close();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(subClose).toHaveBeenCalledOnce();
+
+        await vi.advanceTimersByTimeAsync(REDIS_CLOSE_TIMEOUT);
+        await closing;
+
+        expect(silentPub.disconnect).toHaveBeenCalledOnce();
+        expect(sub.disconnect).not.toHaveBeenCalled();
+      });
+
+      it('should neither wait nor leave a timer behind when Redis answers', async () => {
+        pub.disconnect = vi.fn();
+        sub.disconnect = vi.fn();
+
+        await client.close();
+
+        expect(vi.getTimerCount()).toBe(0);
+        expect(pub.disconnect).not.toHaveBeenCalled();
+        expect(sub.disconnect).not.toHaveBeenCalled();
+      });
     });
     it('should call pending callbacks with connection closed error', async () => {
       await client.close();

@@ -1,4 +1,8 @@
-import { REDIS_DEFAULT_HOST, REDIS_DEFAULT_PORT } from '../constants.js';
+import {
+  REDIS_CLOSE_TIMEOUT,
+  REDIS_DEFAULT_HOST,
+  REDIS_DEFAULT_PORT,
+} from '../constants.js';
 import {
   RedisEvents,
   RedisEventsMap,
@@ -75,19 +79,41 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     // their events are ignored, so a `connect()` call made while they quit
     // must not be treated as closed
     this.isManuallyClosed = false;
-    pubClient && (await this.quitClient(pubClient));
-    subClient && (await this.quitClient(subClient));
+    // Together, so that two clients Redis does not answer take one
+    // `REDIS_CLOSE_TIMEOUT`, not two
+    await Promise.all(
+      [pubClient, subClient].map(client => client && this.quitClient(client)),
+    );
   }
   // `quit()` rejects when the command cannot be sent (e.g., while
-  // reconnecting with the offline queue disabled), which would leave the
-  // other client open and `close()` half done. Close the connection right
-  // away instead.
+  // reconnecting with the offline queue disabled), and waits for a reply that
+  // never comes from a server that is frozen, or over a connection that is
+  // dead but still open. `close()` would fail half done, or never return.
+  // Close the connection right away instead.
   private async quitClient(client: Redis) {
+    let isAnswered = false;
     try {
-      await client.quit();
+      isAnswered = await this.isAnsweredInTime(client.quit());
     } catch {
+      // Not sent
+    }
+    if (!isAnswered) {
       client.disconnect();
     }
+  }
+
+  /**
+   * Whether Redis answers a command sent while closing within
+   * `REDIS_CLOSE_TIMEOUT`. Rejects when the command does.
+   */
+  private isAnsweredInTime(command: Promise<unknown>): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      Promise.resolve(command).then(() => true),
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(false), REDIS_CLOSE_TIMEOUT);
+      }),
+    ]).finally(() => clearTimeout(timer));
   }
 
   public connect(): Promise<any> {

@@ -4,6 +4,9 @@ export const TCP_DEFAULT_PORT = 3000;
 export const TCP_DEFAULT_HOST = 'localhost';
 export const REDIS_DEFAULT_PORT = 6379;
 export const REDIS_DEFAULT_HOST = 'localhost';
+// How long, in milliseconds, Redis has to answer a command sent while closing
+// ("quit", "unsubscribe") before the client is disconnected instead
+export const REDIS_CLOSE_TIMEOUT = 5000;
 export const NATS_DEFAULT_URL = 'nats://localhost:4222';
 export const MQTT_DEFAULT_URL = 'mqtt://localhost:1883';
 export const GRPC_DEFAULT_URL = 'localhost:5000';
