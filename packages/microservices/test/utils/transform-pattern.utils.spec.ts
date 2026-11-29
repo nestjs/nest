@@ -312,3 +312,34 @@ describe('transformPatternToRoute key order', () => {
     localeCompare.mockRestore();
   });
 });
+
+describe('transformPatternToRoute under another locale', () => {
+  // A client and a server must build the same route for a pattern whatever
+  // locale ($LANG) each process runs under: the brokers route on it.
+  const localeCompare = String.prototype.localeCompare;
+  const runUnderLocale = (locale: string) =>
+    vi.spyOn(String.prototype, 'localeCompare').mockImplementation(function (
+      this: string,
+      that,
+      locales,
+      options,
+    ) {
+      return localeCompare.call(this, that, locales ?? locale, options);
+    });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('should sort the keys as under an English locale', () => {
+    const pattern = { host: 'h', channel: 'c', Cmd: 1, cmd: 2, aa: 3, z: 4 };
+    const expected = transformPatternToRoute(pattern);
+    expect(expected).toBe(
+      '{"aa":3,"channel":"c","cmd":2,"Cmd":1,"host":"h","z":4}',
+    );
+
+    for (const locale of ['cs', 'da', 'et', 'lt']) {
+      runUnderLocale(locale);
+      expect(transformPatternToRoute(pattern)).toBe(expected);
+      vi.restoreAllMocks();
+    }
+  });
+});

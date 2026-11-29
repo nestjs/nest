@@ -25,7 +25,10 @@ function sortKeys(keys: string[]): string[] {
     (NON_ASCII.test(key) ? otherKeys : asciiKeys).push(key);
   }
   return [
-    ...asciiKeys.sort((a, b) => ('' + a).localeCompare(b)),
+    // A fixed locale: the client and the server each build the route, and
+    // the locale of their processes ($LANG) may collate keys differently
+    // (e.g. "ch" after "h" in Czech), so their routes would not match.
+    ...asciiKeys.sort((a, b) => ('' + a).localeCompare(b, 'en')),
     ...otherKeys.sort(),
   ];
 }
