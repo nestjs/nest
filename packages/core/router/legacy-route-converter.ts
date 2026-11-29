@@ -32,13 +32,11 @@ export class LegacyRouteConverter {
       : () => {};
 
     if (normalizedRoute.endsWith('/(.*)/')) {
-      const index = route.lastIndexOf('(.*)');
-      const convertedRoute =
-        route
-          .slice(0, index)
-          .replaceAll(/\/\*(?=\/)/g, (_match, offset) => `/*path${offset}`) +
-        '{*path}' +
-        route.slice(index + 4);
+      const convertedRoute = this.convertTrailingWildcard(
+        route,
+        '(.*)',
+        '{*path}',
+      );
       // Skip printing warning for the "all" wildcard.
       if (normalizedRoute !== '/(.*)/') {
         printWarning(route, convertedRoute);
@@ -47,13 +45,11 @@ export class LegacyRouteConverter {
     }
 
     if (normalizedRoute.endsWith('/*/')) {
-      const index = route.lastIndexOf('*');
-      const convertedRoute =
-        route
-          .slice(0, index)
-          .replaceAll(/\/\*(?=\/)/g, (_match, offset) => `/*path${offset}`) +
-        '{*path}' +
-        route.slice(index + 1);
+      const convertedRoute = this.convertTrailingWildcard(
+        route,
+        '*',
+        '{*path}',
+      );
       // Skip printing warning for the "all" wildcard.
       if (normalizedRoute !== '/*/') {
         printWarning(route, convertedRoute);
@@ -62,27 +58,39 @@ export class LegacyRouteConverter {
     }
 
     if (normalizedRoute.endsWith('/+/')) {
-      const convertedRoute = route.replace('/+', '/*path');
+      const convertedRoute = this.convertTrailingWildcard(route, '+', '*path');
       printWarning(route, convertedRoute);
       return convertedRoute;
     }
 
     // When route includes any wildcard segments in the middle.
     if (normalizedRoute.includes('/*/')) {
-      // Replace each "*" segment with a named parameter, using a different name
-      // for each. Match "/*" with a lookahead for the following "/" so the
-      // trailing slash is not consumed. Consuming it made two adjacent "/*/*/"
-      // segments share a slash, so only the first one got converted and the
-      // second was left as an unnamed "*" that path-to-regexp still rejects.
-      const convertedRoute = route.replaceAll(
-        /\/\*(?=\/)/g,
-        (match, offset) => `/*path${offset}`,
-      );
+      const convertedRoute = this.convertMidPathWildcards(route);
       printWarning(route, convertedRoute);
       return convertedRoute;
     }
 
     return route;
+  }
+
+  private static convertTrailingWildcard(
+    route: string,
+    wildcard: string,
+    replacement: string,
+  ): string {
+    const index = route.lastIndexOf(wildcard);
+    return (
+      this.convertMidPathWildcards(route.slice(0, index)) +
+      replacement +
+      route.slice(index + wildcard.length)
+    );
+  }
+
+  private static convertMidPathWildcards(route: string): string {
+    return route.replaceAll(
+      /\/\*(?=\/)/g,
+      (_match, offset) => `/*path${offset}`,
+    );
   }
 
   static printError(route: string): void {
