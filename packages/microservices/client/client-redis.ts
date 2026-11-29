@@ -12,7 +12,12 @@ import {
 } from '../interfaces/index.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
-import { isNumber, isString, loadPackage } from '@nestjs/common/internal';
+import {
+  isNil,
+  isNumber,
+  isString,
+  loadPackage,
+} from '@nestjs/common/internal';
 
 // To enable type safety for Redis. This cant be uncommented by default
 // because it would require the user to install the ioredis package even if they dont use Redis
@@ -381,7 +386,7 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
         );
         return;
       }
-      if (isDisposed || err) {
+      if (isDisposed || !isNil(err)) {
         return callback({
           err,
           response,

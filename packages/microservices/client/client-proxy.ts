@@ -172,7 +172,7 @@ export abstract class ClientProxy<
     observer: Observer<T>,
   ): (packet: WritePacket) => void {
     return ({ err, response, isDisposed }: WritePacket) => {
-      if (err) {
+      if (!isNil(err)) {
         return observer.error(this.serializeError(err));
       } else if (response !== undefined && isDisposed) {
         observer.next(this.serializeResponse(response));

@@ -1,4 +1,5 @@
 import { Logger, type Type } from '@nestjs/common';
+import { isNil } from '@nestjs/common/internal';
 import * as net from 'net';
 import { EmptyError, fromEvent, lastValueFrom } from 'rxjs';
 import { map, mergeWith, share, take, tap } from 'rxjs/operators';
@@ -139,7 +140,7 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
     if (!callback) {
       return undefined;
     }
-    if (isDisposed || err) {
+    if (isDisposed || !isNil(err)) {
       return callback({
         err,
         response,

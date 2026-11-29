@@ -338,6 +338,22 @@ describe('ClientNats', () => {
     let callback: ReturnType<typeof vi.fn>, subscription;
 
     describe('not completed', () => {
+      it('should dispose the request when the error is falsy', async () => {
+        callback = vi.fn();
+        subscription = client.createSubscriptionHandler(
+          msg,
+          callback as (packet: WritePacket) => any,
+        );
+        const packet = { err: 0, id: responseMessage.id };
+        await subscription(undefined, {
+          data: JSON.stringify(packet),
+          json: () => packet,
+        });
+        expect(callback).toHaveBeenCalledWith(
+          expect.objectContaining({ err: 0, isDisposed: true }),
+        );
+      });
+
       beforeEach(async () => {
         callback = vi.fn();
 

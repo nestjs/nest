@@ -77,6 +77,33 @@ describe('ClientProxy', function () {
         fn({ data, isDisposed: true } as any);
         expect(complete).toHaveBeenCalled();
       });
+
+      [0, '', false].forEach(err => {
+        it(`"error" when the error is ${JSON.stringify(err)}`, () => {
+          const testClient = new TestClientProxy();
+          const error = vi.fn();
+          const next = vi.fn();
+          const complete = vi.fn();
+          const fn = testClient['createObserver']({ error, next, complete });
+
+          fn({ err, isDisposed: true });
+          expect(error).toHaveBeenCalledWith(err);
+          expect(next).not.toHaveBeenCalled();
+          expect(complete).not.toHaveBeenCalled();
+        });
+      });
+
+      it(`"next" when the error is null`, () => {
+        const testClient = new TestClientProxy();
+        const error = vi.fn();
+        const next = vi.fn();
+        const complete = vi.fn();
+        const fn = testClient['createObserver']({ error, next, complete });
+
+        fn({ err: null, response: 'test' });
+        expect(next).toHaveBeenCalledWith('test');
+        expect(error).not.toHaveBeenCalled();
+      });
     });
   });
 

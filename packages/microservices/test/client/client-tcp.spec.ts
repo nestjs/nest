@@ -160,6 +160,18 @@ describe('ClientTCP', () => {
         });
       });
     });
+    describe('when the error is falsy', () => {
+      it('should emit a disposed callback with the error', async () => {
+        callback = vi.fn();
+        client['routingMap'].set(id, callback);
+        await client.handleResponse({ id, err: 0 });
+        expect(callback).toHaveBeenCalledWith({
+          err: 0,
+          response: undefined,
+          isDisposed: true,
+        });
+      });
+    });
     describe('when the deserializer fails', () => {
       const error = new TypeError('Cannot read properties of undefined');
       let logError: ReturnType<typeof vi.spyOn>;

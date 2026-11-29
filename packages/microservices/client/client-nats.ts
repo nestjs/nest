@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { isObject, loadPackage } from '@nestjs/common/internal';
+import { isNil, isObject, loadPackage } from '@nestjs/common/internal';
 import { randomBytes } from 'crypto';
 import { EventEmitter } from 'events';
 import { NATS_DEFAULT_URL } from '../constants.js';
@@ -295,7 +295,7 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
         return undefined;
       }
       const { err, response, isDisposed } = message;
-      if (isDisposed || err) {
+      if (isDisposed || !isNil(err)) {
         return callback({
           err,
           response,

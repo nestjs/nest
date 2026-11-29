@@ -348,6 +348,19 @@ describe('ClientRedis', () => {
       it('should clean routingMap', () => {
         expect(client['routingMap'].has(id)).toBe(false);
       });
+      it('should dispose the request when the error is falsy', async () => {
+        const errorCallback = vi.fn();
+        client['routingMap'].set(id, errorCallback);
+        await client.createResponseCallback()(
+          channel,
+          Buffer.from(JSON.stringify({ err: 0, id })),
+        );
+        expect(errorCallback).toHaveBeenCalledWith({
+          err: 0,
+          response: undefined,
+          isDisposed: true,
+        });
+      });
     });
 
     describe('when publishing throws', () => {

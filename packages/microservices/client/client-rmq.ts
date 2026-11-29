@@ -560,7 +560,7 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       return callback?.({ err: error, isDisposed: true });
     }
     const { err, response, isDisposed } = incomingResponse;
-    if (isDisposed || err) {
+    if (isDisposed || !isNil(err)) {
       return callback?.({
         err,
         response,

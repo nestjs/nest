@@ -1117,6 +1117,16 @@ describe('ClientRMQ', function () {
       });
     });
     describe('when disposed', () => {
+      it('should dispose the request when the error is falsy', async () => {
+        const errorCallback = vi.fn();
+        await client.handleMessage({ err: 0 }, errorCallback);
+        expect(errorCallback).toHaveBeenCalledWith({
+          err: 0,
+          response: undefined,
+          isDisposed: true,
+        });
+      });
+
       let callback: ReturnType<typeof vi.fn>;
 
       beforeEach(() => {

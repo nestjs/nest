@@ -33,6 +33,7 @@ import { Logger } from '@nestjs/common';
 import {
   loadPackage,
   loadPackageSync,
+  isNil,
   isObject,
 } from '@nestjs/common/internal';
 import { createRequire } from 'module';
@@ -387,7 +388,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
       if (!callback) {
         return undefined;
       }
-      if (isDisposed || err) {
+      if (isDisposed || !isNil(err)) {
         return callback({
           err,
           response,
