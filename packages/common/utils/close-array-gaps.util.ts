@@ -71,8 +71,8 @@ export function closeArrayGaps(value: unknown): void {
         items.forEach((item, index) => (current[index] = item));
         current.length = items.length;
       }
-      for (const item of items) {
-        stack.push(item);
+      for (const key of Object.keys(current)) {
+        stack.push((current as Record<string, unknown>)[key]);
       }
       continue;
     }

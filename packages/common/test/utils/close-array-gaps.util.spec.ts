@@ -57,6 +57,15 @@ describe('closeArrayGaps', () => {
     expect(array.extra).toBe('x');
   });
 
+  it('should close the gaps of arrays under non-index properties', () => {
+    const inner: string[] = [];
+    inner[2] = 'z';
+    const array: any = ['a'];
+    array.extra = inner;
+    closeArrayGaps(array);
+    expect(inner).toEqual(['z']);
+  });
+
   it('should leave arrays that cannot be changed as they are', () => {
     const array: string[] = [];
     array[2] = 'a';
