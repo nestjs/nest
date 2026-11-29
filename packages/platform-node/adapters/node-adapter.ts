@@ -779,7 +779,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
           acceptHeaderValue,
           versioningOptions.key,
         );
-        if (isUndefined(headerVersion)) {
+        if (!headerVersion) {
           if (Array.isArray(version) && version.includes(VERSION_NEUTRAL)) {
             return handler(req, res, next);
           }
@@ -798,7 +798,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
       return (req, res, next) => {
         const customHeaderVersionParameter: string | undefined =
           req.headers?.[versioningOptions.header.toLowerCase()];
-        if (isUndefined(customHeaderVersionParameter)) {
+        if (!customHeaderVersionParameter) {
           if (Array.isArray(version) && version.includes(VERSION_NEUTRAL)) {
             return handler(req, res, next);
           }

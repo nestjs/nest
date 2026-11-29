@@ -652,6 +652,25 @@ describe('middleware utils', () => {
         });
       });
 
+      it('should treat an empty version like no version', () => {
+        const header: VersioningOptions = {
+          type: VersioningType.HEADER,
+          header: 'X-Version',
+        };
+        const mediaType: VersioningOptions = {
+          type: VersioningType.MEDIA_TYPE,
+          key: 'v=',
+        };
+        expect(isExcluded('/birds/3', { 'x-version': '' }, header)).toBe(true);
+        expect(isExcluded('/cats/3', { 'x-version': '' }, header)).toBe(false);
+        expect(
+          isExcluded('/birds/3', { accept: 'application/json;v=' }, mediaType),
+        ).toBe(true);
+        expect(
+          isExcluded('/cats/3', { accept: 'application/json;v=' }, mediaType),
+        ).toBe(false);
+      });
+
       it('should read the version of the Accept header with media type versioning', () => {
         const versioning: VersioningOptions = {
           type: VersioningType.MEDIA_TYPE,

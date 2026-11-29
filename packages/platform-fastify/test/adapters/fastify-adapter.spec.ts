@@ -2328,6 +2328,29 @@ describe('FastifyAdapter', () => {
       expect(res.statusCode).toBe(200);
     });
 
+    it.each<
+      [
+        VersioningType.MEDIA_TYPE | VersioningType.HEADER,
+        Record<string, string>,
+      ]
+    >([
+      [VersioningType.HEADER, { 'x-api-version': '' }],
+      [VersioningType.MEDIA_TYPE, { accept: 'application/json;v=' }],
+    ])(
+      'should serve a version-neutral route when the version is empty (versioning type %s)',
+      async (type, headers) => {
+        registerVersionNeutralRoute(type);
+        await fastifyAdapter.getInstance().ready();
+
+        const res = await fastifyAdapter.inject({
+          method: 'GET',
+          url: '/neutral',
+          headers,
+        });
+        expect(res.statusCode).toBe(200);
+      },
+    );
+
     describe('when the extractor of custom versioning throws', () => {
       const handler = vi.fn(() => 'found');
       const middleware = vi.fn((_req, _res, next: Function) => next());

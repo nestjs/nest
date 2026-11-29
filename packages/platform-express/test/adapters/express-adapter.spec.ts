@@ -4,6 +4,9 @@ import {
   RequestMethod,
   StreamableFile,
   UnauthorizedException,
+  VERSION_NEUTRAL,
+  VersioningOptions,
+  VersioningType,
 } from '@nestjs/common';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { EventEmitter } from 'events';
@@ -958,6 +961,38 @@ describe('ExpressAdapter', () => {
       status => {
         const error = createHttpError(status, 'internal detail');
         expect(expressAdapter.mapException(error)).toBe(error);
+      },
+    );
+  });
+  describe('applyVersionFilter', () => {
+    it.each<[string, VersioningOptions, Record<string, string>]>([
+      [
+        'HEADER',
+        { type: VersioningType.HEADER, header: 'X-API-Version' },
+        { 'x-api-version': '' },
+      ],
+      [
+        'MEDIA_TYPE',
+        { type: VersioningType.MEDIA_TYPE, key: 'v=' },
+        { accept: 'application/json;v=' },
+      ],
+    ])(
+      'should treat an empty version like no version (%s versioning)',
+      (_, options, headers) => {
+        const handler = vi.fn();
+        const next = vi.fn();
+        const call = (version: any) =>
+          expressAdapter.applyVersionFilter(handler, version, options)(
+            { headers } as any,
+            {} as any,
+            next,
+          );
+
+        call(['1', VERSION_NEUTRAL]);
+        expect(handler).toHaveBeenCalledOnce();
+
+        call('1');
+        expect(next).toHaveBeenCalledOnce();
       },
     );
   });

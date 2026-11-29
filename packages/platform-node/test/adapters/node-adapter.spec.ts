@@ -2765,6 +2765,38 @@ describe('NodeAdapter', () => {
       },
     );
 
+    it.each<[string, VersioningOptions, Record<string, string>]>([
+      [
+        'HEADER',
+        { type: VersioningType.HEADER, header: 'X-API-Version' },
+        { 'x-api-version': '' },
+      ],
+      [
+        'MEDIA_TYPE',
+        { type: VersioningType.MEDIA_TYPE, key: 'v=' },
+        { accept: 'application/json;v=' },
+      ],
+    ])(
+      'should treat an empty version like no version (%s versioning)',
+      (_, versioningOptions, headers) => {
+        call(
+          adapter.applyVersionFilter(
+            handler,
+            ['1', VERSION_NEUTRAL],
+            versioningOptions,
+          ),
+          headers,
+        );
+        expect(handler).toHaveBeenCalledOnce();
+
+        call(
+          adapter.applyVersionFilter(handler, '1', versioningOptions),
+          headers,
+        );
+        expect(next).toHaveBeenCalledOnce();
+      },
+    );
+
     describe('with HEADER versioning', () => {
       const options: VersioningOptions = {
         type: VersioningType.HEADER,

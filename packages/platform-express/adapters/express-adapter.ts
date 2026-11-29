@@ -650,7 +650,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         );
 
         // No version was supplied
-        if (isUndefined(headerVersion)) {
+        if (!headerVersion) {
           if (Array.isArray(version)) {
             if (version.includes(VERSION_NEUTRAL)) {
               return handler(req, res, next);
@@ -682,7 +682,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
           req.headers?.[versioningOptions.header.toLowerCase()];
 
         // No version was supplied
-        if (isUndefined(customHeaderVersionParameter)) {
+        if (!customHeaderVersionParameter) {
           if (Array.isArray(version)) {
             if (version.includes(VERSION_NEUTRAL)) {
               return handler(req, res, next);

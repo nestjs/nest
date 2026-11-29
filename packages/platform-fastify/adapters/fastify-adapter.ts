@@ -407,7 +407,7 @@ export class FastifyAdapter<
           this.versioningOptions.key,
         );
 
-        return isUndefined(headerVersion)
+        return !headerVersion
           ? VERSION_NEUTRAL // No version was supplied
           : headerVersion;
       }
@@ -417,7 +417,7 @@ export class FastifyAdapter<
           req.headers?.[this.versioningOptions.header] ||
           req.headers?.[this.versioningOptions.header.toLowerCase()];
 
-        return isUndefined(customHeaderVersionParameter)
+        return !customHeaderVersionParameter
           ? VERSION_NEUTRAL // No version was supplied
           : customHeaderVersionParameter;
       }

@@ -486,13 +486,15 @@ function getRequestedVersions(
     case VersioningType.HEADER:
       version =
         headers[versioningOptions.header] ||
-        headers[versioningOptions.header.toLowerCase()];
+        headers[versioningOptions.header.toLowerCase()] ||
+        undefined;
       break;
     case VersioningType.MEDIA_TYPE:
-      version = getMediaTypeVersion(
-        headers['Accept'] || headers['accept'],
-        versioningOptions.key,
-      );
+      version =
+        getMediaTypeVersion(
+          headers['Accept'] || headers['accept'],
+          versioningOptions.key,
+        ) || undefined;
       break;
     case VersioningType.CUSTOM:
       try {
