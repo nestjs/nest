@@ -224,7 +224,8 @@ const NON_CANONICAL_PATH =
 /**
  * Binds {@link evaluateCrossOriginRequest} to an HTTP adapter: reads the
  * request through the adapter accessors and turns a rejection into a
- * `ForbiddenException`, so exception filters shape the `403` response.
+ * `ForbiddenException` whose `cause` is the `CrossOriginDeniedReason`, so
+ * exception filters shape the `403` response and can branch on the reason.
  *
  * Used by `app.enableCsrfProtection()`.
  */
@@ -339,7 +340,9 @@ export class CrossOriginProtection<TRequest = any> {
     if (decision.allowed) {
       return undefined;
     }
-    return new ForbiddenException(DENIED_MESSAGES[decision.reason]);
+    return new ForbiddenException(DENIED_MESSAGES[decision.reason], {
+      cause: decision.reason,
+    });
   }
 
   private onNonBooleanExcludeResult(result: unknown) {

@@ -322,6 +322,37 @@ describe('CrossOriginProtection', () => {
     expect(error!.getStatus()).toBe(403);
   });
 
+  it('exposes the denial reason as the exception cause', () => {
+    const protection = new CrossOriginProtection(adapter);
+    const cases = [
+      {
+        reason: 'cross-origin-sec-fetch-site',
+        headers: crossSitePost('/items').headers,
+        message: 'Cross-origin request detected from Sec-Fetch-Site header',
+      },
+      {
+        reason: 'cross-origin-origin-header',
+        headers: { host: 'app.example', origin: 'https://evil.example' },
+        message:
+          'Cross-origin request detected, and/or browser is out of date: ' +
+          'Sec-Fetch-Site is missing, and Origin does not match Host',
+      },
+    ];
+    for (const { reason, headers, message } of cases) {
+      const error = protection.check({
+        method: 'POST',
+        url: '/items',
+        headers,
+      });
+      expect(error!.cause).toBe(reason);
+      expect(error!.getResponse()).toEqual({
+        message,
+        error: 'Forbidden',
+        statusCode: 403,
+      });
+    }
+  });
+
   it('returns undefined for same-origin requests', () => {
     const protection = new CrossOriginProtection(adapter);
     expect(
