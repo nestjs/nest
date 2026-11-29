@@ -105,14 +105,7 @@ export class WebSocketsController {
       : (instanceWrapperId as string);
     const instanceWrapper = isInstanceWrapper
       ? (instanceOrWrapper as InstanceWrapper<NestGateway>)
-      : ({
-          instance,
-          metatype,
-          id: targetInstanceWrapperId,
-          isDependencyTreeStatic: () => true,
-          isDependencyTreeDurable: () => false,
-          getEnhancersMetadata: (): InstanceWrapper[] => [],
-        } as InstanceWrapper<NestGateway>);
+      : this.toStaticWrapper(instance, metatype, targetInstanceWrapperId);
     const gatewayMetatype = metatype ?? instance.constructor;
     const options = Reflect.getMetadata(GATEWAY_OPTIONS, gatewayMetatype) || {};
     const port = Reflect.getMetadata(PORT_METADATA, gatewayMetatype) ?? 0;
@@ -127,6 +120,21 @@ export class WebSocketsController {
       targetModuleKey,
       targetInstanceWrapperId,
     );
+  }
+
+  private toStaticWrapper(
+    instance: NestGateway,
+    metatype: InstanceWrapper['metatype'],
+    id: string,
+  ): InstanceWrapper<NestGateway> {
+    return {
+      instance,
+      metatype,
+      id,
+      isDependencyTreeStatic: () => true,
+      isDependencyTreeDurable: () => false,
+      getEnhancersMetadata: (): InstanceWrapper[] => [],
+    } as InstanceWrapper<NestGateway>;
   }
 
   public subscribeToServerEvents<T extends GatewayMetadata>(
@@ -153,14 +161,11 @@ export class WebSocketsController {
     const instanceWrapper =
       'instance' in (instanceOrWrapper as object)
         ? (instanceOrWrapper as InstanceWrapper<NestGateway>)
-        : ({
-            instance: instanceOrWrapper,
-            metatype: (instanceOrWrapper as NestGateway).constructor,
-            id: instanceWrapperId,
-            isDependencyTreeStatic: () => true,
-            isDependencyTreeDurable: () => false,
-            getEnhancersMetadata: (): InstanceWrapper[] => [],
-          } as InstanceWrapper<NestGateway>);
+        : this.toStaticWrapper(
+            instanceOrWrapper as NestGateway,
+            (instanceOrWrapper as NestGateway).constructor,
+            instanceWrapperId,
+          );
     const { instance } = instanceWrapper;
     const nativeMessageHandlers = this.metadataExplorer.explore(instance);
     const isStatic = instanceWrapper.isDependencyTreeStatic();
