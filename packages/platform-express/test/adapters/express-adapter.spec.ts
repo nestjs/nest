@@ -8,7 +8,9 @@ import {
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { EventEmitter } from 'events';
 import express from 'express';
+import * as http from 'http';
 import createHttpError from 'http-errors';
+import type { AddressInfo } from 'net';
 import { PassThrough, Readable, Writable } from 'stream';
 import request from 'supertest';
 
@@ -960,5 +962,69 @@ describe('ExpressAdapter', () => {
         expect(expressAdapter.mapException(error)).toBe(error);
       },
     );
+  });
+
+  describe('kept-alive connections while shutting down', () => {
+    let agent: http.Agent;
+
+    beforeEach(() => {
+      agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    });
+
+    afterEach(async () => {
+      agent.destroy();
+      await expressAdapter.close();
+    });
+
+    const listen = async () => {
+      expressAdapter.initHttpServer({});
+      await new Promise<void>(resolve =>
+        expressAdapter.listen(0, '127.0.0.1', resolve),
+      );
+      return (expressAdapter.getHttpServer().address() as AddressInfo).port;
+    };
+
+    const get = (port: number) =>
+      new Promise<http.IncomingMessage>((resolve, reject) => {
+        http
+          .get({ host: '127.0.0.1', port, path: '/', agent }, res =>
+            res.resume().on('end', () => resolve(res)),
+          )
+          .on('error', reject);
+      });
+
+    it('should close the connection of a response sent once shutting down', async () => {
+      expressAdapter.get('/', (req, res) => res.send('ok'));
+      const port = await listen();
+
+      const before = await get(port);
+      expressAdapter.beforeClose();
+      const during = await get(port);
+
+      expect(before.headers.connection).toBe('keep-alive');
+      expect(during.statusCode).toBe(200);
+      expect(during.headers.connection).toBe('close');
+    });
+
+    it('should close once the requests in flight are answered, without waiting for their connections to time out', async () => {
+      let answer!: () => void;
+      const received = new Promise<void>(resolve =>
+        expressAdapter.get('/', (req, res) => {
+          answer = () => res.send('done');
+          resolve();
+        }),
+      );
+      const port = await listen();
+      // Far longer than the test may take
+      expressAdapter.getHttpServer().keepAliveTimeout = 60_000;
+
+      const response = get(port);
+      await received;
+      const closing = expressAdapter.close();
+      answer();
+
+      expect((await response).headers.connection).toBe('close');
+      await closing;
+    });
   });
 });

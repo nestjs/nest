@@ -56,6 +56,10 @@ type VersionedRoute = <
   next: () => void,
 ) => any;
 
+// Set to `true` on the HTTP server once the application shuts down: from then
+// on, responses close their connection
+const SHUTTING_DOWN = Symbol('nestjs.express.shuttingDown');
+
 // Covers "application/json" and the "+json" structured syntax suffix (RFC 6839),
 // e.g. "application/problem+json", with or without parameters.
 function isJsonContentType(contentType: string): boolean {
@@ -77,6 +81,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   private readonly openConnections = new Set<Duplex>();
   private readonly registeredPrefixes = new Set<string>();
   private isShuttingDown = false;
+  private return503OnClosing = false;
   private onRequestHook?: (
     req: express.Request,
     res: express.Response,
@@ -371,11 +376,11 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   }
 
   public beforeClose() {
-    this.isShuttingDown = true;
+    this.markShuttingDown();
   }
 
   public close() {
-    this.isShuttingDown = true;
+    this.markShuttingDown();
     this.closeOpenConnections();
 
     if (!this.httpServer) {
@@ -481,6 +486,8 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     } else {
       this.httpServer = http.createServer(this.getInstance());
     }
+    this.return503OnClosing = !!options?.return503OnClosing;
+    this.closeConnectionsOnShutdown();
 
     if (options?.return503OnClosing) {
       this.instance.use((req: any, res: any, next: any) => {
@@ -744,6 +751,32 @@ export class ExpressAdapter extends AbstractHttpAdapter<
 
   private normalizePrefix(prefix?: string): string {
     return stripEndSlash(addLeadingSlash(prefix));
+  }
+
+  // From now on, responses close their connection (see
+  // closeConnectionsOnShutdown()), unless return503OnClosing is to answer the
+  // requests that reuse it
+  private markShuttingDown() {
+    this.isShuttingDown = true;
+    if (this.httpServer && !this.return503OnClosing) {
+      (this.httpServer as any)[SHUTTING_DOWN] = true;
+    }
+  }
+
+  // Once the application shuts down, responses go out with `Connection: close`:
+  // a kept-alive connection would otherwise idle until `keepAliveTimeout`,
+  // which closing the server waits for, and the client would reuse a
+  // connection about to be closed. Every response passes through writeHead()
+  // (end() and write() call it), so the requests in flight are covered too.
+  private closeConnectionsOnShutdown() {
+    const response = this.instance.response;
+    const writeHead = response.writeHead;
+    response.writeHead = function (this: http.ServerResponse, ...args: any[]) {
+      if ((this.socket as any)?.server?.[SHUTTING_DOWN]) {
+        this.shouldKeepAlive = false;
+      }
+      return writeHead.apply(this, args);
+    };
   }
 
   private trackOpenConnections() {

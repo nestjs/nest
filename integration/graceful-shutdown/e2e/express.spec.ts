@@ -90,4 +90,35 @@ describe('Graceful Shutdown (Express)', () => {
     await closePromise;
     agent.destroy();
   }, 10000);
+
+  it('should close the kept-alive connection of a request in flight once it is answered', async () => {
+    app = await NestFactory.create(AppModule, new ExpressAdapter() as any, {
+      logger: false,
+    });
+    await app.listen(0, '127.0.0.1');
+    const server = app.getHttpServer();
+    // close() would wait this long for the connection to idle out
+    server.keepAliveTimeout = 60_000;
+    const port = server.address().port;
+    const agent = new http.Agent({ keepAlive: true });
+
+    try {
+      const response = new Promise<http.IncomingMessage>((resolve, reject) => {
+        http
+          .get({ host: '127.0.0.1', port, path: '/slow', agent }, res =>
+            res.resume().on('end', () => resolve(res)),
+          )
+          .on('error', reject);
+      });
+      await new Promise(r => setTimeout(r, 100));
+      const closePromise = app.close();
+
+      const res = await response;
+      expect(res.statusCode).toBe(200);
+      expect(res.headers.connection).toBe('close');
+      await closePromise;
+    } finally {
+      agent.destroy();
+    }
+  }, 10000);
 });
