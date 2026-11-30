@@ -14,6 +14,7 @@ import {
 import { RequestMethod } from '../../common/enums/request-method.enum.js';
 import { RouterResponseController } from './router-response-controller.js';
 import { HttpException, Logger } from '../../common/index.js';
+import { STATUS_CODES } from 'node:http';
 
 interface RouteDefinition {
   methodName: string;
@@ -338,16 +339,23 @@ export class RouterExplorer {
           return responseController.apply(result, response, replyStatusCode, paramDecorators);
         } catch (error) {
           if (error instanceof HttpException) {
+            const status = error.getStatus();
             const exceptionResponse = error.getResponse();
+
             const responseBody =
               typeof exceptionResponse === 'string'
                 ? {
-                    statusCode: error.getStatus(),
+                    statusCode: status,
                     message: exceptionResponse,
                   }
-                : exceptionResponse;
+                : exceptionResponse instanceof Error
+                  ? {
+                      statusCode: status,
+                      message: STATUS_CODES[status] ?? 'HTTP Error',
+                    }
+                  : exceptionResponse;
 
-            return responseController.apply(responseBody, response, error.getStatus());
+            return responseController.apply(responseBody, response, status);
           }
 
           this.logger.error(error instanceof Error ? (error.stack ?? error.message) : String(error));

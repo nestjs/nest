@@ -8,7 +8,6 @@ class CatsController {
   findAll(): never {
     const errorResponse = new Error('private internal details');
 
-    // @ts-expect-error 当前学习版构造函数类型尚未包含文档提到的 Error response。
     throw new HttpException(errorResponse, 403);
   }
 }
@@ -25,7 +24,10 @@ describe('抛出标准 HTTP 异常：传入 Error 作为 response 的现状探�
     try {
       await app.init();
 
-      await request(app.getHttpServer()).get('/cats').expect(403).expect({});
+      await request(app.getHttpServer()).get('/cats').expect(403).expect({
+        statusCode: 403,
+        message: 'Forbidden',
+      });
     } finally {
       await app.close();
     }

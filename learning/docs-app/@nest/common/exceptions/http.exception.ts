@@ -1,5 +1,4 @@
-export type HttpExceptionResponse = string | Record<string, unknown>;
-
+export type HttpExceptionResponse = string | Error | Record<string, unknown>;
 export class HttpException extends Error {
   constructor(
     private readonly response: HttpExceptionResponse,
