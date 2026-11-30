@@ -81,6 +81,8 @@ export class KafkaRequestSerializer implements Serializer<
       if (
         isPlainObject(value) ||
         Array.isArray(value) ||
+        // No "toString" to call, as for a body Fastify parses from a form
+        !isFunction(value.toString) ||
         value.toString == Object.prototype.toString // Prevent default [object Object] behavior
       ) {
         return JSON.stringify(value);
