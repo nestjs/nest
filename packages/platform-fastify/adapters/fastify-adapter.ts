@@ -146,6 +146,23 @@ function isErrorBody(
   );
 }
 
+function getEarlyStreamError(stream: unknown): Error | undefined {
+  const errored = (stream as { errored?: unknown } | undefined)?.errored;
+  if (errored) {
+    return errored instanceof Error
+      ? errored
+      : new Error(String(errored), { cause: errored });
+  }
+  const state = stream as
+    { destroyed?: boolean; readableEnded?: boolean } | undefined;
+  if (state?.destroyed && !state?.readableEnded) {
+    return Object.assign(new Error('Premature close'), {
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+    });
+  }
+  return undefined;
+}
+
 type FastifyAdapterBaseOptions<
   Server extends RawServerBase = RawServerDefault,
   Logger extends FastifyBaseLogger = FastifyBaseLogger,
@@ -889,18 +906,38 @@ export class FastifyAdapter<
       ? this.createReplyForRawResponse(response)
       : response;
 
+    // Once the reply was sent (e.g. by `handlerTimeout`) or headers were
+    // already flushed on the raw response, avoid mutating status or calling
+    // send() again, and destroy any StreamableFile stream so it does not leak.
+    if (fastifyReply.sent || fastifyReply.raw?.headersSent) {
+      if (body instanceof StreamableFile) {
+        const stream = body.getStream();
+        if (isFunction(stream?.destroy)) {
+          stream.destroy();
+        }
+      }
+      return fastifyReply;
+    }
+
     if (!isNil(statusCode)) {
       fastifyReply.status(statusCode);
     }
-    // Fastify drops the body of a 204, but sends the one of a 205, which must
-    // have none (RFC 9110). It gets no body or Content-Type and a zero
-    // Content-Length instead, as in the Express and Node adapters. On a 304,
-    // Node.js discards the body, but Fastify still reads the whole stream of
-    // a StreamableFile before it ends the response, so it is destroyed too.
+
+    if (body instanceof StreamableFile) {
+      const earlyError = getEarlyStreamError(body.getStream());
+      if (earlyError) {
+        return fastifyReply.send(earlyError);
+      }
+    }
+
+    // 204, 205 and 304 responses must not carry a message body (RFC 9110).
+    // Destroy any StreamableFile stream so Fastify does not drain it, and
+    // strip stale representation headers (Fastify still sets Content-Length: 0
+    // on standard non-HEAD 205 replies in onSendEnd).
     if (
+      fastifyReply.statusCode === HttpStatus.NO_CONTENT ||
       fastifyReply.statusCode === HttpStatus.RESET_CONTENT ||
-      (fastifyReply.statusCode === HttpStatus.NOT_MODIFIED &&
-        body instanceof StreamableFile)
+      fastifyReply.statusCode === HttpStatus.NOT_MODIFIED
     ) {
       if (body instanceof StreamableFile) {
         const stream = body.getStream();
@@ -910,16 +947,12 @@ export class FastifyAdapter<
       }
       fastifyReply.removeHeader('Content-Type');
       fastifyReply.removeHeader('Transfer-Encoding');
+      fastifyReply.removeHeader('Content-Length');
       return fastifyReply.send();
     }
     if (body instanceof StreamableFile) {
       const file = body;
       const stream = file.getStream();
-      // Once the reply was sent (e.g. by `handlerTimeout`), send() drops the
-      // stream without consuming or destroying it.
-      if (fastifyReply.sent && isFunction(stream?.destroy)) {
-        stream.destroy();
-      }
       const streamHeaders = file.getHeaders();
       if (
         fastifyReply.getHeader('Content-Type') === undefined &&

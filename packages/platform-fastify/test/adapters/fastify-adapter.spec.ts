@@ -316,9 +316,81 @@ describe('FastifyAdapter', () => {
         expect(res.headers['content-length']).toBe('0');
         expect(res.body).toBe('');
       });
+
+      it('should strip pre-set Content-Length on a HEAD 205 reply', async () => {
+        fastifyAdapter.head(
+          '/',
+          (_req: FastifyRequest, reply: FastifyReply) => {
+            reply.header('Content-Type', 'text/plain');
+            reply.header('Content-Length', '11');
+            fastifyAdapter.reply(reply, undefined, 205);
+          },
+        );
+
+        const res = await fastifyAdapter.inject({ method: 'HEAD', url: '/' });
+
+        expect(res.statusCode).toBe(205);
+        expect(res.headers['content-type']).toBeUndefined();
+        expect(res.headers['content-length']).toBeUndefined();
+        expect(res.body).toBe('');
+      });
     });
 
-    describe('with a 304 status code and a StreamableFile', () => {
+    describe('with a 204 status code', () => {
+      afterEach(() => fastifyAdapter.close());
+
+      it('should destroy a StreamableFile stream and omit representation headers', async () => {
+        const source = new PassThrough();
+        source.write('hello world');
+        fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+          fastifyAdapter.reply(
+            reply,
+            new StreamableFile(source, {
+              type: 'text/plain',
+              disposition: 'attachment; filename="test.txt"',
+              length: 11,
+            }),
+            204,
+          );
+        });
+
+        const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(204);
+        expect(res.headers['content-type']).toBeUndefined();
+        expect(res.headers['content-disposition']).toBeUndefined();
+        expect(res.headers['content-length']).toBeUndefined();
+        expect(res.headers['transfer-encoding']).toBeUndefined();
+        expect(res.body).toBe('');
+        expect(source.destroyed).toBe(true);
+      });
+
+      it.each([
+        ['undefined', () => undefined],
+        ['a non-stream payload', () => 'ignored'],
+      ])(
+        'should strip pre-set representation headers for %s',
+        async (_, createBody) => {
+          fastifyAdapter.get(
+            '/',
+            (_req: FastifyRequest, reply: FastifyReply) => {
+              reply.header('Content-Type', 'application/json');
+              reply.header('Content-Length', '11');
+              fastifyAdapter.reply(reply, createBody(), 204);
+            },
+          );
+
+          const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+          expect(res.statusCode).toBe(204);
+          expect(res.headers['content-type']).toBeUndefined();
+          expect(res.headers['content-length']).toBeUndefined();
+          expect(res.body).toBe('');
+        },
+      );
+    });
+
+    describe('with a 304 status code', () => {
       afterEach(() => fastifyAdapter.close());
 
       it('should answer without reading the stream, and destroy it', async () => {
@@ -328,7 +400,11 @@ describe('FastifyAdapter', () => {
         fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
           fastifyAdapter.reply(
             reply,
-            new StreamableFile(source, { type: 'text/csv', length: 11 }),
+            new StreamableFile(source, {
+              type: 'text/csv',
+              disposition: 'attachment; filename="data.csv"',
+              length: 11,
+            }),
             304,
           );
         });
@@ -337,19 +413,311 @@ describe('FastifyAdapter', () => {
 
         expect(res.statusCode).toBe(304);
         expect(res.headers['content-type']).toBeUndefined();
+        expect(res.headers['content-disposition']).toBeUndefined();
+        expect(res.headers['content-length']).toBeUndefined();
+        expect(res.headers['transfer-encoding']).toBeUndefined();
         expect(res.body).toBe('');
         expect(source.destroyed).toBe(true);
       });
+
+      it.each([
+        ['undefined', () => undefined],
+        ['a non-stream payload', () => 'ignored'],
+      ])(
+        'should strip representation headers while preserving cache headers for %s',
+        async (_, createBody) => {
+          fastifyAdapter.get(
+            '/',
+            (_req: FastifyRequest, reply: FastifyReply) => {
+              reply.header('ETag', '"v1"');
+              reply.header('Cache-Control', 'max-age=60');
+              reply.header('Content-Type', 'application/json');
+              reply.header('Content-Length', '42');
+              fastifyAdapter.reply(reply, createBody(), 304);
+            },
+          );
+
+          const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+          expect(res.statusCode).toBe(304);
+          expect(res.headers['etag']).toBe('"v1"');
+          expect(res.headers['cache-control']).toBe('max-age=60');
+          expect(res.headers['content-type']).toBeUndefined();
+          expect(res.headers['content-length']).toBeUndefined();
+          expect(res.body).toBe('');
+        },
+      );
     });
 
-    it('should destroy the stream of a StreamableFile once the reply was sent', () => {
+    it('should destroy the stream of a StreamableFile once the reply was sent without status or send', () => {
       // e.g. by Fastify's `handlerTimeout`: send() then drops the stream
       const reply = { ...createReply(), sent: true };
       const source = new PassThrough();
+      source.on('error', () => {});
+      source.destroy(new Error('ENOENT'));
 
-      fastifyAdapter.reply(reply as any, new StreamableFile(source));
+      fastifyAdapter.reply(reply as any, new StreamableFile(source), 200);
 
       expect(source.destroyed).toBe(true);
+      expect(reply.status).not.toHaveBeenCalled();
+      expect(reply.send).not.toHaveBeenCalled();
+    });
+
+    it('should destroy the stream without throwing when raw headers were already sent on a hijacked response', async () => {
+      const source = new PassThrough();
+      let initialStatusCode = 0;
+
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+        reply.hijack();
+        reply.raw.statusCode = 201;
+        reply.raw.end('already sent');
+        initialStatusCode = reply.raw.statusCode;
+        fastifyAdapter.reply(reply.raw, new StreamableFile(source), 204);
+      });
+
+      const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+      expect(res.statusCode).toBe(201);
+      expect(initialStatusCode).toBe(201);
+      expect(res.body).toBe('already sent');
+      expect(source.destroyed).toBe(true);
+      await fastifyAdapter.close();
+    });
+
+    describe('for an already-errored or prematurely destroyed StreamableFile', () => {
+      afterEach(() => fastifyAdapter.close());
+
+      const setupErroredStream = async (
+        createStream: () => PassThrough = () => new PassThrough(),
+        destroyWith?: unknown,
+        withError = true,
+      ) => {
+        const source = createStream();
+        const file = new StreamableFile(source, {
+          type: 'text/plain',
+          disposition: 'attachment; filename="fail.txt"',
+          length: 10,
+        });
+        if (withError) {
+          source.destroy((destroyWith ?? new Error('ENOENT')) as any);
+        } else {
+          source.destroy();
+        }
+        await new Promise(resolve => setImmediate(resolve));
+        return file;
+      };
+
+      it.each(['GET', 'HEAD'] as const)(
+        'should route an already-errored StreamableFile to Fastify errorHandler on %s without setting file headers',
+        async method => {
+          const errorHandler = vi.fn((_err, _req, reply: FastifyReply) => {
+            reply.code(502).type('application/json').send({ failed: true });
+          });
+          fastifyAdapter.setErrorHandler(errorHandler);
+          const routeHandler = async (
+            _req: FastifyRequest,
+            reply: FastifyReply,
+          ) => {
+            const file = await setupErroredStream();
+            fastifyAdapter.reply(reply, file);
+          };
+          if (method === 'GET') {
+            fastifyAdapter.get('/', routeHandler);
+          } else {
+            fastifyAdapter.head('/', routeHandler);
+          }
+
+          const res = await fastifyAdapter.inject({ method, url: '/' });
+
+          expect(res.statusCode).toBe(502);
+          expect(res.headers['content-disposition']).toBeUndefined();
+          expect(res.headers['content-length']).toBe('15');
+          expect(errorHandler).toHaveBeenCalledOnce();
+          expect(errorHandler.mock.calls[0][0]).toBeInstanceOf(Error);
+          expect((errorHandler.mock.calls[0][0] as Error).message).toBe(
+            'ENOENT',
+          );
+        },
+      );
+
+      it('should route an already-errored HEAD StreamableFile to errorHandler over a real HTTP socket', async () => {
+        const errorHandler = vi.fn((_err, _req, reply: FastifyReply) => {
+          reply.code(500).type('text/plain').send('head-error');
+        });
+        fastifyAdapter.setErrorHandler(errorHandler);
+        fastifyAdapter.head(
+          '/',
+          async (_req: FastifyRequest, reply: FastifyReply) => {
+            const file = await setupErroredStream();
+            fastifyAdapter.reply(reply, file);
+          },
+        );
+        await fastifyAdapter
+          .getInstance()
+          .listen({ port: 0, host: '127.0.0.1' });
+        const { port } = fastifyAdapter
+          .getHttpServer()
+          .address() as AddressInfo;
+
+        const statusCode = await new Promise<number>((resolve, reject) => {
+          const req = http
+            .request(
+              { host: '127.0.0.1', port, path: '/', method: 'HEAD' },
+              res => {
+                res.resume();
+                resolve(res.statusCode ?? 0);
+              },
+            )
+            .on('error', reject);
+          req.end();
+        });
+
+        expect(statusCode).toBe(500);
+        expect(errorHandler).toHaveBeenCalledOnce();
+      });
+
+      it('should normalize non-Error stream.errored reasons before calling Fastify errorHandler', async () => {
+        const errorHandler = vi.fn((_err, _req, reply: FastifyReply) => {
+          reply.code(500).send('normalized');
+        });
+        fastifyAdapter.setErrorHandler(errorHandler);
+        fastifyAdapter.get(
+          '/',
+          async (_req: FastifyRequest, reply: FastifyReply) => {
+            const file = await setupErroredStream(
+              () => new PassThrough(),
+              'boom',
+              true,
+            );
+            fastifyAdapter.reply(reply, file);
+          },
+        );
+
+        const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(500);
+        expect(errorHandler).toHaveBeenCalledOnce();
+        const err = errorHandler.mock.calls[0][0] as Error & {
+          cause?: unknown;
+        };
+        expect(err).toBeInstanceOf(Error);
+        expect(err.message).toBe('boom');
+        expect(err.cause).toBe('boom');
+      });
+
+      it.each(['GET', 'HEAD'] as const)(
+        'should synthesize ERR_STREAM_PREMATURE_CLOSE for a prematurely destroyed StreamableFile on %s',
+        async method => {
+          const errorHandler = vi.fn((_err, _req, reply: FastifyReply) => {
+            reply.code(500).send('premature');
+          });
+          fastifyAdapter.setErrorHandler(errorHandler);
+          const routeHandler = async (
+            _req: FastifyRequest,
+            reply: FastifyReply,
+          ) => {
+            const file = await setupErroredStream(
+              () => new PassThrough(),
+              undefined,
+              false,
+            );
+            fastifyAdapter.reply(reply, file);
+          };
+          if (method === 'GET') {
+            fastifyAdapter.get('/', routeHandler);
+          } else {
+            fastifyAdapter.head('/', routeHandler);
+          }
+
+          const res = await fastifyAdapter.inject({ method, url: '/' });
+
+          expect(res.statusCode).toBe(500);
+          expect(errorHandler).toHaveBeenCalledOnce();
+          const err = errorHandler.mock.calls[0][0] as Error & {
+            code?: string;
+          };
+          expect(err).toBeInstanceOf(Error);
+          expect(err.code).toBe('ERR_STREAM_PREMATURE_CLOSE');
+        },
+      );
+
+      it.each([204, 304])(
+        'should not let %i status mask an already-errored StreamableFile',
+        async statusCode => {
+          const errorHandler = vi.fn((_err, _req, reply: FastifyReply) => {
+            reply.code(500).send('error-not-masked');
+          });
+          fastifyAdapter.setErrorHandler(errorHandler);
+          fastifyAdapter.get(
+            '/',
+            async (_req: FastifyRequest, reply: FastifyReply) => {
+              const file = await setupErroredStream();
+              fastifyAdapter.reply(reply, file, statusCode);
+            },
+          );
+
+          const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+          expect(res.statusCode).toBe(500);
+          expect(errorHandler).toHaveBeenCalledOnce();
+        },
+      );
+
+      it('should route an already-errored objectMode StreamableFile to Fastify errorHandler', async () => {
+        const errorHandler = vi.fn((_err, _req, reply: FastifyReply) => {
+          reply.code(500).send('object-mode-err');
+        });
+        fastifyAdapter.setErrorHandler(errorHandler);
+        fastifyAdapter.get(
+          '/',
+          async (_req: FastifyRequest, reply: FastifyReply) => {
+            const file = await setupErroredStream(
+              () => new PassThrough({ objectMode: true }),
+            );
+            fastifyAdapter.reply(reply, file);
+          },
+        );
+
+        const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(500);
+        expect(errorHandler).toHaveBeenCalledOnce();
+      });
+
+      it('should not throw for minimal duck-typed streams lacking errored/destroyed/destroy', () => {
+        const reply = createReply();
+        const minimalStream = { pipe: vi.fn() };
+
+        expect(() =>
+          fastifyAdapter.reply(
+            reply as any,
+            new StreamableFile(minimalStream as any),
+            200,
+          ),
+        ).not.toThrow();
+        expect(reply.send).toHaveBeenCalledWith(minimalStream);
+      });
+
+      it('should route an already-errored StreamableFile on a hijacked raw response to Fastify errorHandler', async () => {
+        const errorHandler = vi.fn((_err, _req, reply: FastifyReply) => {
+          reply.code(503).type('text/plain').send('raw-handled');
+        });
+        fastifyAdapter.setErrorHandler(errorHandler);
+        fastifyAdapter.get(
+          '/',
+          async (_req: FastifyRequest, reply: FastifyReply) => {
+            const file = await setupErroredStream();
+            reply.hijack();
+            fastifyAdapter.reply(reply.raw, file);
+          },
+        );
+
+        const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(503);
+        expect(res.body).toBe('raw-handled');
+        expect(errorHandler).toHaveBeenCalledOnce();
+      });
     });
 
     it('should destroy the streams of pipelined responses when the connection closes', async () => {
