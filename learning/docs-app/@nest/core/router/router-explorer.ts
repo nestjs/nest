@@ -13,7 +13,7 @@ import {
 } from '../../common/constants.js';
 import { RequestMethod } from '../../common/enums/request-method.enum.js';
 import { RouterResponseController } from './router-response-controller.js';
-import { HttpException, Logger } from '../../common/index.js';
+import { HttpException, IntrinsicException, Logger } from '../../common/index.js';
 import { STATUS_CODES } from 'node:http';
 
 interface RouteDefinition {
@@ -358,7 +358,10 @@ export class RouterExplorer {
             return responseController.apply(responseBody, response, status);
           }
 
-          this.logger.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+          // 内置异常属于正常流程，不写错误日志
+          if (!(error instanceof IntrinsicException)) {
+            this.logger.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+          }
 
           return responseController.apply(
             {
