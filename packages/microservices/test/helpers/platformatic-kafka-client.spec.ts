@@ -496,12 +496,16 @@ describe('PlatformaticKafkaClient', () => {
     let native: FakeProducer;
 
     beforeEach(() => {
-      producer = client.producer({ idempotent: true });
+      producer = client.producer({ idempotent: true, linger: 10 });
       native = producer.native as unknown as FakeProducer;
     });
 
     it('should create the producer with the client options', () => {
-      expect(native.options).toEqual({ ...baseOptions, idempotent: true });
+      expect(native.options).toEqual({
+        ...baseOptions,
+        idempotent: true,
+        linger: 10,
+      });
     });
 
     it('should connect to the cluster and disconnect', async () => {

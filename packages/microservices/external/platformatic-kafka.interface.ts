@@ -53,6 +53,19 @@ export interface ConnectionOptions {
   handleBackPressure?: boolean;
 }
 
+export interface ApiVersionContext {
+  name: string;
+  id: number;
+  candidateVersion: number;
+  client: { minVersion: number; maxVersion: number };
+  broker: { minVersion: number; maxVersion: number };
+  metadata: ClusterMetadata | undefined;
+}
+
+export type ApiVersionSelector = (
+  context: ApiVersionContext,
+) => number | undefined;
+
 export interface BaseOptions extends ConnectionOptions {
   clientId: string;
   clientRack?: string;
@@ -60,6 +73,8 @@ export interface BaseOptions extends ConnectionOptions {
   timeout?: number;
   retries?: number | boolean;
   retryDelay?: number;
+  apiVersions?: Record<number, number | ApiVersionSelector>;
+  maxRetryErrors?: number;
   metadataMaxAge?: number;
   knownBrokersMaxAge?: number;
   maxAbsentKnownBrokers?: number;
@@ -247,6 +262,13 @@ export interface ProduceOptions {
   partitioner?: Partitioner;
   autocreateTopics?: boolean;
   repeatOnStaleMetadata?: boolean;
+}
+
+/** The options of a producer, besides those of the base client. */
+export interface ProducerOwnOptions extends ProduceOptions {
+  linger?: number;
+  batchMaxBytes?: number;
+  orderedSends?: boolean;
 }
 
 export interface SendOptions extends ProduceOptions {

@@ -92,7 +92,9 @@ export class PlatformaticKafkaClient {
     );
   }
 
-  public producer(config?: Platformatic.ProduceOptions): PlatformaticProducer {
+  public producer(
+    config?: Platformatic.ProducerOwnOptions,
+  ): PlatformaticProducer {
     return new PlatformaticProducer(this.kafkaPackage, this.options, config);
   }
 }
@@ -382,7 +384,7 @@ export class PlatformaticProducer extends EventEmitter {
   constructor(
     kafkaPackage: any,
     options: Platformatic.BaseOptions,
-    config?: Platformatic.ProduceOptions,
+    config?: Platformatic.ProducerOwnOptions,
   ) {
     super();
     this.native = new kafkaPackage.Producer({ ...options, ...config });

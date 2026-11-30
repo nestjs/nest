@@ -618,8 +618,11 @@ export interface PlatformaticKafkaTransportOptions extends KafkaTransportOptions
    * partition without a committed offset, defaults to `'latest'`.
    */
   subscribe?: Pick<Platformatic.StreamOptions, 'fallbackMode'>;
-  /** Options of the producer, the defaults of every send. */
-  producer?: Platformatic.ProduceOptions;
+  /**
+   * Options of the producer: how it batches messages (`linger`...), and the
+   * defaults of every send.
+   */
+  producer?: Platformatic.ProducerOwnOptions;
   /** Options of each send, over those of the producer. */
   send?: Platformatic.ProduceOptions;
 }
