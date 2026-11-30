@@ -15,8 +15,8 @@ class CatsController {
 })
 class AppModule {}
 
-describe('Exception filters：未知异常的默认响应', () => {
-  it('Controller 抛出普通 Error 时返回默认 500 JSON', async () => {
+describe('异常过滤器默认行为：未知异常的兜底响应', () => {
+  it('控制器抛出普通 Error 时，默认返回 500 状态码和标准的内部服务器错误 JSON', async () => {
     const app = await NestFactory.create(AppModule);
 
     try {
