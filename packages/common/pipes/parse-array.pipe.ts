@@ -118,21 +118,21 @@ export class ParseArrayPipe implements PipeTransform {
    */
   async transform(value: unknown, metadata: ArgumentMetadata): Promise<any> {
     if (isNil(value) && !this.options.optional) {
-      throw this.exceptionFactory(VALIDATION_ERROR_MESSAGE);
+      throw await this.exceptionFactory(VALIDATION_ERROR_MESSAGE);
     } else if (isNil(value) && this.options.optional) {
       return value;
     }
 
     if (!Array.isArray(value)) {
       if (!isString(value)) {
-        throw this.exceptionFactory(VALIDATION_ERROR_MESSAGE);
+        throw await this.exceptionFactory(VALIDATION_ERROR_MESSAGE);
       } else {
         try {
           value = value
             .trim()
             .split(this.options.separator || DEFAULT_ARRAY_SEPARATOR);
         } catch {
-          throw this.exceptionFactory(VALIDATION_ERROR_MESSAGE);
+          throw await this.exceptionFactory(VALIDATION_ERROR_MESSAGE);
         }
       }
     } else {
@@ -148,7 +148,7 @@ export class ParseArrayPipe implements PipeTransform {
       };
 
       const isExpectedTypePrimitive = this.isExpectedTypePrimitive();
-      const toClassInstance = (item: any, index?: number) => {
+      const toClassInstance = async (item: any, index?: number) => {
         // `JSON.parse` stringifies its argument first, so an array holding a
         // single item (`[1]` becomes `'1'`) would be parsed as that item.
         if (this.options.items !== String && isString(item)) {
@@ -159,7 +159,14 @@ export class ParseArrayPipe implements PipeTransform {
           }
         }
         if (isExpectedTypePrimitive) {
-          return this.validatePrimitive(item, index);
+          try {
+            return this.validatePrimitive(item, index);
+          } catch (err) {
+            // `validatePrimitive()` is synchronous, so it throws what the
+            // exception factory returns: the promise of an async factory is
+            // awaited here, as the validation pipe awaits its own.
+            throw await err;
+          }
         }
         return this.validationPipe.transform(item, validationMetadata);
       };
@@ -243,7 +250,7 @@ export class ParseArrayPipe implements PipeTransform {
           }
         }
         if (errors.length > 0) {
-          throw this.exceptionFactory(errors as any);
+          throw await this.exceptionFactory(errors as any);
         }
         return targetArray;
       } else {

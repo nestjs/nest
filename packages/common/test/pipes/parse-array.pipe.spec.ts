@@ -1112,5 +1112,69 @@ describe('ParseArrayPipe', () => {
         });
       });
     });
+
+    describe('when the exception factory is async', () => {
+      class ArrItemWithProp {
+        @IsNumber()
+        number: number;
+      }
+      const exceptionFactory = async (error: any) =>
+        new BadRequestException(error);
+
+      // The value a caller that awaits the pipe catches, as the pipes
+      // consumer does. It is wrapped, since a promise that is returned from
+      // an async function (or from a `catch()` handler) is resolved first,
+      // which would hide a pipe that throws the promise of the factory.
+      const getThrown = async (
+        pipe: ParseArrayPipe,
+        value: unknown,
+      ): Promise<{ thrown: any }> => {
+        try {
+          await pipe.transform(value, {} as ArgumentMetadata);
+        } catch (thrown) {
+          return { thrown };
+        }
+        throw new Error('The pipe was expected to throw');
+      };
+
+      it.each([
+        ['the value is undefined', { items: Number }, undefined],
+        ['the value is neither a string nor an array', { items: Number }, 1],
+        ['a number item is invalid', { items: Number }, '1,a'],
+        ['a boolean item is invalid', { items: Boolean }, ['true', 'a']],
+        ['a class item is invalid', { items: ArrItemWithProp }, [{}]],
+        [
+          'a class item is invalid and "stopAtFirstError" is turned off',
+          { items: ArrItemWithProp, stopAtFirstError: false },
+          [{}],
+        ],
+      ])(
+        'should throw the exception the factory resolves to when %s',
+        async (_, options, value) => {
+          const pipe = new ParseArrayPipe({ ...options, exceptionFactory });
+
+          const { thrown } = await getThrown(pipe, value);
+
+          expect(thrown).toBeInstanceOf(BadRequestException);
+        },
+      );
+
+      it('should hand the message of every invalid primitive item to the factory', async () => {
+        const factory = vi.fn(exceptionFactory);
+        const pipe = new ParseArrayPipe({
+          items: Number,
+          stopAtFirstError: false,
+          exceptionFactory: factory,
+        });
+
+        const { thrown } = await getThrown(pipe, 'a,1,b');
+
+        expect(thrown).toBeInstanceOf(BadRequestException);
+        expect(factory).toHaveBeenLastCalledWith([
+          '[0] item must be a number',
+          '[2] item must be a number',
+        ]);
+      });
+    });
   });
 });
