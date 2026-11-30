@@ -5,7 +5,7 @@ import {
   StreamableFile,
 } from '@nestjs/common';
 import { EventEmitter } from 'events';
-import { Readable } from 'stream';
+import { PassThrough, Readable } from 'stream';
 import { lastValueFrom, of, throwError } from 'rxjs';
 import { FileStreamInterceptor } from '../../../multipart/interceptors/file-stream.interceptor.js';
 import { UPLOAD_DISCARDED_MESSAGE } from '../../../multipart/multipart/multipart.constants.js';
@@ -19,7 +19,7 @@ import {
 
 describe('FileStreamInterceptor', () => {
   const handler: CallHandler = { handle: () => of('test') };
-  const createReply = () => ({ raw: new EventEmitter() });
+  const createReply = () => ({ raw: new PassThrough() });
 
   it('should return metatype with expected structure', () => {
     const targetClass = FileStreamInterceptor('file');
@@ -179,6 +179,62 @@ describe('FileStreamInterceptor', () => {
     );
   });
 
+  describe('when the parser never finishes the form', () => {
+    it('should fail once the client disconnects', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([]);
+      const socket = new EventEmitter();
+      req.raw.socket = socket;
+      req.parts = () =>
+        (async function* () {
+          yield {
+            type: 'field',
+            fieldname: 'note',
+            value: 'before',
+            mimetype: 'text/plain',
+            encoding: '7bit',
+            fieldnameTruncated: false,
+            valueTruncated: false,
+          };
+          // A part whose headers never end: busboy never emits it.
+          await new Promise(() => undefined);
+        })();
+
+      const result = target.intercept(
+        createContext(req, createReply()),
+        handler,
+      );
+      await new Promise(resolve => setImmediate(resolve));
+
+      socket.emit('close');
+      await expect(result).rejects.toEqual(
+        new BadRequestException('Multipart: Unexpected end of form'),
+      );
+      expect(socket.listenerCount('close')).toBe(0);
+    });
+
+    it('should stop watching the connection once the file stream is handed over', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([file('upload')]);
+      const socket = new EventEmitter();
+      req.raw.socket = socket;
+
+      await target.intercept(createContext(req, createReply()), handler);
+      expect(socket.listenerCount('close')).toBe(0);
+      req.file.stream.resume();
+    });
+
+    it('should stop watching the connection when the form has no matching file', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([field('note', 'only-text')]);
+      const socket = new EventEmitter();
+      req.raw.socket = socket;
+
+      await target.intercept(createContext(req, createReply()), handler);
+      expect(socket.listenerCount('close')).toBe(0);
+    });
+  });
+
   describe('when the handler leaves the stream unread', () => {
     it('should discard the rest of the body before responding', async () => {
       const target = new (FileStreamInterceptor('upload'))();
@@ -253,6 +309,27 @@ describe('FileStreamInterceptor', () => {
       expect(stream.destroyed).toBe(false);
 
       reply.raw.emit('close');
+      expect(stream.destroyed).toBe(true);
+      expect(stream.errored?.message).toBe(UPLOAD_DISCARDED_MESSAGE);
+      expect(req.raw.unpipe).toHaveBeenCalled();
+    });
+
+    it('should fail the stream when the connection of a pipelined request closes', async () => {
+      // A response queued behind an unread one on the same connection: it has
+      // no socket of its own, and may never be closed itself
+      const connection = Object.assign(new EventEmitter(), {
+        destroyed: false,
+      });
+      const target = new (FileStreamInterceptor('upload'))();
+      const { req, stream } = createUploadingRequest();
+      req.raw.socket = connection;
+      const reply = {
+        raw: Object.assign(new PassThrough(), { req: req.raw }),
+      };
+      await target.intercept(createContext(req, reply), handler);
+      expect(stream.destroyed).toBe(false);
+
+      connection.emit('close');
       expect(stream.destroyed).toBe(true);
       expect(stream.errored?.message).toBe(UPLOAD_DISCARDED_MESSAGE);
       expect(req.raw.unpipe).toHaveBeenCalled();
