@@ -338,8 +338,14 @@ export class RouterExplorer {
           return responseController.apply(result, response, replyStatusCode, paramDecorators);
         } catch (error) {
           if (error instanceof HttpException) {
-            (next as (error: unknown) => void)(error);
-            return;
+            return responseController.apply(
+              {
+                statusCode: error.getStatus(),
+                message: error.getResponse(),
+              },
+              response,
+              error.getStatus(),
+            );
           }
 
           this.logger.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
