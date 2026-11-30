@@ -49,10 +49,10 @@
 
 - Exception filters → "Throwing standard exceptions"：五项全部完成（字符串、对象、Error response、cause、HttpStatus）。
   `learning/docs-app/doc/1_Overview/5_Exception filters/2.Throwing standard exceptions.md`
-- 当前标题：Exception filters → "Exceptions logging"：
-  `learning/docs-app/doc/1_Overview/5_Exception filters/3.Exceptions logging.md`
-  已完成（用户运行通过）：`IntrinsicException` 不写错误日志（500 默认响应 + `console.error` 0 次）；普通 `Error` 写错误日志 1 次。
-  未完成：自定义过滤器记录内置异常（留待 Exception filters 相关标题）。
+- Exception filters → "Exceptions logging"：已完成（用户运行通过）：`IntrinsicException` 不写错误日志；普通 `Error` 写日志 1 次。自定义过滤器记录内置异常留待后续标题。
+- 当前标题：Exception filters → "Tracking errors in production"（概念性，无代码/测试）：
+  `learning/docs-app/doc/1_Overview/5_Exception filters/4.Tracking errors in production.md`
+- 下一标题：Exception filters → "Custom exceptions"，进入前需用户确认并提供官方正文。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。
 
