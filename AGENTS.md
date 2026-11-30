@@ -51,8 +51,8 @@
   `learning/docs-app/doc/1_Overview/5_Exception filters/2.Throwing standard exceptions.md`
 - 当前标题：Exception filters → "Exceptions logging"：
   `learning/docs-app/doc/1_Overview/5_Exception filters/3.Exceptions logging.md`
-  已完成（用户运行通过）：`IntrinsicException` 不写错误日志（500 默认响应 + `console.error` 0 次）。
-  未完成：普通 `Error` 的日志对照、自定义过滤器记录内置异常。
+  已完成（用户运行通过）：`IntrinsicException` 不写错误日志（500 默认响应 + `console.error` 0 次）；普通 `Error` 写错误日志 1 次。
+  未完成：自定义过滤器记录内置异常（留待 Exception filters 相关标题）。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。
 
