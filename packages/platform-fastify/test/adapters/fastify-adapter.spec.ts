@@ -2392,6 +2392,103 @@ describe('FastifyAdapter', () => {
     });
   });
 
+  describe('kept-alive connections while shutting down', () => {
+    afterEach(async () => {
+      await fastifyAdapter.close();
+    });
+
+    const listen = async () => {
+      await fastifyAdapter.getInstance().listen({ port: 0, host: '127.0.0.1' });
+      return (fastifyAdapter.getHttpServer().address() as AddressInfo).port;
+    };
+    const request = (port: number, agent: http.Agent) =>
+      new Promise<{ response: http.IncomingMessage; body: string }>(
+        (resolve, reject) => {
+          http
+            .get({ host: '127.0.0.1', port, path: '/', agent }, response => {
+              let body = '';
+              response.setEncoding('utf8');
+              response.on('data', chunk => (body += chunk));
+              response.on('end', () => resolve({ response, body }));
+            })
+            .on('error', reject);
+        },
+      );
+
+    it('should close the connection of a reply sent once shutting down', async () => {
+      fastifyAdapter.initHttpServer({});
+      fastifyAdapter.get('/', () => 'ok');
+      const port = await listen();
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+      try {
+        const before = await request(port, agent);
+        fastifyAdapter.beforeClose();
+        const during = await request(port, agent);
+
+        expect(before.response.headers.connection).toBe('keep-alive');
+        expect(during.response.statusCode).toBe(200);
+        expect(during.body).toBe('ok');
+        expect(during.response.headers.connection).toBe('close');
+      } finally {
+        agent.destroy();
+      }
+    });
+
+    it('should close the connection of a raw response replied to once shutting down', async () => {
+      fastifyAdapter.initHttpServer({});
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+        // Nest middleware and the exception filters of its errors get the
+        // raw response instead of the reply.
+        fastifyAdapter.reply(reply.raw, 'ok');
+      });
+      const port = await listen();
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+      try {
+        const before = await request(port, agent);
+        fastifyAdapter.beforeClose();
+        const during = await request(port, agent);
+
+        expect(before.response.headers.connection).toBe('keep-alive');
+        expect(during.response.statusCode).toBe(200);
+        expect(during.body).toBe('ok');
+        expect(during.response.headers.connection).toBe('close');
+      } finally {
+        agent.destroy();
+      }
+    });
+
+    it('should close once the requests in flight are answered, without waiting for their connections to time out', async () => {
+      fastifyAdapter.initHttpServer({});
+      // In an object: a reply is a thenable that settles once its response
+      // has finished
+      let pending!: (handle: { reply: FastifyReply }) => void;
+      const received = new Promise<{ reply: FastifyReply }>(
+        resolve => (pending = resolve),
+      );
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) =>
+        pending({ reply }),
+      );
+      const port = await listen();
+      // Far longer than the test may take
+      fastifyAdapter.getHttpServer().keepAliveTimeout = 60_000;
+      const agent = new http.Agent({ keepAlive: true });
+
+      try {
+        const response = request(port, agent);
+        const { reply } = await received;
+        const closing = fastifyAdapter.close();
+        reply.send('done');
+
+        expect((await response).response.headers.connection).toBe('close');
+        await closing;
+      } finally {
+        agent.destroy();
+      }
+    });
+  });
+
   describe('useBodyParser', () => {
     const registerEchoRoute = () =>
       fastifyAdapter.post(
