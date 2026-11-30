@@ -1,6 +1,7 @@
 import { MaxKafkaHeadersExceededException } from '../errors/max-kafka-headers-exceeded.exception.js';
 import { Serializer } from '../interfaces/serializer.interface.js';
 import {
+  isFunction,
   isNil,
   isObject,
   isPlainObject,
@@ -77,11 +78,15 @@ export class KafkaRequestSerializer implements Serializer<
       !isNil(value) && !isString(value) && !Buffer.isBuffer(value);
 
     if (isObjectOrArray) {
-      return isPlainObject(value) ||
+      if (
+        isPlainObject(value) ||
         Array.isArray(value) ||
         value.toString == Object.prototype.toString // Prevent default [object Object] behavior
-        ? JSON.stringify(value)
-        : value.toString();
+      ) {
+        return JSON.stringify(value);
+      }
+      const json = isFunction(value.toJSON) ? value.toJSON('') : undefined;
+      return isObject(json) ? JSON.stringify(json) : value.toString();
     } else if (isUndefined(value)) {
       return null;
     }
