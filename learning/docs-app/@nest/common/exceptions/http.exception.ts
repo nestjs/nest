@@ -1,8 +1,12 @@
 export type HttpExceptionResponse = string | Error | Record<string, unknown>;
+export interface HttpExceptionOptions {
+  cause?: unknown;
+}
 export class HttpException extends Error {
   constructor(
     private readonly response: HttpExceptionResponse,
     private readonly status: number,
+    private readonly options?: HttpExceptionOptions,
   ) {
     const message =
       typeof response === 'string'
@@ -13,6 +17,9 @@ export class HttpException extends Error {
 
     super(message);
     this.name = new.target.name;
+    if (this.options?.cause !== undefined) {
+      this.cause = this.options.cause;
+    }
   }
 
   getResponse(): HttpExceptionResponse {
