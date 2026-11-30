@@ -49,6 +49,7 @@ export class LazyModuleLoader {
             !moduleInstance.isInstantiated,
         ),
       );
+      this.modulesContainer.incrementRevision();
       throw err;
     }
     if (moduleInstances.length === 0) {
@@ -85,6 +86,8 @@ export class LazyModuleLoader {
       modulesToBuild.forEach(moduleInstance =>
         this.modulesInFlight.delete(moduleInstance),
       );
+      // Let lookups made before this load collect the providers again
+      this.modulesContainer.incrementRevision();
     }
     const [targetModule] = moduleInstances;
     return this.getTargetModuleRef(targetModule);

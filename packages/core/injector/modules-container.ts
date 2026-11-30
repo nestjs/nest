@@ -5,12 +5,28 @@ import { Module } from './module.js';
 export class ModulesContainer extends Map<string, Module> {
   private readonly _applicationId = uid(21);
   private readonly _rpcTargetRegistry$ = new ReplaySubject<any>();
+  private _revision = 0;
 
   /**
    * Unique identifier of the application instance.
    */
   get applicationId(): string {
     return this._applicationId;
+  }
+
+  /**
+   * Changes whenever modules are loaded lazily (or a lazy load is rolled back),
+   * so lookups built from the modules know when to collect them again.
+   */
+  get revision(): number {
+    return this._revision;
+  }
+
+  /**
+   * Marks the modules as changed by a lazy load.
+   */
+  public incrementRevision(): void {
+    this._revision++;
   }
 
   /**

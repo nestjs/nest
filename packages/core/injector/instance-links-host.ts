@@ -16,6 +16,7 @@ export interface InstanceLink<T = any> {
 
 export class InstanceLinksHost {
   private readonly instanceLinks = new Map<InjectionToken, InstanceLink[]>();
+  private revision: number | undefined;
 
   constructor(private readonly container: NestContainer) {
     this.initialize();
@@ -30,6 +31,11 @@ export class InstanceLinksHost {
     token: InjectionToken,
     options: { moduleId?: string; each?: boolean } = {},
   ): InstanceLink<T> | Array<InstanceLink<T>> {
+    if (this.revision !== this.container.getModules().revision) {
+      // Modules were loaded lazily after the links were collected
+      this.instanceLinks.clear();
+      this.initialize();
+    }
     const instanceLinksForGivenToken = this.instanceLinks.get(token);
 
     if (!instanceLinksForGivenToken) {
@@ -54,6 +60,7 @@ export class InstanceLinksHost {
 
   private initialize() {
     const modules = this.container.getModules();
+    this.revision = modules.revision;
     modules.forEach(moduleRef => {
       const { providers, injectables, controllers } = moduleRef;
       providers.forEach((wrapper, token) =>

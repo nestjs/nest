@@ -89,6 +89,29 @@ describe('LazyModuleLoader', () => {
         expect(moduleRef).toBe(moduleRef2);
       });
     });
+    describe('when a module reference looked up a provider before load()', () => {
+      const dProvider = { provide: 'D', useValue: 'D' };
+
+      @Module({ providers: [dProvider] })
+      class ModuleD {}
+
+      @Injectable()
+      class LazyService {}
+
+      @Module({ providers: [LazyService] })
+      class LazyModule {}
+
+      it('should find the providers of the module loaded afterwards', async () => {
+        const moduleRef = await lazyModuleLoader.load(() => ModuleD);
+        expect(moduleRef.get(dProvider.provide)).toBe(dProvider.useValue);
+
+        await lazyModuleLoader.load(() => LazyModule);
+
+        expect(moduleRef.get(LazyService, { strict: false })).toBeInstanceOf(
+          LazyService,
+        );
+      });
+    });
 
     describe('when logger option is false', () => {
       @Module({})
