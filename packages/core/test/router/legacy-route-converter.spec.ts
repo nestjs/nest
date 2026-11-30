@@ -46,6 +46,12 @@ describe('LegacyRouteConverter', () => {
           LegacyRouteConverter.tryConvert('/a/*/b/(.*)', { logs: false }),
         ).toBe('/a/*path2/b/{*path}');
       });
+
+      it('should convert trailing (.*) when an earlier (.*) is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/(.*)/b/(.*)', { logs: false }),
+        ).toBe('/a/*path2/b/{*path}');
+      });
     });
 
     describe('* wildcard', () => {
@@ -68,6 +74,12 @@ describe('LegacyRouteConverter', () => {
       it('should convert the trailing * when an earlier * is present', () => {
         expect(
           LegacyRouteConverter.tryConvert('/a/*/b/*', { logs: false }),
+        ).toBe('/a/*path2/b/{*path}');
+      });
+
+      it('should convert the trailing * when an earlier (.*) is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/(.*)/b/*', { logs: false }),
         ).toBe('/a/*path2/b/{*path}');
       });
 
@@ -124,6 +136,14 @@ describe('LegacyRouteConverter', () => {
       it('should print warning for mid-path wildcards', () => {
         LegacyRouteConverter.tryConvert('/a/*/b', { logs: true });
         expect(warnSpy).toHaveBeenCalled();
+      });
+
+      it('should convert mid-path (.*) segments to named params', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/files/(.*)/download', {
+            logs: false,
+          }),
+        ).toBe('/files/*path6/download');
       });
     });
 

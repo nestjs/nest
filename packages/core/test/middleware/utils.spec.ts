@@ -339,6 +339,20 @@ describe('middleware utils', () => {
         );
       });
     });
+    describe('when route is excluded (legacy mid-path syntax (.*))', () => {
+      it('should return true', () => {
+        const excludedRoutes = mapToExcludeRoute([
+          {
+            path: '/cats/(.*)/avatar',
+            method: RequestMethod.GET,
+          },
+        ]);
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue('/cats/3/avatar');
+        expect(isMiddlewareRouteExcluded({}, excludedRoutes, adapter)).toBe(
+          true,
+        );
+      });
+    });
     describe('when route is not excluded', () => {
       it('should return false', () => {
         expect(isMiddlewareRouteExcluded({}, [], adapter)).toBe(false);
