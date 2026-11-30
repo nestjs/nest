@@ -103,6 +103,22 @@ describe('KafkaRequestSerializer', () => {
       });
     });
 
+    it('object without .toString() on its prototype chain', async () => {
+      // Fastify parses an urlencoded body with "fast-querystring", whose
+      // result has a prototype of its own that has none: not a plain object,
+      // and no "toString" to call
+      const proto = Object.create(null);
+      const body = Object.assign(Object.create(proto), {
+        name: 'Ada',
+        age: '36',
+      });
+
+      expect(await instance.serialize(body)).toEqual({
+        headers: {},
+        value: '{"name":"Ada","age":"36"}',
+      });
+    });
+
     it('date', async () => {
       const date = new Date(0);
 
