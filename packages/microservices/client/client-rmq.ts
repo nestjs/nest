@@ -39,6 +39,7 @@ import {
 import { RmqRecord } from '../record-builders/index.js';
 import { RmqRecordSerializer } from '../serializers/rmq-record.serializer.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
+import { toAmqpFindServers } from '../utils/rmq-find-servers.util.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
 import {
@@ -320,7 +321,10 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       ClientRMQ.name,
       () => createRequire(import.meta.url)('amqp-connection-manager'),
     );
-    return rmqPackage.connect(urls, socketOptions);
+    return rmqPackage.connect(urls, {
+      ...socketOptions,
+      findServers: toAmqpFindServers(socketOptions?.findServers),
+    });
   }
 
   public mergeDisconnectEvent<T = any>(

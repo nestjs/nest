@@ -41,6 +41,7 @@ import {
   ReadPacket,
 } from '../interfaces/packet.interface.js';
 import { RmqRecordSerializer } from '../serializers/rmq-record.serializer.js';
+import { toAmqpFindServers } from '../utils/rmq-find-servers.util.js';
 import { Server } from './server.js';
 import { isNil, isString, isUndefined } from '@nestjs/common/internal';
 
@@ -286,6 +287,7 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       connectionOptions: socketOptions?.connectionOptions,
       heartbeatIntervalInSeconds: socketOptions?.heartbeatIntervalInSeconds,
       reconnectTimeInSeconds: socketOptions?.reconnectTimeInSeconds,
+      findServers: toAmqpFindServers(socketOptions?.findServers),
     }) as T;
   }
 

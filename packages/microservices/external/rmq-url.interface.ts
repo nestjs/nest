@@ -47,7 +47,7 @@ type AmqpConnectionOptions = (ConnectionOptions | TcpSocketConnectOpts) & {
 export interface AmqpConnectionManagerSocketOptions {
   reconnectTimeInSeconds?: number;
   heartbeatIntervalInSeconds?: number;
-  findServers?: () => string | string[];
+  findServers?: () => string | string[] | Promise<string | string[]>;
   connectionOptions?: AmqpConnectionOptions;
   clientProperties?: ClientProperties;
   [key: string]: any;
