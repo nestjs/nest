@@ -163,6 +163,25 @@ describe('ApplicationConfig', () => {
       expect(appConfig.getGlobalGuards()).toEqual([StaticGuard]);
     });
   });
+  describe('when a global enhancer is nil', () => {
+    it('should skip it', () => {
+      const pipe = { transform: () => 1 };
+      const guard = { canActivate: () => true };
+      const interceptor = { intercept: () => 1 };
+
+      appConfig.useGlobalPipes(undefined as any, pipe, null as any);
+      appConfig.useGlobalGuards(undefined as any, guard, null as any);
+      appConfig.useGlobalInterceptors(
+        undefined as any,
+        interceptor,
+        null as any,
+      );
+
+      expect(appConfig.getGlobalPipes()).toEqual([pipe]);
+      expect(appConfig.getGlobalGuards()).toEqual([guard]);
+      expect(appConfig.getGlobalInterceptors()).toEqual([interceptor]);
+    });
+  });
   describe('PreRequestHooks', () => {
     it('should set global preRequest hooks', () => {
       const hooks = [() => {}, () => {}];

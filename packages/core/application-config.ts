@@ -71,7 +71,9 @@ export class ApplicationConfig {
 
   public useGlobalPipes(...pipes: PipeTransform<any>[]) {
     pipes.forEach(item => item != null && assertEnhancer(item, 'pipe'));
-    this.globalPipes = this.globalPipes.concat(pipes);
+    this.globalPipes = this.globalPipes.concat(
+      pipes.filter(item => item != null),
+    );
   }
 
   public getGlobalFilters(): ExceptionFilter[] {
@@ -103,7 +105,9 @@ export class ApplicationConfig {
     interceptors.forEach(
       item => item != null && assertEnhancer(item, 'interceptor'),
     );
-    this.globalInterceptors = this.globalInterceptors.concat(interceptors);
+    this.globalInterceptors = this.globalInterceptors.concat(
+      interceptors.filter(item => item != null),
+    );
   }
 
   public getGlobalGuards(): CanActivate[] {
@@ -116,7 +120,9 @@ export class ApplicationConfig {
 
   public useGlobalGuards(...guards: CanActivate[]) {
     guards.forEach(item => item != null && assertEnhancer(item, 'guard'));
-    this.globalGuards = this.globalGuards.concat(guards);
+    this.globalGuards = this.globalGuards.concat(
+      guards.filter(item => item != null),
+    );
   }
 
   public addGlobalRequestInterceptor(
