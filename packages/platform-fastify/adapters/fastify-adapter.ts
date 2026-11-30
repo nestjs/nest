@@ -550,7 +550,34 @@ export class FastifyAdapter<
         done();
       }
     });
+
+    this.instance.addHook('onSend', (request, reply, payload, done) =>
+      this.closeConnectionOnShutdown(request, reply, payload, done),
+    );
   }
+
+  /**
+   * An `onSend` hook: once the application shuts down, HTTP/1 replies sent
+   * through Fastify close their connection (unless a handler set its own
+   * `Connection` header), except when return503OnClosing is to answer the
+   * requests that reuse it. A kept-alive connection would otherwise idle until
+   * `keepAliveTimeout` (72 s by default), which closing the server waits for,
+   * and the client would reuse a connection about to be closed. Fastify only
+   * closes the connections of the requests that arrive once its own `close()`
+   * runs. Also run by the replies around raw responses (see
+   * `createReplyForRawResponse()`).
+   */
+  private readonly closeConnectionOnShutdown = (
+    _request: unknown,
+    reply: { raw: unknown },
+    payload: unknown,
+    done: (err: null, payload: unknown) => void,
+  ) => {
+    if (this.isShuttingDown && !this.return503OnClosing) {
+      (reply.raw as http.ServerResponse).shouldKeepAlive = false;
+    }
+    done(null, payload);
+  };
 
   /**
    * The steps of the constructor's `onRequest` hook after the
@@ -1865,7 +1892,7 @@ export class FastifyAdapter<
         preSerialization: null,
         preValidation: [],
         preHandler: [],
-        onSend: [],
+        onSend: [this.closeConnectionOnShutdown],
         onError: [],
         server: instance,
         errorHandler: instance[kErrorHandler],
