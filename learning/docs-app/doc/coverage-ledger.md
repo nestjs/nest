@@ -33,6 +33,7 @@
 | M-007 | 官方文档明确行为；[Middleware - Global middleware](./1_Overview/4_Middleware/9.Global%20middleware.md) | 需要类 Middleware 全局生效时，可通过模块配置 `forRoutes('*')` 绑定。 | 全局函数 Middleware 的 `app.use()` 用例已通过；类 Middleware 的 Provider/DI 解析尚未实现，因此该形式未验证。 | **后续主题处理**：依赖 M-001 的类 Middleware Provider 解析，完成后在 Global middleware 标题验证。 |
 | M-008 | 官方文档明确行为；[Middleware - Error handling](./1_Overview/4_Middleware/10.Error%20handling.md)、[Exception filters - Binding filters](./1_Overview/5_Exception%20filters/10.Binding%20filters.md) | Middleware 异常由全局异常过滤器处理；Controller/方法级过滤器不处理，Middleware 类上的 `@UseFilters()` 不生效。 | 同步异常、Promise rejection 和 `next(error)` 的 401 用例已通过，但目前由注册回调本地捕获 `HttpException`；没有 Nest 异常过滤器机制，过滤器作用范围边界未实现或验证。 | **待覆盖**：在 Exception filters 的 Binding filters 学习单元实现并验证过滤器后，回到 Middleware Error handling 对齐全局与路由级边界。 |
 | M-009 | 学习过程中发现的适配器范围限制；[Middleware - Route wildcards](./1_Overview/4_Middleware/4.Route%20wildcards.md) | 对照 Express、Fastify 和 Node adapter 的路由匹配差异。 | 学习版目前只有 Express adapter；其他 adapter 的行为没有对应实现或验证。 | **待评估**：确认是否纳入学习版范围；若纳入，建立相应 adapter 学习单元后再补测。 |
+| E-001 | 官方文档明确行为；[Exception filters](./1_Overview/5_Exception%20filters/1.Exception%20filters.md) | 内置异常过滤器部分兼容 `http-errors`：识别其 `statusCode` 与 `message`；对 `expose: false` 的错误按官方规则返回状态短语而非错误消息。 | Controller 抛出普通 `Error` 的默认 500 响应已通过 [exception-unknown-error.e2e-spec.ts](../test/1_Overview/5_Exception%20filters/1.Exception%20filters/exception-unknown-error.e2e-spec.ts) 验证；`http-errors` 形状对象和 `expose` 分支尚未实现或测试。 | **待覆盖**：作为正文 Hint 的扩展行为暂不纳入当前基础用例；待基础异常处理流程完成后决定是否补测兼容和 `expose` 规则。 |
 
 ## 检查节奏
 

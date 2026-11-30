@@ -13,7 +13,7 @@ import {
 } from '../../common/constants.js';
 import { RequestMethod } from '../../common/enums/request-method.enum.js';
 import { RouterResponseController } from './router-response-controller.js';
-import { Logger } from '../../common/index.js';
+import { HttpException, Logger } from '../../common/index.js';
 
 interface RouteDefinition {
   methodName: string;
@@ -275,66 +275,84 @@ export class RouterExplorer {
       const statusCodeBeforeHandler = replyStatusCode ?? 200;
 
       register(route.path, async (request: unknown, response: unknown, next: unknown) => {
-        if (route.host !== undefined) {
-          const hostParams = extractHostParams(route.host, request);
+        try {
+          if (route.host !== undefined) {
+            const hostParams = extractHostParams(route.host, request);
 
-          if (hostParams === undefined) {
-            (next as () => void)();
+            if (hostParams === undefined) {
+              (next as () => void)();
+              return;
+            }
+
+            (request as { hosts?: Record<string, string> }).hosts = hostParams;
+          }
+
+          // 状态码和 @Header 元数据都在调用控制器前应用到当前响应。
+          responseController.setStatus(response, statusCodeBeforeHandler);
+
+          const responseHeaders: Array<{ name: string; value: string }> =
+            Reflect.getMetadata(HEADERS_METADATA, route.callback) ?? [];
+          responseController.setHeaders(response, responseHeaders);
+
+          const paramDecorators = (Reflect.getOwnMetadata(PARAM_DECORATORS_METADATA, route.target, route.methodName) ||
+            {}) as Record<number, ParamDecoratorInfo>;
+          const args: any[] = [];
+
+          for (const [paramIndex, paramInfo] of Object.entries(paramDecorators)) {
+            const resolve = PARAM_RESOLVERS[paramInfo.decorator];
+            if (!resolve) {
+              throw new Error(`当前不支持参数装饰器：${paramInfo.decorator}`);
+            }
+
+            let value = resolve({ request, response, next }, paramInfo.options?.name);
+
+            // 按声明顺序依次执行参数上的管道，每个管道的返回值交给下一个。
+            for (const pipe of paramInfo.options?.pipes ?? []) {
+              // 管道可以是类（需要实例化）或已经创建好的实例。
+              const instance = typeof pipe === 'function' ? new (pipe as new () => PipeLike)() : (pipe as PipeLike);
+              // 参数类型元数据与装饰器配置的 schema 一起交给管道。
+              value = await instance.transform(value, {
+                schema: paramInfo.options?.schema,
+                metatype: parameterTypes[Number(paramIndex)],
+              });
+            }
+
+            args[Number(paramIndex)] = value;
+          }
+
+          // 使用收集路由时保存的控制器实例调用处理器。
+          // 先等待 Promise，再把 Observable 转成最终值，供后续响应分支共用。
+          const handlerResult = await route.callback.call(route.controller, ...args);
+          const result = await responseController.transformToResult(handlerResult);
+
+          const redirectMetadata: { url: string; statusCode?: number } | undefined = Reflect.getMetadata(
+            REDIRECT_METADATA,
+            route.callback,
+          );
+
+          if (redirectMetadata) {
+            // 有重定向配置时走重定向响应，不再走普通 reply。
+            return responseController.redirect(result, response, redirectMetadata);
+          }
+
+          return responseController.apply(result, response, replyStatusCode, paramDecorators);
+        } catch (error) {
+          if (error instanceof HttpException) {
+            (next as (error: unknown) => void)(error);
             return;
           }
 
-          (request as { hosts?: Record<string, string> }).hosts = hostParams;
+          this.logger.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+
+          return responseController.apply(
+            {
+              statusCode: 500,
+              message: 'Internal server error',
+            },
+            response,
+            500,
+          );
         }
-
-        // 状态码和 @Header 元数据都在调用控制器前应用到当前响应。
-        responseController.setStatus(response, statusCodeBeforeHandler);
-
-        const responseHeaders: Array<{ name: string; value: string }> =
-          Reflect.getMetadata(HEADERS_METADATA, route.callback) ?? [];
-        responseController.setHeaders(response, responseHeaders);
-
-        const paramDecorators = (Reflect.getOwnMetadata(PARAM_DECORATORS_METADATA, route.target, route.methodName) ||
-          {}) as Record<number, ParamDecoratorInfo>;
-        const args: any[] = [];
-
-        for (const [paramIndex, paramInfo] of Object.entries(paramDecorators)) {
-          const resolve = PARAM_RESOLVERS[paramInfo.decorator];
-          if (!resolve) {
-            throw new Error(`当前不支持参数装饰器：${paramInfo.decorator}`);
-          }
-
-          let value = resolve({ request, response, next }, paramInfo.options?.name);
-
-          // 按声明顺序依次执行参数上的管道，每个管道的返回值交给下一个。
-          for (const pipe of paramInfo.options?.pipes ?? []) {
-            // 管道可以是类（需要实例化）或已经创建好的实例。
-            const instance = typeof pipe === 'function' ? new (pipe as new () => PipeLike)() : (pipe as PipeLike);
-            // 参数类型元数据与装饰器配置的 schema 一起交给管道。
-            value = await instance.transform(value, {
-              schema: paramInfo.options?.schema,
-              metatype: parameterTypes[Number(paramIndex)],
-            });
-          }
-
-          args[Number(paramIndex)] = value;
-        }
-
-        // 使用收集路由时保存的控制器实例调用处理器。
-        // 先等待 Promise，再把 Observable 转成最终值，供后续响应分支共用。
-        const handlerResult = await route.callback.call(route.controller, ...args);
-        const result = await responseController.transformToResult(handlerResult);
-
-        const redirectMetadata: { url: string; statusCode?: number } | undefined = Reflect.getMetadata(
-          REDIRECT_METADATA,
-          route.callback,
-        );
-
-        if (redirectMetadata) {
-          // 有重定向配置时走重定向响应，不再走普通 reply。
-          return responseController.redirect(result, response, redirectMetadata);
-        }
-
-        return responseController.apply(result, response, replyStatusCode, paramDecorators);
       });
       // 适配器成功注册后，记录 HTTP 方法与完整路径。
       this.logger.log(`Mapped {${route.path}, ${RequestMethod[route.method]}} route`);
