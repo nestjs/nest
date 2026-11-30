@@ -12,13 +12,18 @@ export function flattenRoutePaths(routes: Routes) {
       result.push({ module: item.module, path: item.path });
     }
     if (item.children) {
-      const childrenRef = item.children as Routes;
+      const childrenRef = (item.children as Routes).map(child =>
+        !isString(child) && isString(child.path)
+          ? {
+              ...child,
+              path: normalizePath(
+                normalizePath(item.path) + normalizePath(child.path),
+              ),
+            }
+          : child,
+      ) as Routes;
       childrenRef.forEach(child => {
-        if (!isString(child) && isString(child.path)) {
-          child.path = normalizePath(
-            normalizePath(item.path) + normalizePath(child.path),
-          );
-        } else {
+        if (isString(child) || !isString(child.path)) {
           result.push({ path: item.path, module: child as any as Type });
         }
       });

@@ -128,4 +128,29 @@ describe('flattenRoutePaths', () => {
     ];
     expect(flattenRoutePaths(routes)).toEqual(expectedRoutes);
   });
+
+  it('should not mutate the routes it flattens', () => {
+    @Module({})
+    class ParentModule {}
+    @Module({})
+    class ChildModule {}
+    @Module({})
+    class GrandchildModule {}
+    const routes = [
+      {
+        path: '/parent',
+        module: ParentModule,
+        children: [
+          {
+            path: '/child',
+            module: ChildModule,
+            children: [{ path: 'grandchild', module: GrandchildModule }],
+          },
+        ],
+      },
+    ];
+    const expected = flattenRoutePaths(routes);
+    expect(routes[0].children![0].path).toBe('/child');
+    expect(flattenRoutePaths(routes)).toEqual(expected);
+  });
 });
