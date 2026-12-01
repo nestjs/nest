@@ -1,3 +1,4 @@
+export * from './catch.decorator.js';
 export * from './controller.decorator.js';
 export * from './inject.decorator.js';
 export * from './injectable.decorator.js';

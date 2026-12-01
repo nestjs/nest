@@ -12,3 +12,6 @@ export const HEADERS_METADATA = '__headers__';
 export const REDIRECT_METADATA = '__redirect__';
 export const GLOBAL_MODULE_METADATA = '__module:global__';
 export const SELF_DECLARED_DEPS_METADATA = 'self:paramtypes';
+// 标记类是异常过滤器，并记录它要捕获的异常类型。
+export const CATCH_WATERMARK = '__catch__';
+export const FILTER_CATCH_EXCEPTIONS = '__filterCatchExceptions__';
