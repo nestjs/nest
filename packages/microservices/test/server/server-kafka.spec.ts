@@ -711,6 +711,26 @@ describe('ServerKafka', () => {
       expect(first.next).toBe(second);
     });
 
+    it('should replace the handler of an equal regex pattern with a message handler', () => {
+      const eventHandler = vi.fn();
+      const messageHandler = vi.fn();
+      server.addHandler(/test\..*/, eventHandler, true);
+      server.addHandler(/test\..*/, messageHandler, false);
+
+      expect(server.getHandlers().size).toBe(1);
+      expect(server.getHandlerByPattern(topic)).toBe(messageHandler);
+    });
+
+    it('should keep the latest message handler of equal regex patterns', () => {
+      const first = vi.fn();
+      const second = vi.fn();
+      server.addHandler(/test\..*/, first);
+      server.addHandler(/test\..*/, second);
+
+      expect(server.getHandlers().size).toBe(1);
+      expect(server.getHandlerByPattern(topic)).toBe(second);
+    });
+
     it('should return a handler when topic matches a regex pattern', () => {
       const handler = vi.fn();
       server.addHandler(/test\..*/, handler);

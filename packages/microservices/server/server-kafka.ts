@@ -138,7 +138,7 @@ export class ServerKafka extends Server<never, KafkaStatus> {
       const tailRef = getTail(headRef);
       tailRef.next = callback;
     } else {
-      messageHandlers.set(pattern, callback);
+      messageHandlers.set(key, callback);
     }
   }
 
