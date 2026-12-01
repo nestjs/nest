@@ -18,6 +18,7 @@
 - 唯一可主动维护的是 `learning/docs-app/doc/` 下的学习进度文档和 `coverage-ledger.md`，且须有测试通过证据或用户确认。
 - 不擅自暂存、提交、推送或改写 Git 历史；仅在用户要求时检查 Git。
 - 不修改无关文件，不覆盖用户未要求的改动。
+- 新建代码文件不提供目录/文件生成命令；引用文件一律用绝对路径 Markdown 链接，由学习者在 IDE 中新建并保存。
 
 ## 推进节奏
 
@@ -52,11 +53,12 @@
 - Exception filters → "Exceptions logging"：已完成（用户运行通过）：`IntrinsicException` 不写错误日志；普通 `Error` 写日志 1 次。自定义过滤器记录内置异常留待后续标题。
 - Exception filters → "Tracking errors in production"：概念性，已记录，无代码/测试。
 - Exception filters → "Built-in HTTP exceptions"：已完成（`BadRequestException` 的 message/description/cause；其余内置异常按需补，无参默认 body 与官方有差异）。
-- 当前标题：Exception filters → "Machine-readable error codes"：
+- Exception filters → "Machine-readable error codes"：三项全部完成（`BadRequestException` 的 `errorCode`；`HttpException` 字符串 response 的 `errorCode`；`errorCode` + `description`/`cause` 组合），测试全部通过。
   `learning/docs-app/doc/1_Overview/5_Exception filters/7.Machine-readable error codes.md`
-  已完成（用户运行通过）：`BadRequestException` 的 `errorCode` 进入响应体。
-  未完成：`HttpException` 字符串 response 的 `errorCode` 并入默认 body（需改 RouterExplorer）。测试 `http-exception-error-code.e2e-spec.ts` 已创建，预期红灯（403 但 body 缺 `errorCode`）。
-- 下一标题：Exception filters → "Exception filters"（自定义过滤器正文），进入前需用户确认并提供官方正文。
+- 当前标题：Exception filters → "Exception filters"（自定义过滤器正文），官方正文已提供：
+  `learning/docs-app/doc/1_Overview/5_Exception filters/8.Exception filters.md`
+  已完成：`@Catch` 元数据、`ExceptionFilter` 接口与 `ArgumentsHost` / `HttpArgumentsHost` 类型声明、官方示例 `HttpExceptionFilter.catch()` 的响应逻辑（测试 fixture 验证）。剩余：框架执行路径中的过滤器绑定，依赖后续 Arguments host 与 Binding filters。
+- 下一标题：Exception filters → "Arguments host"。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。
 
