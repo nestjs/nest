@@ -1234,12 +1234,53 @@ describe('ClientRMQ', function () {
         const [correlationId] = routingMap.keys();
         responseEmitter.emit(correlationId, {
           content: Buffer.from('{}'),
-          options: {},
+          properties: {},
         });
 
         await expect(response).rejects.toBe(error);
         expect(routingMap.size).toBe(0);
         expect(responseEmitter.listenerCount(correlationId)).toBe(0);
+      });
+
+      it('should pass the properties of the reply to the deserializer', async () => {
+        const deserialize = vi.fn((packet: any) => ({
+          id: packet.id,
+          response: packet.response,
+          isDisposed: true,
+        }));
+        const rmqClient = createClientWith(deserialize);
+        const routingMap: Map<string, unknown> = Reflect.get(
+          rmqClient,
+          'routingMap',
+        );
+        const responseEmitter = new EventEmitter();
+        Object.assign(rmqClient, {
+          responseEmitter,
+          channel: { sendToQueue: vi.fn(() => ({ catch: vi.fn() })) },
+        });
+        vi.spyOn(rmqClient, 'connect').mockResolvedValue(undefined);
+
+        const response = firstValueFrom(rmqClient.send('test', 'data'));
+        await vi.waitFor(() => expect(routingMap.size).toBe(1));
+        const [correlationId] = routingMap.keys();
+        const properties = {
+          correlationId,
+          headers: { 'x-tenant': 'acme' },
+        };
+        // The shape amqplib delivers to a consumer
+        responseEmitter.emit(correlationId, {
+          content: Buffer.from(
+            JSON.stringify({ id: correlationId, response: 'ok' }),
+          ),
+          fields: {},
+          properties,
+        });
+
+        await expect(response).resolves.toBe('ok');
+        expect(deserialize).toHaveBeenCalledWith(
+          { id: correlationId, response: 'ok' },
+          properties,
+        );
       });
     });
 
@@ -1261,7 +1302,7 @@ describe('ClientRMQ', function () {
         await vi.waitFor(() => expect(routingMap.size).toBe(1));
         const [correlationId] = routingMap.keys() as Iterable<string>;
         const reply = (content: Buffer) =>
-          responseEmitter.emit(correlationId, { content, options: {} });
+          responseEmitter.emit(correlationId, { content, properties: {} });
         return { response, reply, routingMap, responseEmitter, correlationId };
       };
 

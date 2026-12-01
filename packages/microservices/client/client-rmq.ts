@@ -583,10 +583,10 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       const correlationId = randomUUID();
       const listener = ({
         content,
-        options,
+        properties,
       }: {
         content: Buffer;
-        options: Record<string, unknown>;
+        properties: Record<string, unknown>;
       }) => {
         if (content.length > this.maxMessageSize) {
           // Decoding it could exhaust the heap, which ends the process
@@ -597,7 +597,7 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
         }
         return this.handleMessage(
           this.parseMessageContent(content),
-          options,
+          properties,
           callback,
         );
       };
