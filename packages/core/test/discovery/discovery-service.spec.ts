@@ -68,6 +68,48 @@ describe('DiscoveryService', () => {
       expect(metadata).toEqual({});
     });
 
+    it('should preserve an explicit null on a class', () => {
+      const TestDecorator = DiscoveryService.createDecorator<string | null>();
+
+      @TestDecorator(null)
+      class TestClass {}
+
+      const metadata = Reflect.getMetadata(TestDecorator.KEY, TestClass);
+      expect(metadata).toBeNull();
+    });
+
+    it('should preserve an explicit null on a method', () => {
+      const TestDecorator = DiscoveryService.createDecorator<string | null>();
+
+      class TestClass {
+        @TestDecorator(null)
+        handle() {}
+      }
+
+      const metadata = Reflect.getMetadata(
+        TestDecorator.KEY,
+        new TestClass().handle,
+      );
+      expect(metadata).toBeNull();
+    });
+
+    it('should keep other falsy values unchanged', () => {
+      const TestDecorator = DiscoveryService.createDecorator<
+        number | string | boolean
+      >();
+
+      @TestDecorator(0)
+      class Zero {}
+      @TestDecorator('')
+      class Empty {}
+      @TestDecorator(false)
+      class False {}
+
+      expect(Reflect.getMetadata(TestDecorator.KEY, Zero)).toBe(0);
+      expect(Reflect.getMetadata(TestDecorator.KEY, Empty)).toBe('');
+      expect(Reflect.getMetadata(TestDecorator.KEY, False)).toBe(false);
+    });
+
     it('should add class to DiscoverableMetaHostCollection when decorating a class', () => {
       const addClassMetaHostLinkSpy = vi.spyOn(
         DiscoverableMetaHostCollection,

@@ -68,7 +68,14 @@ export class DiscoveryService {
             metadataKey,
           );
         }
-        SetMetadata(metadataKey, opts ?? {})(target, key!, descriptor);
+        // Only a missing value falls back to the empty object marker of
+        // argument-less decorators: an explicit `null` is kept, as with
+        // Reflector.createDecorator()
+        SetMetadata(metadataKey, opts === undefined ? {} : opts)(
+          target,
+          key!,
+          descriptor,
+        );
       };
 
     decoratorFn.KEY = metadataKey;
