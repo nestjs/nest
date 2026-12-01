@@ -55,10 +55,12 @@
 - Exception filters → "Built-in HTTP exceptions"：已完成（`BadRequestException` 的 message/description/cause；其余内置异常按需补，无参默认 body 与官方有差异）。
 - Exception filters → "Machine-readable error codes"：三项全部完成（`BadRequestException` 的 `errorCode`；`HttpException` 字符串 response 的 `errorCode`；`errorCode` + `description`/`cause` 组合），测试全部通过。
   `learning/docs-app/doc/1_Overview/5_Exception filters/7.Machine-readable error codes.md`
-- 当前标题：Exception filters → "Exception filters"（自定义过滤器正文），官方正文已提供：
+- Exception filters → "Exception filters"（自定义过滤器正文）：已完成 `@Catch` 元数据、`ExceptionFilter` 接口与 `ArgumentsHost` / `HttpArgumentsHost` 类型声明、官方示例 `HttpExceptionFilter.catch()` 的响应逻辑（测试 fixture 验证）。框架执行路径中的绑定留待 Binding filters。
   `learning/docs-app/doc/1_Overview/5_Exception filters/8.Exception filters.md`
-  已完成：`@Catch` 元数据、`ExceptionFilter` 接口与 `ArgumentsHost` / `HttpArgumentsHost` 类型声明、官方示例 `HttpExceptionFilter.catch()` 的响应逻辑（测试 fixture 验证）。剩余：框架执行路径中的过滤器绑定，依赖后续 Arguments host 与 Binding filters。
-- 下一标题：Exception filters → "Arguments host"。
+- 当前标题：Exception filters → "Arguments host"，官方正文已提供：
+  `learning/docs-app/doc/1_Overview/5_Exception filters/9.Arguments host.md`
+  已完成：运行时 `ExecutionContextHost` 的 HTTP 取值（测试通过）。剩余：host 接入过滤器执行路径，依赖 Binding filters。
+- 下一标题：Exception filters → "Binding filters"。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。
 
