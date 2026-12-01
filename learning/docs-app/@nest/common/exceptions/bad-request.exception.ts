@@ -7,12 +7,16 @@ export class BadRequestException extends HttpException {
     const description = isStringDescription
       ? descriptionOrOptions
       : (descriptionOrOptions.description ?? 'Bad Request');
+    const errorCode = isStringDescription ? undefined : descriptionOrOptions.errorCode;
 
     super(
-      // 学习版沿用对象 body 的写法：由异常自带完整响应体
-      { message: objectOrError, error: description, statusCode: 400 },
+      {
+        message: objectOrError,
+        error: description,
+        statusCode: 400,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+      },
       400,
-      // 字符串描述时没有 options；对象时整体交给 HttpException 保存 cause
       isStringDescription ? undefined : descriptionOrOptions,
     );
   }
