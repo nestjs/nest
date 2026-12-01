@@ -55,7 +55,7 @@
 - 当前标题：Exception filters → "Machine-readable error codes"：
   `learning/docs-app/doc/1_Overview/5_Exception filters/7.Machine-readable error codes.md`
   已完成（用户运行通过）：`BadRequestException` 的 `errorCode` 进入响应体。
-  未完成：`HttpException` 字符串 response 的 `errorCode` 并入默认 body（需改 RouterExplorer）。
+  未完成：`HttpException` 字符串 response 的 `errorCode` 并入默认 body（需改 RouterExplorer）。测试 `http-exception-error-code.e2e-spec.ts` 已创建，预期红灯（403 但 body 缺 `errorCode`）。
 - 下一标题：Exception filters → "Exception filters"（自定义过滤器正文），进入前需用户确认并提供官方正文。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。

@@ -347,6 +347,8 @@ export class RouterExplorer {
                 ? {
                     statusCode: status,
                     message: exceptionResponse,
+                    // errorCode 属于响应体，客户端可消费；cause 仍留在实例上不返回
+                    ...(error.errorCode !== undefined ? { errorCode: error.errorCode } : {}),
                   }
                 : exceptionResponse instanceof Error
                   ? {
