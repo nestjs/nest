@@ -3,6 +3,7 @@ import { IntrinsicException } from './intrinsic.exception.js';
 export type HttpExceptionResponse = string | Error | Record<string, unknown>;
 export interface HttpExceptionOptions {
   cause?: unknown;
+  description?: string;
 }
 export class HttpException extends IntrinsicException {
   constructor(

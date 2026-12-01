@@ -19,6 +19,7 @@ export type {
   NestModule,
   MiddlewareRouteInfo,
 } from './interfaces/index.js';
+export { BadRequestException } from './exceptions/bad-request.exception.js';
 export { HttpException } from './exceptions/http.exception.js';
 export { IntrinsicException } from './exceptions/intrinsic.exception.js';
 export { UnauthorizedException } from './exceptions/unauthorized.exception.js';
