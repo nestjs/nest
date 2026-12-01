@@ -203,8 +203,8 @@ export class RouterExplorer {
         );
 
     const isVersioned =
-      (routePathMetadata.methodVersion ||
-        routePathMetadata.controllerVersion) &&
+      (routePathMetadata.methodVersion ?? routePathMetadata.controllerVersion) !==
+        undefined &&
       routePathMetadata.versioningOptions;
     let routeHandler = this.applyHostFilter(host, proxy);
 
