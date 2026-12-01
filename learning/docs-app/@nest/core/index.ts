@@ -3,3 +3,5 @@ export { NestFactory } from './nest-factory.js';
 
 // NestFactory.create() 返回的应用对象需要提供 main.ts 调用的 listen() 方法。
 export { NestApplication } from './nest-application.js';
+// Arguments host 的运行时实现，供过滤器取得 request / response。
+export { ExecutionContextHost } from './helpers/execution-context-host.js';
