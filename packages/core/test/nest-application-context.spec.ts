@@ -8,6 +8,8 @@ import {
 import { ContextIdFactory } from '../helpers/context-id-factory.js';
 import { NestContainer } from '../injector/container.js';
 import { Injector } from '../injector/injector.js';
+import { ModuleRef } from '../injector/module-ref.js';
+import { UnknownElementException } from '../errors/exceptions/unknown-element.exception.js';
 import { InstanceLoader } from '../injector/instance-loader.js';
 import { GraphInspector } from '../inspector/graph-inspector.js';
 import { NestApplicationContext } from '../nest-application-context.js';
@@ -805,6 +807,45 @@ describe('NestApplicationContext', () => {
   });
 
   describe('resolve', () => {
+    it('should reject an unregistered token', async () => {
+      const applicationContext = await testHelper(A, Scope.REQUEST);
+
+      await expect(
+        applicationContext.resolve('MISSING'),
+      ).rejects.toBeInstanceOf(UnknownElementException);
+      await expect(
+        applicationContext.get(ModuleRef).resolve('MISSING'),
+      ).rejects.toBeInstanceOf(UnknownElementException);
+    });
+
+    describe.each([Scope.DEFAULT, Scope.REQUEST, Scope.TRANSIENT])(
+      'when a factory returns a falsy value with scope = %s',
+      scope => {
+        it.each([null, undefined, false, 0, '', NaN])(
+          'should resolve the registered value %s',
+          async value => {
+            const token = 'FACTORY_VALUE';
+            const factory = vi.fn(() => value);
+            const applicationContext = await testHelper(A, scope, [
+              { provide: token, useFactory: factory, scope },
+            ]);
+            const contextId = ContextIdFactory.create();
+
+            await expect(
+              applicationContext.resolve(token, contextId),
+            ).resolves.toBe(value);
+            await expect(
+              applicationContext.resolve(token, contextId),
+            ).resolves.toBe(value);
+            await expect(
+              applicationContext.get(ModuleRef).resolve(token, contextId),
+            ).resolves.toBe(value);
+            expect(factory).toHaveBeenCalledTimes(1);
+          },
+        );
+      },
+    );
+
     describe('when scope = DEFAULT', () => {
       it('should resolve value with function injection key', async () => {
         const key = A;
