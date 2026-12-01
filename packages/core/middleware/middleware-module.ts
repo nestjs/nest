@@ -187,12 +187,8 @@ export class MiddlewareModule<
     applicationRef: any,
   ) {
     const { forRoutes } = config;
-    // Shared by the routes of this configuration that differ only in their
-    // version (see `getHandledRequests()`)
-    const handledRequestsByRoute = new Map<
-      unknown,
-      Map<string, WeakSet<object>>
-    >();
+    // Shared by the routes of this configuration (see `getHandledRequests()`)
+    const handledRequestsByMiddleware = new Map<unknown, WeakSet<object>>();
     for (const routeInfo of forRoutes) {
       await this.registerRouteMiddleware(
         middlewareContainer,
@@ -200,7 +196,7 @@ export class MiddlewareModule<
         config,
         moduleKey,
         applicationRef,
-        handledRequestsByRoute,
+        handledRequestsByMiddleware,
       );
     }
   }
@@ -211,7 +207,7 @@ export class MiddlewareModule<
     config: MiddlewareConfiguration,
     moduleKey: string,
     applicationRef: any,
-    handledRequestsByRoute = new Map<unknown, Map<string, WeakSet<object>>>(),
+    handledRequestsByMiddleware = new Map<unknown, WeakSet<object>>(),
   ) {
     const middlewareCollection = [].concat(config.middleware);
     const moduleRef = this.container.getModuleByKey(moduleKey)!;
@@ -254,7 +250,7 @@ export class MiddlewareModule<
         routeInfo,
         moduleRef,
         collection,
-        this.getHandledRequests(handledRequestsByRoute, metatype, routeInfo),
+        this.getHandledRequests(handledRequestsByMiddleware, metatype),
       );
     }
   }
@@ -356,27 +352,21 @@ export class MiddlewareModule<
   }
 
   /**
-   * Returns the requests the middleware already ran for on the route. Routes
-   * that differ only in their version (e.g. a controller with the versions
-   * `['1', '2']`) share it: unless the version is part of the path (URI
-   * versioning), they are mounted on the same path, and the middleware would
-   * run once for each of them.
+   * Returns the requests the middleware already ran for in this configuration.
+   * The routes of the configuration share it, because a request can match the
+   * mounts of several of them: routes that differ only in their version (e.g.
+   * a controller with the versions `['1', '2']`, unless the version is part of
+   * the path), a GET and an ALL or HEAD route on the same path, or a `:id` and
+   * a wildcard route. The middleware runs once for such a request.
    */
   private getHandledRequests(
-    handledRequestsByRoute: Map<unknown, Map<string, WeakSet<object>>>,
+    handledRequestsByMiddleware: Map<unknown, WeakSet<object>>,
     middleware: unknown,
-    { path, method }: RouteInfo,
   ): WeakSet<object> {
-    let byRoute = handledRequestsByRoute.get(middleware);
-    if (!byRoute) {
-      byRoute = new Map();
-      handledRequestsByRoute.set(middleware, byRoute);
-    }
-    const key = `${method}:${path}`;
-    let handledRequests = byRoute.get(key);
+    let handledRequests = handledRequestsByMiddleware.get(middleware);
     if (!handledRequests) {
       handledRequests = new WeakSet();
-      byRoute.set(key, handledRequests);
+      handledRequestsByMiddleware.set(middleware, handledRequests);
     }
     return handledRequests;
   }
@@ -410,36 +400,32 @@ export class MiddlewareModule<
     const isMethodAll = isRequestMethodAll(method);
     const requestMethod = RequestMethod[method];
     const router = await applicationRef.createMiddlewareFactory(method);
-    const middlewareFunction = isMethodAll
-      ? proxy
-      : <TRequest, TResponse>(
-          req: TRequest,
-          res: TResponse,
-          next: () => void,
-        ) => {
-          const actualRequestMethod = applicationRef.getRequestMethod?.(req);
-          if (
-            actualRequestMethod === requestMethod ||
-            (actualRequestMethod === RequestMethod[RequestMethod.HEAD] &&
-              requestMethod === RequestMethod[RequestMethod.GET])
-          ) {
-            return proxy(req, res, next);
-          }
-          return next();
-        };
+    const matchesMethod = (req: unknown) => {
+      if (isMethodAll) {
+        return true;
+      }
+      const actualRequestMethod = applicationRef.getRequestMethod?.(req);
+      return (
+        actualRequestMethod === requestMethod ||
+        (actualRequestMethod === RequestMethod[RequestMethod.HEAD] &&
+          requestMethod === RequestMethod[RequestMethod.GET])
+      );
+    };
     // The paths may overlap (e.g. "/" and "/api/*" when the root path is
-    // excluded from the global prefix): the middleware runs for the first of
-    // them that matches a request, and the others skip that request
+    // excluded from the global prefix), and so may the routes of the
+    // configuration: the middleware runs for the first mount that matches a
+    // request, and the others skip that request. A mount for another method
+    // does not count as a match.
     const handler = <TRequest, TResponse>(
       req: TRequest,
       res: TResponse,
       next: () => void,
     ) => {
-      if (handledRequests.has(req as object)) {
+      if (handledRequests.has(req as object) || !matchesMethod(req)) {
         return next();
       }
       handledRequests.add(req as object);
-      return middlewareFunction(req, res, next);
+      return proxy(req, res, next);
     };
     // The root path goes first: mounted with Express "use()", it then runs
     // the middleware for every request, with "req.url" left as it is
