@@ -166,6 +166,33 @@ describe('RouteConflictDetector', () => {
       ).toBe(true);
     });
 
+    it('should return true when a wildcard followed by more segments absorbs extra segments', () => {
+      expect(
+        RouteConflictDetector.pathsCanOverlap(
+          '/files/*path/download',
+          '/files/images/avatar.png/download',
+        ),
+      ).toBe(true);
+      expect(
+        RouteConflictDetector.pathsCanOverlap(
+          '/files/*path/download',
+          '/files/:folder/:name/:action',
+        ),
+      ).toBe(true);
+      expect(
+        RouteConflictDetector.pathsCanOverlap(
+          '/files/*path/download',
+          '/files/images/avatar.png/view',
+        ),
+      ).toBe(false);
+      expect(
+        RouteConflictDetector.pathsCanOverlap(
+          '/files/*path/download',
+          '/files/download',
+        ),
+      ).toBe(false);
+    });
+
     it('should return false when the wildcard is on the longer side (named wildcard requires ≥1 segment)', () => {
       expect(RouteConflictDetector.pathsCanOverlap('/files/*path', '/files')).to
         .be.false;
