@@ -63,7 +63,7 @@
   `learning/docs-app/doc/1_Overview/5_Exception filters/9.Arguments host.md`
 - 当前标题：Exception filters → "Binding filters"，官方正文已提供：
   `learning/docs-app/doc/1_Overview/5_Exception filters/10.Binding filters.md`
-  已完成：`@UseFilters` 元数据（方法级 / Controller 级）；方法级过滤器在路由异常中接管响应（测试通过）。进行中：Controller 级 / 全局级作用范围、类与实例绑定差异、`APP_FILTER`。
+  已完成：`@UseFilters` 元数据；方法级与 Controller 级过滤器在路由异常中接管响应（测试通过）。进行中：全局级作用范围、类与实例绑定差异、`APP_FILTER`。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。
 

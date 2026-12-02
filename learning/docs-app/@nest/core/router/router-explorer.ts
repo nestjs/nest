@@ -341,8 +341,8 @@ export class RouterExplorer {
 
           return responseController.apply(result, response, replyStatusCode, paramDecorators);
         } catch (error) {
-          // 先尝试方法级 @UseFilters 绑定的过滤器
-          const filter = this.selectFilter(route.callback, error);
+          // 先尝试方法级 / Controller 级 @UseFilters 绑定的过滤器
+          const filter = this.selectFilter(route.controller, route.callback, error);
 
           if (filter) {
             const host = new ExecutionContextHost([request, response, next]);
@@ -392,11 +392,17 @@ export class RouterExplorer {
     }
   }
 
-  /** 从方法级 @UseFilters 元数据中选出第一个匹配当前异常的过滤器。 */
-  private selectFilter(callback: Function, error: unknown): ExceptionFilter | undefined {
-    const filters = (Reflect.getMetadata(EXCEPTION_FILTERS_METADATA, callback) ?? []) as Array<
+  /** 从方法级与 Controller 级 @UseFilters 元数据中选出第一个匹配当前异常的过滤器。 */
+  private selectFilter(controller: object, callback: Function, error: unknown): ExceptionFilter | undefined {
+    const methodFilters = (Reflect.getMetadata(EXCEPTION_FILTERS_METADATA, callback) ?? []) as Array<
       ExceptionFilter | (new () => ExceptionFilter)
     >;
+    const controllerFilters = (Reflect.getMetadata(EXCEPTION_FILTERS_METADATA, controller.constructor) ?? []) as Array<
+      ExceptionFilter | (new () => ExceptionFilter)
+    >;
+
+    // 方法级优先于 Controller 级
+    const filters = [...methodFilters, ...controllerFilters];
 
     for (const filter of filters) {
       const filterType = typeof filter === 'function' ? filter : filter.constructor;
