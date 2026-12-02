@@ -126,6 +126,8 @@ function getNamedValue<T>(source: Record<string, T>, name?: string): unknown {
 export class RouterExplorer {
   private readonly logger = new Logger(RouterExplorer.name);
 
+  constructor(private readonly globalFilters: Array<ExceptionFilter | Function> = []) {}
+
   /** 读取 @Controller() 设置的路径前缀。 */
   explore(controller: object): string[] {
     const controllerType = controller.constructor;
@@ -401,8 +403,8 @@ export class RouterExplorer {
       ExceptionFilter | (new () => ExceptionFilter)
     >;
 
-    // 方法级优先于 Controller 级
-    const filters = [...methodFilters, ...controllerFilters];
+    // 方法级 > Controller 级 > 全局级
+    const filters = [...methodFilters, ...controllerFilters, ...this.globalFilters];
 
     for (const filter of filters) {
       const filterType = typeof filter === 'function' ? filter : filter.constructor;
@@ -410,7 +412,7 @@ export class RouterExplorer {
 
       // 未声明 @Catch 类型时按官方语义捕获所有异常
       if (catchTypes.length === 0 || catchTypes.some((type) => error instanceof type)) {
-        return typeof filter === 'function' ? new filter() : filter;
+        return typeof filter === 'function' ? new (filter as new () => ExceptionFilter)() : filter;
       }
     }
 

@@ -1,7 +1,7 @@
 // 使用 Express 的应用类型描述底层 HTTP 服务，但核心应用只依赖它的 listen 能力。
 import type { Server } from 'node:http';
 import type { Application, RequestHandler } from 'express';
-import { Logger } from '../common/index.js';
+import { Logger, type ExceptionFilter } from '../common/index.js';
 
 export class NestApplication {
   private initialized = false;
@@ -11,7 +11,14 @@ export class NestApplication {
   constructor(
     private readonly httpServer: Application,
     private readonly registerRoutes: () => void,
+    private readonly globalFilters: Array<ExceptionFilter | Function> = [],
   ) {}
+
+  // 全局过滤器在模块上下文之外注册，按实例保存，供路由异常处理使用。
+  useGlobalFilters(...filters: Array<ExceptionFilter | Function>): this {
+    this.globalFilters.push(...filters);
+    return this;
+  }
 
   getHttpServer(): Application {
     return this.httpServer;

@@ -10,6 +10,7 @@ import { RouterResponseController } from './router/router-response-controller.js
 import {
   Logger,
   type DynamicModule,
+  type ExceptionFilter,
   type InjectionToken,
   type Provider,
   type RouteConflictPolicy,
@@ -270,7 +271,9 @@ export class NestFactory {
 
     const adapter = new ExpressAdapter(httpServer);
     const responseController = new RouterResponseController(adapter);
-    const routerExplorer = new RouterExplorer();
+    // 共享数组：app.useGlobalFilters() 注册后，路由注册阶段能读到同一份过滤器
+    const globalFilters: Array<ExceptionFilter | Function> = [];
+    const routerExplorer = new RouterExplorer(globalFilters);
     // 冲突告警使用统一 Logger，并标记为应用上下文日志。
     const logger = new Logger(NestApplication.name);
 
@@ -429,7 +432,7 @@ export class NestFactory {
       );
     };
 
-    return new NestApplication(httpServer, registerRoutes);
+    return new NestApplication(httpServer, registerRoutes, globalFilters);
   }
 }
 
