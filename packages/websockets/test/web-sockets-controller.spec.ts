@@ -7,7 +7,14 @@ import { InstanceWrapper } from '@nestjs/core/injector/instance-wrapper.js';
 import { REQUEST_CONTEXT_ID } from '@nestjs/core/router/request/request-constants.js';
 import { NestContainer } from '@nestjs/core';
 import { ApplicationConfig } from '@nestjs/core/application-config.js';
-import { fromEvent, lastValueFrom, Observable, of, Subject } from 'rxjs';
+import {
+  fromEvent,
+  lastValueFrom,
+  Observable,
+  of,
+  ReplaySubject,
+  Subject,
+} from 'rxjs';
 import { GraphInspector } from '../../core/inspector/graph-inspector.js';
 import { MetadataScanner } from '../../core/metadata-scanner.js';
 import { AbstractWsAdapter } from '../adapters/ws-adapter.js';
@@ -1862,6 +1869,43 @@ describe('WebSocketsController', () => {
       (gateway as any).afterInit = () => {};
       instance.subscribeInitEvent(gateway, event);
       expect(subscribe).toHaveBeenCalled();
+    });
+
+    describe('when "afterInit" fails', () => {
+      const server = {};
+      let init: ReplaySubject<unknown>;
+      let loggerError: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        init = new ReplaySubject();
+        init.next(server);
+        loggerError = vi
+          .spyOn(untypedInstance.logger, 'error')
+          .mockImplementation(() => {});
+      });
+
+      it('should rethrow an error thrown by "afterInit"', () => {
+        const error = new Error('afterInit failed');
+        const failingGateway = {
+          afterInit: () => {
+            throw error;
+          },
+        };
+
+        expect(() => instance.subscribeInitEvent(failingGateway, init)).toThrow(
+          error,
+        );
+      });
+
+      it('should log the rejection of a promise returned by "afterInit"', async () => {
+        const error = new Error('afterInit failed');
+        const failingGateway = { afterInit: () => Promise.reject(error) };
+
+        instance.subscribeInitEvent(failingGateway, init);
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(loggerError).toHaveBeenCalledWith(error);
+      });
     });
   });
   describe('subscribeConnectionEvent', () => {

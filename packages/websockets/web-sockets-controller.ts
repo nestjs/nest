@@ -313,8 +313,33 @@ export class WebSocketsController {
   }
 
   public subscribeInitEvent(instance: NestGateway, event: Subject<any>) {
-    if (instance.afterInit) {
-      event.subscribe(instance.afterInit.bind(instance));
+    if (!instance.afterInit) {
+      return;
+    }
+    // RxJS rethrows an error thrown by a subscriber in a timer, where it ends
+    // the process as an uncaught exception. The server is replayed as soon
+    // as the gateway subscribes, so the error is rethrown here instead, and
+    // fails the initialization of the application. A promise is not awaited,
+    // so its rejection is logged.
+    let isSubscribing = true;
+    let initError: { error: unknown } | undefined;
+    event.subscribe(server => {
+      try {
+        const result = instance.afterInit!(server) as unknown;
+        if (isFunction((result as Promise<unknown>)?.then)) {
+          (result as Promise<unknown>).catch(err => this.logger.error(err));
+        }
+      } catch (error) {
+        if (!isSubscribing) {
+          this.logger.error(error);
+          return;
+        }
+        initError = { error };
+      }
+    });
+    isSubscribing = false;
+    if (initError) {
+      throw initError.error;
     }
   }
 
