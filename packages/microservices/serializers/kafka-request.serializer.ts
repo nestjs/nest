@@ -78,6 +78,13 @@ export class KafkaRequestSerializer implements Serializer<
       !isNil(value) && !isString(value) && !Buffer.isBuffer(value);
 
     if (isObjectOrArray) {
+      // A map or a set has no JSON representation of its own: stringify
+      // would turn either into "{}". Send the entries of the map (the
+      // values of the set) as an array, to parse back with new Map() or
+      // new Set().
+      if (value instanceof Map || value instanceof Set) {
+        return JSON.stringify(Array.from(value));
+      }
       if (
         isPlainObject(value) ||
         Array.isArray(value) ||

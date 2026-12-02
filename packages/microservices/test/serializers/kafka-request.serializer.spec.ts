@@ -127,6 +127,44 @@ describe('KafkaRequestSerializer', () => {
         value: date.toString(),
       });
     });
+
+    it('map', async () => {
+      const value = new Map<number, string>([
+        [1, 'one'],
+        [2, 'two'],
+      ]);
+
+      expect(await instance.serialize(value)).toEqual({
+        headers: {},
+        value: '[[1,"one"],[2,"two"]]',
+      });
+    });
+
+    it('set', async () => {
+      const value = new Set([1, 2, 3]);
+
+      expect(await instance.serialize(value)).toEqual({
+        headers: {},
+        value: '[1,2,3]',
+      });
+    });
+
+    it('plain object and a class with .toJSON()', async () => {
+      class WithToJson {
+        public toJSON(): unknown {
+          return { name: 'Ada' };
+        }
+      }
+
+      expect(await instance.serialize({ prop: 'value' })).toEqual({
+        headers: {},
+        value: '{"prop":"value"}',
+      });
+      expect(await instance.serialize(new WithToJson())).toEqual({
+        headers: {},
+        value: '{"name":"Ada"}',
+      });
+    });
   });
 
   describe('serialize an object with .toString() and .toJSON()', () => {
