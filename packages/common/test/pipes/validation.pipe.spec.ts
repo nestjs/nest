@@ -824,38 +824,86 @@ describe('ValidationPipe', () => {
           ).rejects.toBeDefined();
         });
       });
-      describe('when values are converted implicitly', () => {
-        class CredentialsDto {
-          @IsString()
-          public email: string;
+      describe('when only transformOptions is set (Issue #18829)', () => {
+        class QueryDto {
+          @Transform(({ value }) => value === 'true' || value === true)
+          @IsBoolean()
+          public active: boolean;
+
+          @Transform(({ value }) => value.split(','))
+          @IsArray()
+          @IsString({ each: true })
+          public tags: string[];
         }
-        const credentialsMetadata: ArgumentMetadata = {
-          type: 'body',
-          metatype: CredentialsDto,
+        const queryMetadata: ArgumentMetadata = {
+          type: 'query',
+          metatype: QueryDto,
           data: '',
         };
 
-        it('should return the value that was validated', async () => {
-          target = new ValidationPipe({
-            transformOptions: { enableImplicitConversion: true },
-          });
-          const result = await target.transform(
-            { email: { $ne: null } },
-            credentialsMetadata,
-          );
-          expect(result).not.toBeInstanceOf(CredentialsDto);
-          expect(result).toEqual({ email: '[object Object]' });
-        });
-        it('should return the value that was validated with a custom exception factory', async () => {
-          target = new ValidationPipe({
+        it.each([
+          { transformOptions: { enableImplicitConversion: true } },
+          {
             transformOptions: { enableImplicitConversion: true },
             exceptionFactory: () => new Error('custom'),
+          },
+        ])(
+          'should return the incoming value without running @Transform a second time (%o)',
+          async options => {
+            target = new ValidationPipe(options);
+            const input = { active: 'true', tags: 'a,b' };
+            const result = await target.transform(input, queryMetadata);
+            expect(result).toBe(input);
+            expect(result).toEqual({ active: 'true', tags: 'a,b' });
+          },
+        );
+
+        it('should return nil values unchanged', async () => {
+          class OptionalQueryDto {
+            @IsOptional()
+            @IsString()
+            public q?: string;
+          }
+          const optionalQueryMetadata: ArgumentMetadata = {
+            type: 'query',
+            metatype: OptionalQueryDto,
+            data: '',
+          };
+          target = new ValidationPipe({
+            transformOptions: { enableImplicitConversion: true },
+          });
+          expect(
+            await target.transform(undefined, optionalQueryMetadata),
+          ).toBeUndefined();
+          expect(
+            await target.transform(null, optionalQueryMetadata),
+          ).toBeNull();
+        });
+
+        it('should return primitive and binary stand-in values unchanged when the metatype has no validation rules', async () => {
+          const binary = Buffer.from('abc');
+          target = new ValidationPipe({
+            transformOptions: { enableImplicitConversion: true },
+          });
+          const noRulesMetadata = {
+            ...metadata,
+            metatype: TestModelNoValidation,
+          };
+          expect(await target.transform('raw', noRulesMetadata)).toBe('raw');
+          expect(await target.transform(binary, noRulesMetadata)).toBe(binary);
+        });
+
+        it('should still transform when transform is enabled alongside transformOptions', async () => {
+          target = new ValidationPipe({
+            transform: true,
+            transformOptions: { enableImplicitConversion: true },
           });
           const result = await target.transform(
-            { email: { $ne: null } },
-            credentialsMetadata,
+            { active: 'true', tags: 'a,b' },
+            queryMetadata,
           );
-          expect(result).toEqual({ email: '[object Object]' });
+          expect(result).toBeInstanceOf(QueryDto);
+          expect(result).toEqual({ active: true, tags: ['a', 'b'] });
         });
       });
     });
