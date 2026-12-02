@@ -1,4 +1,4 @@
-import { of } from 'rxjs';
+import { EMPTY, of } from 'rxjs';
 import { registerClassRef } from '../../helpers/class-ref-registry.js';
 import { GuardsConsumer } from '../../guards/guards-consumer.js';
 import { AsyncLocalStorage } from 'async_hooks';
@@ -73,6 +73,17 @@ describe('GuardsConsumer', () => {
           expect(canActivate).toBe(false);
         });
       });
+      describe('when a guard returns an Observable that completes without emitting', () => {
+        it('should return false', async () => {
+          const canActivate = await consumer.tryActivate(
+            [...guards, { canActivate: () => EMPTY }],
+            [],
+            { constructor: null },
+            null!,
+          );
+          expect(canActivate).toBe(false);
+        });
+      });
       describe('when sync guards initialize AsyncLocalStorages', () => {
         it('should keep local storages accessible', async () => {
           const storage1 = new AsyncLocalStorage<number>();
@@ -107,6 +118,11 @@ describe('GuardsConsumer', () => {
     describe('when result is Observable', () => {
       it('should return result', async () => {
         expect(await consumer.pickResult(of(true))).toBe(true);
+      });
+    });
+    describe('when result is an Observable that completes without emitting', () => {
+      it('should return false', async () => {
+        expect(await consumer.pickResult(EMPTY)).toBe(false);
       });
     });
     describe('when result is Promise', () => {

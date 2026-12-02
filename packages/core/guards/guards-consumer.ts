@@ -54,7 +54,9 @@ export class GuardsConsumer {
     // of rxjs, which are not instances of the "Observable" class imported here
     const value = await result;
     if (isObservable(value)) {
-      return lastValueFrom(value);
+      // An Observable that completes without emitting denies access, instead
+      // of rejecting with an "EmptyError"
+      return lastValueFrom(value, { defaultValue: false });
     }
     return value;
   }
