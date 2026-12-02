@@ -32,6 +32,7 @@ import {
   CONTROLLER_WATERMARK,
   PATH_METADATA,
 } from '../common/constants.js';
+import { APP_FILTER } from './constants.js';
 import { RouteConflictException } from './errors/exceptions/route-conflict.exception.js';
 import { RouteConflictDetector } from './router/route-conflict-detector.js';
 import { RouteSpecificitySorter } from './router/route-specificity-sorter.js';
@@ -94,6 +95,9 @@ export class NestFactory {
     factoryLogger.log('Starting Nest application...');
 
     const moduleContexts = await collectModuleContexts(moduleType);
+
+    // APP_FILTER 与 app.useGlobalFilters() 共用的全局过滤器列表
+    const globalFilters: Array<ExceptionFilter | Function> = [];
 
     // 先登记所有 useValue；useClass 需要等依赖解析后再实例化。
     for (const context of moduleContexts) {
@@ -169,6 +173,19 @@ export class NestFactory {
         }
 
         applyPropertyDependencies(providerDefinition, provider, context, moduleContexts);
+      }
+    }
+
+    // 收集模块内以 APP_FILTER 注册的全局过滤器实例
+    for (const context of moduleContexts) {
+      for (const providerDefinition of context.providerTypes) {
+        if (isClassProvider(providerDefinition) && providerDefinition.provide === APP_FILTER) {
+          const filter = context.providers.get(APP_FILTER);
+
+          if (filter !== undefined) {
+            globalFilters.push(filter as ExceptionFilter);
+          }
+        }
       }
     }
 
@@ -277,8 +294,6 @@ export class NestFactory {
 
     const adapter = new ExpressAdapter(httpServer);
     const responseController = new RouterResponseController(adapter);
-    // 共享数组：app.useGlobalFilters() 注册后，路由注册阶段能读到同一份过滤器
-    const globalFilters: Array<ExceptionFilter | Function> = [];
     const routerExplorer = new RouterExplorer(globalFilters);
     // 冲突告警使用统一 Logger，并标记为应用上下文日志。
     const logger = new Logger(NestApplication.name);

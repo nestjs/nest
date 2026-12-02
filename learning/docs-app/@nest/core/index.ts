@@ -5,3 +5,4 @@ export { NestFactory } from './nest-factory.js';
 export { NestApplication } from './nest-application.js';
 // Arguments host 的运行时实现，供过滤器取得 request / response。
 export { ExecutionContextHost } from './helpers/execution-context-host.js';
+export { APP_FILTER } from './constants.js';
