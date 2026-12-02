@@ -901,6 +901,12 @@ export class FastifyAdapter<
   ): VersionedRoute<TRequest, TReply> {
     if (!this.versioningOptions) {
       this.versioningOptions = versioningOptions;
+      // A Fastify instance the application passed in still has Fastify's own
+      // `version` strategy (semver, read from `Accept-Version`), which no Nest
+      // versioning type matches. Use Nest's, unless a route uses Fastify's.
+      if (!this.instance.hasConstraintStrategy('version')) {
+        this.instance.addConstraintStrategy(this.versionConstraint as any);
+      }
     }
     const versionedRoute = handler as VersionedRoute<TRequest, TReply>;
     versionedRoute.version = version;
