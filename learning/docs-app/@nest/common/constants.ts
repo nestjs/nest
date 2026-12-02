@@ -15,3 +15,5 @@ export const SELF_DECLARED_DEPS_METADATA = 'self:paramtypes';
 // 标记类是异常过滤器，并记录它要捕获的异常类型。
 export const CATCH_WATERMARK = '__catch__';
 export const FILTER_CATCH_EXCEPTIONS = '__filterCatchExceptions__';
+// 方法或 Controller 上通过 @UseFilters() 绑定的过滤器。
+export const EXCEPTION_FILTERS_METADATA = '__exceptionFilters__';

@@ -57,10 +57,11 @@
   `learning/docs-app/doc/1_Overview/5_Exception filters/7.Machine-readable error codes.md`
 - Exception filters → "Exception filters"（自定义过滤器正文）：已完成 `@Catch` 元数据、`ExceptionFilter` 接口与 `ArgumentsHost` / `HttpArgumentsHost` 类型声明、官方示例 `HttpExceptionFilter.catch()` 的响应逻辑（测试 fixture 验证）。框架执行路径中的绑定留待 Binding filters。
   `learning/docs-app/doc/1_Overview/5_Exception filters/8.Exception filters.md`
-- 当前标题：Exception filters → "Arguments host"，官方正文已提供：
+- Exception filters → "Arguments host"：运行时 `ExecutionContextHost` 的 HTTP 取值已完成（测试通过）；host 接入过滤器执行路径留待 Binding filters。
   `learning/docs-app/doc/1_Overview/5_Exception filters/9.Arguments host.md`
-  已完成：运行时 `ExecutionContextHost` 的 HTTP 取值（测试通过）。剩余：host 接入过滤器执行路径，依赖 Binding filters。
-- 下一标题：Exception filters → "Binding filters"。
+- 当前标题：Exception filters → "Binding filters"，官方正文已提供：
+  `learning/docs-app/doc/1_Overview/5_Exception filters/10.Binding filters.md`
+  已完成：`@UseFilters` 元数据（方法级 / Controller 级）。进行中：过滤器在路由执行路径中生效、各作用范围与 `APP_FILTER`。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。
 
