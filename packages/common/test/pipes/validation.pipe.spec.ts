@@ -12,6 +12,7 @@ import {
   IsDefined,
   IsInstance,
   IsNotEmpty,
+  IsNumber,
   IsObject,
   IsOptional,
   IsString,
@@ -810,6 +811,24 @@ describe('ValidationPipe', () => {
           expect(result).not.toHaveProperty('prop3');
           expect(result).toHaveProperty('optionalProp');
         });
+        it('should strip non-whitelisted properties and apply transformOptions when transform is false', async () => {
+          target = new ValidationPipe({
+            transform: false,
+            whitelist: true,
+            transformOptions: { groups: ['external'] },
+          });
+          const testObj = {
+            prop1: 'value1',
+            prop2: 'value2',
+            propInternal: 'value3',
+            extra: 'x',
+          };
+          const result = await target.transform(testObj, transformMetadata);
+          expect(result).not.toBeInstanceOf(TestModelInternal);
+          expect(result).not.toHaveProperty('extra');
+          expect(result).not.toHaveProperty('propInternal');
+          expect(result).toEqual({ prop1: 'value1', prop2: 'value2' });
+        });
       });
       describe('when validation rejects', () => {
         it('should throw an error', async () => {
@@ -825,8 +844,12 @@ describe('ValidationPipe', () => {
         });
       });
       describe('when only transformOptions is set (Issue #18829)', () => {
+        const activeTransform = vi.fn(
+          ({ value }) => value === 'true' || value === true,
+        );
+
         class QueryDto {
-          @Transform(({ value }) => value === 'true' || value === true)
+          @Transform(activeTransform)
           @IsBoolean()
           public active: boolean;
 
@@ -841,34 +864,82 @@ describe('ValidationPipe', () => {
           data: '',
         };
 
+        class OptionalQueryDto {
+          @IsOptional()
+          @IsString()
+          public q?: string;
+        }
+        const optionalQueryMetadata: ArgumentMetadata = {
+          type: 'query',
+          metatype: OptionalQueryDto,
+          data: '',
+        };
+
+        beforeEach(() => {
+          activeTransform.mockClear();
+        });
+
         it.each([
-          { transformOptions: { enableImplicitConversion: true } },
           {
-            transformOptions: { enableImplicitConversion: true },
-            exceptionFactory: () => new Error('custom'),
+            label: 'only transformOptions',
+            options: { transformOptions: { enableImplicitConversion: true } },
+          },
+          {
+            label: 'transformOptions with exceptionFactory',
+            options: {
+              transformOptions: { enableImplicitConversion: true },
+              exceptionFactory: () => new Error('custom'),
+            },
           },
         ])(
-          'should return the incoming value without running @Transform a second time (%o)',
-          async options => {
+          'should return the incoming value without running @Transform a second time ($label)',
+          async ({ options }) => {
             target = new ValidationPipe(options);
             const input = { active: 'true', tags: 'a,b' };
             const result = await target.transform(input, queryMetadata);
+            expect(activeTransform).toHaveBeenCalledTimes(1);
             expect(result).toBe(input);
             expect(result).toEqual({ active: 'true', tags: 'a,b' });
           },
         );
 
-        it('should return nil values unchanged', async () => {
-          class OptionalQueryDto {
-            @IsOptional()
-            @IsString()
-            public q?: string;
+        it('should return the incoming value unchanged for groups and empty transformOptions', async () => {
+          target = new ValidationPipe({
+            transformOptions: { groups: ['external'] },
+          });
+          const internalInput = {
+            prop1: 'value1',
+            prop2: 'value2',
+            propInternal: 'secret',
+          };
+          const internalResult = await target.transform(
+            internalInput,
+            transformMetadata,
+          );
+          expect(internalResult).toBe(internalInput);
+          expect(internalResult).toHaveProperty('propInternal', 'secret');
+
+          class StrictBooleanDto {
+            @Transform(({ value }) => value === 'true')
+            @IsBoolean()
+            public active: boolean;
           }
-          const optionalQueryMetadata: ArgumentMetadata = {
+          const strictMetadata: ArgumentMetadata = {
             type: 'query',
-            metatype: OptionalQueryDto,
+            metatype: StrictBooleanDto,
             data: '',
           };
+          target = new ValidationPipe({ transformOptions: {} });
+          const strictInput = { active: 'true' };
+          const strictResult = await target.transform(
+            strictInput,
+            strictMetadata,
+          );
+          expect(strictResult).toBe(strictInput);
+          expect(strictResult).toEqual({ active: 'true' });
+        });
+
+        it('should return nil values unchanged', async () => {
           target = new ValidationPipe({
             transformOptions: { enableImplicitConversion: true },
           });
@@ -880,8 +951,9 @@ describe('ValidationPipe', () => {
           ).toBeNull();
         });
 
-        it('should return primitive and binary stand-in values unchanged when the metatype has no validation rules', async () => {
+        it('should return primitive and binary stand-in values unchanged when the metatype has no validation rules and reject them against rules-bearing DTOs', async () => {
           const binary = Buffer.from('abc');
+          const bytes = new Uint8Array([1, 2, 3]);
           target = new ValidationPipe({
             transformOptions: { enableImplicitConversion: true },
           });
@@ -890,20 +962,45 @@ describe('ValidationPipe', () => {
             metatype: TestModelNoValidation,
           };
           expect(await target.transform('raw', noRulesMetadata)).toBe('raw');
+          expect(await target.transform(0, noRulesMetadata)).toBe(0);
           expect(await target.transform(binary, noRulesMetadata)).toBe(binary);
+          expect(await target.transform(bytes, noRulesMetadata)).toBe(bytes);
+
+          for (const invalidValue of ['raw', binary, ['a']]) {
+            await expect(
+              target.transform(invalidValue, optionalQueryMetadata),
+            ).rejects.toMatchObject({
+              response: {
+                message: ['Validation failed (object is expected)'],
+              },
+            });
+            await expect(
+              target.transform(invalidValue, queryMetadata),
+            ).rejects.toBeDefined();
+          }
         });
 
         it('should still transform when transform is enabled alongside transformOptions', async () => {
+          class TransformQueryDto extends QueryDto {
+            @IsNumber()
+            public page: number;
+          }
+          const transformQueryMetadata: ArgumentMetadata = {
+            type: 'query',
+            metatype: TransformQueryDto,
+            data: '',
+          };
           target = new ValidationPipe({
             transform: true,
             transformOptions: { enableImplicitConversion: true },
           });
           const result = await target.transform(
-            { active: 'true', tags: 'a,b' },
-            queryMetadata,
+            { active: 'true', tags: 'a,b', page: '1' },
+            transformQueryMetadata,
           );
-          expect(result).toBeInstanceOf(QueryDto);
-          expect(result).toEqual({ active: true, tags: ['a', 'b'] });
+          expect(activeTransform).toHaveBeenCalledTimes(1);
+          expect(result).toBeInstanceOf(TransformQueryDto);
+          expect(result).toEqual({ active: true, tags: ['a', 'b'], page: 1 });
         });
       });
     });
