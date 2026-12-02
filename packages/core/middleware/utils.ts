@@ -3,7 +3,6 @@ import {
   VERSION_NEUTRAL,
   type VersioningOptions,
   VersioningType,
-  type VersionValue,
 } from '@nestjs/common';
 import { iterate } from 'iterare';
 import { type Token, parse, pathToRegexp } from 'path-to-regexp';
@@ -23,6 +22,7 @@ import {
   isFunction,
   isString,
   isUndefined,
+  type VersionValue,
 } from '@nestjs/common/internal';
 
 /**
