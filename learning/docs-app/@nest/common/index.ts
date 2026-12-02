@@ -5,6 +5,7 @@ export * from './pipes/index.js';
 export * from './services/logger.service.js';
 export type {
   ArgumentsHost,
+  ClassProvider,
   ContextType,
   DynamicModule,
   ExceptionFilter,

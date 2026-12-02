@@ -5,7 +5,12 @@ export interface ValueProvider {
   useValue: unknown;
 }
 
-export type Provider = Function | ValueProvider;
+export interface ClassProvider {
+  provide: InjectionToken;
+  useClass: Function;
+}
+
+export type Provider = Function | ValueProvider | ClassProvider;
 
 export interface ModuleMetadata {
   imports?: Array<Function | DynamicModule | Promise<DynamicModule>>;

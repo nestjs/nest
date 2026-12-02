@@ -9,6 +9,7 @@ import { RouterExplorer } from './router/router-explorer.js';
 import { RouterResponseController } from './router/router-response-controller.js';
 import {
   Logger,
+  type ClassProvider,
   type DynamicModule,
   type ExceptionFilter,
   type InjectionToken,
@@ -94,10 +95,10 @@ export class NestFactory {
 
     const moduleContexts = await collectModuleContexts(moduleType);
 
-    // 先登记所有 useValue；这样类 Provider 即使排在数组前面，也能找到配置值。
+    // 先登记所有 useValue；useClass 需要等依赖解析后再实例化。
     for (const context of moduleContexts) {
       for (const providerDefinition of context.providerTypes) {
-        if (typeof providerDefinition !== 'function') {
+        if (isValueProvider(providerDefinition)) {
           context.providers.set(providerDefinition.provide, providerDefinition.useValue);
         }
       }
@@ -106,7 +107,8 @@ export class NestFactory {
     // 先创建被导入模块的 Provider，再处理导入它的模块。
     for (const context of [...moduleContexts].reverse()) {
       const unresolvedProviderDefinitions = context.providerTypes.filter(
-        (providerDefinition): providerDefinition is Function => typeof providerDefinition === 'function',
+        (providerDefinition): providerDefinition is Function | ClassProvider =>
+          typeof providerDefinition === 'function' || isClassProvider(providerDefinition),
       );
 
       while (unresolvedProviderDefinitions.length > 0) {
@@ -114,7 +116,8 @@ export class NestFactory {
 
         for (let index = 0; index < unresolvedProviderDefinitions.length;) {
           const providerDefinition = unresolvedProviderDefinitions[index];
-          const dependencies = readProviderConstructorDependencies(providerDefinition);
+          const providerType = getProviderType(providerDefinition);
+          const dependencies = readProviderConstructorDependencies(providerType);
           const argumentsForProvider = dependencies.map((dependency) => {
             if (typeof dependency !== 'function') {
               return context.providers.get(dependency);
@@ -129,7 +132,9 @@ export class NestFactory {
             continue;
           }
 
-          context.providers.set(providerDefinition, Reflect.construct(providerDefinition, argumentsForProvider));
+          const providerToken =
+            typeof providerDefinition === 'function' ? providerDefinition : providerDefinition.provide;
+          context.providers.set(providerToken, Reflect.construct(providerType, argumentsForProvider));
           unresolvedProviderDefinitions.splice(index, 1);
           resolvedInThisPass = true;
         }
@@ -139,13 +144,14 @@ export class NestFactory {
         }
 
         const unresolvedProviderDefinition = unresolvedProviderDefinitions[0];
-        const unresolvedToken = readProviderConstructorDependencies(unresolvedProviderDefinition).find(
+        const unresolvedProviderType = getProviderType(unresolvedProviderDefinition);
+        const unresolvedToken = readProviderConstructorDependencies(unresolvedProviderType).find(
           (dependency) => typeof dependency !== 'function' && !context.providers.has(dependency),
         );
 
         if (unresolvedToken !== undefined) {
           throw new Error(
-            `${unresolvedProviderDefinition.name} 依赖的 ${String(unresolvedToken)} 未在 ${context.moduleType.name} 的 providers 中注册`,
+            `${unresolvedProviderType.name} 依赖的 ${String(unresolvedToken)} 未在 ${context.moduleType.name} 的 providers 中注册`,
           );
         }
       }
@@ -346,7 +352,8 @@ export class NestFactory {
 
       const controllers = moduleContexts.flatMap((context) =>
         context.controllerTypes.map((controllerType) => {
-          const dependencies = readConstructorDependencies(controllerType);
+          // 与 Provider 一致，读取 @Inject() 覆盖后的 token
+          const dependencies = readProviderConstructorDependencies(controllerType);
           const optionalDependencyIndexes = readOptionalDependencies(controllerType);
 
           const argumentsForController = dependencies.map((dependency, index) => {
@@ -360,8 +367,10 @@ export class NestFactory {
               return undefined;
             }
 
+            const dependencyName = typeof dependency === 'function' ? dependency.name : String(dependency);
+
             throw new Error(
-              `${controllerType.name} 依赖的 ${dependency.name} 未在 ${context.moduleType.name} 的 providers 或直接导入模块 exports 中注册`,
+              `${controllerType.name} 依赖的 ${dependencyName} 未在 ${context.moduleType.name} 的 providers 或直接导入模块 exports 中注册`,
             );
           });
 
@@ -478,8 +487,23 @@ function isValueProvider(value: unknown): value is ValueProvider {
   );
 }
 
+function isClassProvider(value: unknown): value is ClassProvider {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'provide' in value &&
+    isInjectionToken(value.provide) &&
+    'useClass' in value &&
+    typeof value.useClass === 'function'
+  );
+}
+
+function getProviderType(definition: Function | ClassProvider): Function {
+  return typeof definition === 'function' ? definition : definition.useClass;
+}
+
 function isProviderDefinition(value: unknown): value is Provider {
-  return typeof value === 'function' || isValueProvider(value);
+  return typeof value === 'function' || isValueProvider(value) || isClassProvider(value);
 }
 
 function readProviderMetadata(moduleType: Function, value: unknown, source: '静态' | '动态'): Provider[] {
@@ -584,7 +608,7 @@ async function collectModuleContexts(rootModuleType: Function): Promise<ModuleCo
 
 function resolveProvider(
   context: ModuleContext,
-  providerType: Function,
+  providerType: Function | string | symbol,
   moduleContexts: ModuleContext[],
 ): object | undefined {
   if (context.providers.has(providerType)) {
@@ -592,7 +616,14 @@ function resolveProvider(
     if (typeof localProvider === 'object' && localProvider !== null) {
       return localProvider;
     }
-    throw new Error(`${context.moduleType.name} 的 ${providerType.name} Provider 实例不是对象`);
+
+    const name = typeof providerType === 'function' ? providerType.name : String(providerType);
+    throw new Error(`${context.moduleType.name} 的 ${name} Provider 实例不是对象`);
+  }
+
+  // 字符串 / Symbol token 暂不支持从导入模块 exports 中解析
+  if (typeof providerType !== 'function') {
+    return undefined;
   }
 
   for (const importedModuleReference of context.importedModuleReferences) {
