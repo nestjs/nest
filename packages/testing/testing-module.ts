@@ -64,10 +64,7 @@ export class TestingModule extends NestApplicationContext {
 
   private isHttpServer(
     serverOrOptions:
-      | HttpServer
-      | AbstractHttpAdapter
-      | NestApplicationOptions
-      | undefined,
+      HttpServer | AbstractHttpAdapter | NestApplicationOptions | undefined,
   ): serverOrOptions is HttpServer | AbstractHttpAdapter {
     return !!(serverOrOptions && (serverOrOptions as HttpServer).patch);
   }
@@ -81,10 +78,7 @@ export class TestingModule extends NestApplicationContext {
   ): T;
   public createNestApplication<T extends INestApplication = INestApplication>(
     serverOrOptions:
-      | HttpServer
-      | AbstractHttpAdapter
-      | NestApplicationOptions
-      | undefined,
+      HttpServer | AbstractHttpAdapter | NestApplicationOptions | undefined,
     options?: NestApplicationOptions,
   ): T {
     const [httpAdapter, ownOptions] = this.isHttpServer(serverOrOptions)

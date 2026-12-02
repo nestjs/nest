@@ -39,9 +39,7 @@ export const createPipesWsParamDecorator =
   (
     data?: any,
     optionsOrPipe?:
-      | ParameterDecoratorOptions
-      | Type<PipeTransform>
-      | PipeTransform,
+      ParameterDecoratorOptions | Type<PipeTransform> | PipeTransform,
     ...pipes: (Type<PipeTransform> | PipeTransform)[]
   ): ParameterDecorator =>
   (target, key, index) => {
@@ -73,13 +71,11 @@ export const createPipesWsParamDecorator =
       paramPipes = [...(optionsOrPipe.pipes ?? []), ...pipes];
     } else if (hasParamData) {
       paramPipes = [optionsOrPipe, ...pipes].filter(Boolean) as (
-        | Type<PipeTransform>
-        | PipeTransform
+        Type<PipeTransform> | PipeTransform
       )[];
     } else {
       paramPipes = [data, optionsOrPipe, ...pipes].filter(Boolean) as (
-        | Type<PipeTransform>
-        | PipeTransform
+        Type<PipeTransform> | PipeTransform
       )[];
     }
 

@@ -13,9 +13,7 @@ export class IncomingRequestDeserializer implements ConsumerDeserializer {
     value: any,
     options?: Record<string, any>,
   ):
-    | IncomingRequest
-    | IncomingEvent
-    | Promise<IncomingRequest | IncomingEvent> {
+    IncomingRequest | IncomingEvent | Promise<IncomingRequest | IncomingEvent> {
     return this.isExternal(value) ? this.mapToSchema(value, options) : value;
   }
 
