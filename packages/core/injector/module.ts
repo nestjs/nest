@@ -336,10 +336,7 @@ export class Module {
   }
 
   public isCustomValue(provider: any): provider is ValueProvider {
-    return (
-      isObject(provider) &&
-      Object.hasOwn(provider, 'useValue')
-    );
+    return isObject(provider) && Object.hasOwn(provider, 'useValue');
   }
 
   public isCustomFactory(provider: any): provider is FactoryProvider {
