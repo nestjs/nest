@@ -13,6 +13,7 @@ import {
   filterMiddleware,
   isMiddlewareClass,
   isMiddlewareRouteExcluded,
+  isRouteVersionRequested,
   mapToClass,
   mapToExcludeRoute,
   stripEndSlashes,
@@ -825,6 +826,69 @@ describe('middleware utils', () => {
           false,
         );
       });
+    });
+  });
+
+  describe('isRouteVersionRequested', () => {
+    const header: VersioningOptions = {
+      type: VersioningType.HEADER,
+      header: 'X-Version',
+    };
+    const withVersion = (version?: string) => ({
+      headers: version ? { 'x-version': version } : {},
+    });
+
+    it('should return true when the route has no version', () => {
+      expect(isRouteVersionRequested(withVersion('1'), undefined, header)).toBe(
+        true,
+      );
+    });
+
+    it('should return true with URI versioning', () => {
+      expect(
+        isRouteVersionRequested(withVersion('1'), '2', {
+          type: VersioningType.URI,
+        }),
+      ).toBe(true);
+    });
+
+    it('should return true for a version-neutral route', () => {
+      expect(
+        isRouteVersionRequested(withVersion('1'), VERSION_NEUTRAL, header),
+      ).toBe(true);
+    });
+
+    it('should tell whether the request asks for the version of the route', () => {
+      expect(isRouteVersionRequested(withVersion('2'), '2', header)).toBe(true);
+      expect(isRouteVersionRequested(withVersion('1'), '2', header)).toBe(
+        false,
+      );
+    });
+
+    it('should match a request with no version to a version-neutral route only', () => {
+      expect(isRouteVersionRequested(withVersion(), '2', header)).toBe(false);
+      expect(
+        isRouteVersionRequested(withVersion(), ['2', VERSION_NEUTRAL], header),
+      ).toBe(true);
+    });
+
+    it('should match any of the versions extracted by a custom extractor', () => {
+      const custom: VersioningOptions = {
+        type: VersioningType.CUSTOM,
+        extractor: () => ['3', '2'],
+      };
+      expect(isRouteVersionRequested({}, '2', custom)).toBe(true);
+      expect(isRouteVersionRequested({}, '1', custom)).toBe(false);
+    });
+
+    it('should return true when the custom extractor throws', () => {
+      const custom: VersioningOptions = {
+        type: VersioningType.CUSTOM,
+        extractor: () => {
+          throw new Error('invalid version');
+        },
+      };
+      expect(isRouteVersionRequested({}, '2', custom)).toBe(true);
     });
   });
 });

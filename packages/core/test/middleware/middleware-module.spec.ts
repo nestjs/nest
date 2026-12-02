@@ -294,9 +294,10 @@ describe('MiddlewareModule', () => {
 
     it('should run the middleware once for the routes that differ only in their version', async () => {
       const appConfig = new ApplicationConfig();
+      // The request asks for both versions, so either route may serve it
       appConfig.enableVersioning({
-        type: VersioningType.HEADER,
-        header: 'X-Version',
+        type: VersioningType.CUSTOM,
+        extractor: () => ['2', '1'],
       });
       middlewareModule['routeInfoPathExtractor'] = new RouteInfoPathExtractor(
         appConfig,

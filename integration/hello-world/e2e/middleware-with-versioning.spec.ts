@@ -131,6 +131,7 @@ describe('Middleware', () => {
     it(`forRoutes({ path: '/versioned', version: '1', method: RequestMethod.ALL })`, () => {
       return request(app.getHttpServer())
         .get('/versioned')
+        .set('Accept', 'application/json;v1')
         .expect(200, VERSIONED_VALUE);
     });
   });

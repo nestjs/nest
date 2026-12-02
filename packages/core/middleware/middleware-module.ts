@@ -24,6 +24,7 @@ import { MiddlewareContainer } from './container.js';
 import { MiddlewareResolver } from './resolver.js';
 import { RouteInfoPathExtractor } from './route-info-path-extractor.js';
 import { RoutesMapper } from './routes-mapper.js';
+import { isRouteVersionRequested } from './utils.js';
 import { RequestMethod, type NestMiddleware } from '@nestjs/common';
 import {
   EXCEPTION_FILTERS_METADATA,
@@ -405,8 +406,10 @@ export class MiddlewareModule<
     ) => void,
     handledRequests: WeakSet<object>,
   ) {
-    const { method } = routeInfo;
+    const { method, version } = routeInfo;
     const paths = this.routeInfoPathExtractor.extractPathsFrom(routeInfo);
+    const versioningOptions =
+      this.routeInfoPathExtractor.getVersioningOptions();
     const isMethodAll = isRequestMethodAll(method);
     const requestMethod = RequestMethod[method];
     const router = await applicationRef.createMiddlewareFactory(method);
@@ -435,7 +438,16 @@ export class MiddlewareModule<
       res: TResponse,
       next: () => void,
     ) => {
-      if (handledRequests.has(req as object)) {
+      // The version is checked first: the routes of the other versions of the
+      // path share the handled requests, and one of them may serve it
+      if (
+        handledRequests.has(req as object) ||
+        !isRouteVersionRequested(
+          req as Record<string, any>,
+          version,
+          versioningOptions,
+        )
+      ) {
         return next();
       }
       handledRequests.add(req as object);

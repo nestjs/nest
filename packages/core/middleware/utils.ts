@@ -3,6 +3,7 @@ import {
   VERSION_NEUTRAL,
   type VersioningOptions,
   VersioningType,
+  type VersionValue,
 } from '@nestjs/common';
 import { iterate } from 'iterare';
 import { type Token, parse, pathToRegexp } from 'path-to-regexp';
@@ -470,6 +471,39 @@ export function createRequestedVersionMatcher(
       ? requestedVersions.every(requested => versions.includes(requested))
       : versions.includes(VERSION_NEUTRAL);
   };
+}
+
+/**
+ * Tells whether the router may serve the request with a route of the given
+ * version. With header, media type and custom versioning, the version is not
+ * part of the path the middleware of such a route is mounted on, so the
+ * middleware runs only for the requests of that version. As in the version
+ * filters of the HTTP adapters, a request that asks for no version is served
+ * by a version-neutral route only, and one that asks for several versions
+ * (custom versioning) by a route of any of them.
+ */
+export function isRouteVersionRequested(
+  request: Record<string, any>,
+  version: VersionValue | undefined,
+  versioningOptions?: VersioningOptions,
+): boolean {
+  if (
+    !version ||
+    version === VERSION_NEUTRAL ||
+    !versioningOptions ||
+    versioningOptions.type === VersioningType.URI
+  ) {
+    return true;
+  }
+  const requestedVersions = getRequestedVersions(request, versioningOptions);
+  if (!requestedVersions) {
+    // The router gets the same error
+    return true;
+  }
+  const versions: unknown[] = Array.isArray(version) ? version : [version];
+  return requestedVersions.length > 0
+    ? requestedVersions.some(requested => versions.includes(requested))
+    : versions.includes(VERSION_NEUTRAL);
 }
 
 /**
