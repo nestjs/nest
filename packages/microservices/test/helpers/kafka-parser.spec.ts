@@ -92,6 +92,20 @@ describe('KafkaParser', () => {
       });
     });
 
+    it.each([
+      {
+        kind: 'object',
+        text: ' \t\r\n{"prop":"value"}',
+        value: { prop: 'value' },
+      },
+      { kind: 'array', text: '\n[1,2]', value: [1, 2] },
+      { kind: 'plain text', text: '  {note}', value: '  {note}' },
+    ])('buffer $kind with leading whitespace', ({ text, value }) => {
+      expect(kafkaParser.parse({ value: Buffer.from(text) }).value).toEqual(
+        value,
+      );
+    });
+
     it('buffer json with key', () => {
       expect(
         kafkaParser.parse({

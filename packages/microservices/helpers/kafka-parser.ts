@@ -75,7 +75,7 @@ export class KafkaParser {
     }
 
     let result = value.toString();
-    const startChar = result.charAt(0);
+    const startChar = result.trimStart().charAt(0);
 
     // Only try to parse objects and arrays
     if (startChar === '{' || startChar === '[') {
