@@ -44,7 +44,9 @@
 2. 一两句话说明已知状态，并指出证据来源（源码/测试/用户报告的运行结果）。
 3. 只提出一个具体下一步，不额外展开其他标题或待办。
 4. 需要新增测试时先确认行为与观察结果，等用户确认；不在同一条回复里同时给出确认、测试代码和实现。
-5. 用户报告结果后再分析；每个行为完成后同步进度文档和台账，并说明更新内容。
+5. 给出实现代码前，先单独说明实现思路：改哪个文件、哪个位置、新增或修改什么、为什么；再给代码。
+6. 用户报告运行结果时，同时核对其对代码的运行推导与理解；整体正确才继续下一步。
+7. 用户报告结果后再分析；每个行为完成后同步进度文档和台账，并说明更新内容。
 
 ## 当前进度锚点
 
@@ -61,7 +63,7 @@
   `learning/docs-app/doc/1_Overview/5_Exception filters/9.Arguments host.md`
 - 当前标题：Exception filters → "Binding filters"，官方正文已提供：
   `learning/docs-app/doc/1_Overview/5_Exception filters/10.Binding filters.md`
-  已完成：`@UseFilters` 元数据（方法级 / Controller 级）。进行中：过滤器在路由执行路径中生效、各作用范围与 `APP_FILTER`。
+  已完成：`@UseFilters` 元数据（方法级 / Controller 级）；方法级过滤器在路由异常中接管响应（测试通过）。进行中：Controller 级 / 全局级作用范围、类与实例绑定差异、`APP_FILTER`。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。
 

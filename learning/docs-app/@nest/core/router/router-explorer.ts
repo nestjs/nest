@@ -3,6 +3,8 @@
 import 'reflect-metadata';
 import {
   CONTROLLER_WATERMARK,
+  EXCEPTION_FILTERS_METADATA,
+  FILTER_CATCH_EXCEPTIONS,
   METHOD_METADATA,
   PATH_METADATA,
   PARAM_DECORATORS_METADATA,
@@ -13,7 +15,8 @@ import {
 } from '../../common/constants.js';
 import { RequestMethod } from '../../common/enums/request-method.enum.js';
 import { RouterResponseController } from './router-response-controller.js';
-import { HttpException, IntrinsicException, Logger } from '../../common/index.js';
+import { HttpException, IntrinsicException, Logger, type ExceptionFilter } from '../../common/index.js';
+import { ExecutionContextHost } from '../helpers/execution-context-host.js';
 import { STATUS_CODES } from 'node:http';
 
 interface RouteDefinition {
@@ -338,6 +341,15 @@ export class RouterExplorer {
 
           return responseController.apply(result, response, replyStatusCode, paramDecorators);
         } catch (error) {
+          // 先尝试方法级 @UseFilters 绑定的过滤器
+          const filter = this.selectFilter(route.callback, error);
+
+          if (filter) {
+            const host = new ExecutionContextHost([request, response, next]);
+            filter.catch(error, host);
+            return;
+          }
+
           if (error instanceof HttpException) {
             const status = error.getStatus();
             const exceptionResponse = error.getResponse();
@@ -378,6 +390,25 @@ export class RouterExplorer {
       // 适配器成功注册后，记录 HTTP 方法与完整路径。
       this.logger.log(`Mapped {${route.path}, ${RequestMethod[route.method]}} route`);
     }
+  }
+
+  /** 从方法级 @UseFilters 元数据中选出第一个匹配当前异常的过滤器。 */
+  private selectFilter(callback: Function, error: unknown): ExceptionFilter | undefined {
+    const filters = (Reflect.getMetadata(EXCEPTION_FILTERS_METADATA, callback) ?? []) as Array<
+      ExceptionFilter | (new () => ExceptionFilter)
+    >;
+
+    for (const filter of filters) {
+      const filterType = typeof filter === 'function' ? filter : filter.constructor;
+      const catchTypes: Function[] = Reflect.getMetadata(FILTER_CATCH_EXCEPTIONS, filterType) ?? [];
+
+      // 未声明 @Catch 类型时按官方语义捕获所有异常
+      if (catchTypes.length === 0 || catchTypes.some((type) => error instanceof type)) {
+        return typeof filter === 'function' ? new filter() : filter;
+      }
+    }
+
+    return undefined;
   }
 }
 
