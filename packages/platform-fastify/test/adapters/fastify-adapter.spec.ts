@@ -2328,6 +2328,55 @@ describe('FastifyAdapter', () => {
       expect(res.statusCode).toBe(200);
     });
 
+    it.each([
+      [
+        'header',
+        { type: VersioningType.HEADER, header: 'X-API-Version' },
+        { 'x-api-version': '2' },
+      ],
+      [
+        'media type',
+        { type: VersioningType.MEDIA_TYPE, key: 'v=' },
+        { accept: 'application/json;v=2' },
+      ],
+      [
+        'custom',
+        {
+          type: VersioningType.CUSTOM,
+          extractor: (request: any) => request.headers['x-api-version'],
+        },
+        { 'x-api-version': '2' },
+      ],
+    ] as const)(
+      'should serve a versioned route on a Fastify instance passed to the adapter (%s versioning)',
+      async (_type, versioningOptions, headers) => {
+        const adapter = new FastifyAdapter(fastify());
+        try {
+          const handler = (_req: FastifyRequest, reply: FastifyReply) =>
+            adapter.reply(reply, 'v2', 200);
+          adapter.get(
+            '/cats',
+            adapter.applyVersionFilter(
+              handler,
+              '2',
+              versioningOptions as VersioningOptions,
+            ),
+          );
+          await adapter.getInstance().ready();
+
+          const res = await adapter.inject({
+            method: 'GET',
+            url: '/cats',
+            headers,
+          });
+          expect(res.statusCode).toBe(200);
+          expect(res.payload).toBe('v2');
+        } finally {
+          await adapter.close();
+        }
+      },
+    );
+
     describe('when the extractor of custom versioning throws', () => {
       const handler = vi.fn(() => 'found');
       const middleware = vi.fn((_req, _res, next: Function) => next());
