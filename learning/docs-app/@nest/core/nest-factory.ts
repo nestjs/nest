@@ -36,6 +36,7 @@ import { APP_FILTER } from './constants.js';
 import { RouteConflictException } from './errors/exceptions/route-conflict.exception.js';
 import { RouteConflictDetector } from './router/route-conflict-detector.js';
 import { RouteSpecificitySorter } from './router/route-specificity-sorter.js';
+import { ExecutionContextHost } from './helpers/execution-context-host.js';
 
 type ResolvedModuleReference = Function | DynamicModule;
 type ModuleReference = ResolvedModuleReference | Promise<DynamicModule>;
@@ -340,6 +341,23 @@ export class NestFactory {
           }
 
           const handleMiddlewareError = (error: unknown): void => {
+            // Middleware 在路由选中前执行，只适用全局过滤器
+            const filter = routerExplorer.selectGlobalFilter(error);
+
+            if (filter) {
+              // 带路径挂载会改写 req.url，过滤器应看到完整原始路径
+              const relativeUrl = req.url;
+              req.url = req.originalUrl;
+
+              try {
+                filter.catch(error, new ExecutionContextHost([req, res, next]));
+              } finally {
+                req.url = relativeUrl;
+              }
+
+              return;
+            }
+
             if (error instanceof HttpException) {
               res.status(error.getStatus()).json(error.getResponse());
               return;

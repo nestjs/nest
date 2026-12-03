@@ -397,15 +397,23 @@ export class RouterExplorer {
   /** 从方法级与 Controller 级 @UseFilters 元数据中选出第一个匹配当前异常的过滤器。 */
   private selectFilter(controller: object, callback: Function, error: unknown): ExceptionFilter | undefined {
     const methodFilters = (Reflect.getMetadata(EXCEPTION_FILTERS_METADATA, callback) ?? []) as Array<
-      ExceptionFilter | (new () => ExceptionFilter)
+      ExceptionFilter | Function
     >;
     const controllerFilters = (Reflect.getMetadata(EXCEPTION_FILTERS_METADATA, controller.constructor) ?? []) as Array<
-      ExceptionFilter | (new () => ExceptionFilter)
+      ExceptionFilter | Function
     >;
 
     // 方法级 > Controller 级 > 全局级
-    const filters = [...methodFilters, ...controllerFilters, ...this.globalFilters];
+    return this.pickFilter([...methodFilters, ...controllerFilters, ...this.globalFilters], error);
+  }
 
+  /** 只从全局过滤器中选出匹配当前异常的过滤器（Middleware 异常使用）。 */
+  selectGlobalFilter(error: unknown): ExceptionFilter | undefined {
+    return this.pickFilter(this.globalFilters, error);
+  }
+
+  /** 在给定过滤器列表中选出第一个 @Catch 匹配的实例。 */
+  private pickFilter(filters: Array<ExceptionFilter | Function>, error: unknown): ExceptionFilter | undefined {
     for (const filter of filters) {
       const filterType = typeof filter === 'function' ? filter : filter.constructor;
       const catchTypes: Function[] = Reflect.getMetadata(FILTER_CATCH_EXCEPTIONS, filterType) ?? [];
