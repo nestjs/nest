@@ -1512,6 +1512,17 @@ export class FastifyAdapter<
     if (!this.isMiddieRegistered) {
       await this.registerMiddie();
     }
+
+    // Only string routes from forRoutes('/prefix') — represented internally
+    // as method -1 — should use prefix matching (end: false) to match
+    // sub-routes under the given path. This mirrors Express's app.use()
+    // behavior for prefix-based middleware.
+    //
+    // All other routes, including RequestMethod.ALL from
+    // forRoutes({ path, method }), use exact matching (end: true) so that
+    // middleware on '/a' does not accidentally fire on '/a/b'.
+    const isStringRoute = (requestMethod as number) === -1;
+
     return (path: string, callback: Function) => {
       const hasEndOfStringCharacter = path.endsWith('$');
       path = hasEndOfStringCharacter ? path.slice(0, -1) : path;
@@ -1534,9 +1545,10 @@ export class FastifyAdapter<
       }
 
       try {
+        const endMatch = hasEndOfStringCharacter || !isStringRoute;
         const { matches, isMatchedByMiddie } = this.createPathMatcher(
           normalizedPath,
-          hasEndOfStringCharacter,
+          endMatch,
         );
 
         // The middleware is added to the root and to the contexts created
@@ -1610,7 +1622,7 @@ export class FastifyAdapter<
    * @fastify/middie, which sees the request path in another form, matches the
    * same paths; the path must be matched with `matches()` otherwise.
    */
-  private createPathMatcher(path: string, endsAtPath = false) {
+  private createPathMatcher(path: string, endMatch = true) {
     // A case-insensitive router lower-cases the decoded path, where some
     // characters only fold to ASCII ("%E2%84%AA", KELVIN SIGN, is routed as
     // "k"). The RegExp of @fastify/middie does not fold them.
@@ -1620,10 +1632,10 @@ export class FastifyAdapter<
     // "toLowerCase()", which the "i" flag of a RegExp does not follow for
     // every letter ("\u0130" lower-cases to "i\u0307"), so the path of the
     // middleware is lower-cased like the request path (see `sanitizeUrl()`)
-    let { regexp: re } = pathToRegexp(
+    const { regexp: re } = pathToRegexp(
       caseSensitive ? path : path.toLowerCase(),
+      { end: endMatch },
     );
-    re = endsAtPath ? new RegExp(re.source + '$', re.flags) : re;
 
     // The router matches some text in a decoded form of the request path
     // (see `hasTextDecodedByRouter()`): such a path is also matched with the
