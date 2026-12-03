@@ -64,9 +64,10 @@
 - 已完成：Exception filters → "Binding filters"，官方正文已提供：
   `learning/docs-app/doc/1_Overview/5_Exception filters/10.Binding filters.md`
   已完成：`@UseFilters` 元数据；方法级、Controller 级、全局级（`useGlobalFilters`）过滤器接管响应；按类绑定由框架实例化（无 DI）；`useClass` Provider 与 `APP_FILTER` 模块注册（可构造注入）；Middleware 异常仅走全局过滤器。进行中：类绑定 DI、`APP_FILTER` 的 `useFactory`/`useExisting`。
-- 当前标题：Exception filters → "Catch everything"，官方正文已提供：
+- 已完成：Exception filters → "Catch everything"，官方正文已提供：
   `learning/docs-app/doc/1_Overview/5_Exception filters/11.Catch everything.md`
-  已完成：`@Catch()` 空参数捕获所有异常（验证绿灯）。进行中：同层过滤器优先级、`HttpAdapterHost`。
+  已完成：`@Catch()` 空参数捕获所有异常；同层过滤器顺序（`reverse()`）。`HttpAdapterHost` 记入台账 E-008 待评估。
+- 下一步：等待下一个官方标题正文；进入前需用户确认标题范围。
 - 覆盖台账：`learning/docs-app/doc/coverage-ledger.md`
 - 下一步：新增任何行为前必须先取得用户明确确认，并先核实标题范围；不得自动开工。
 

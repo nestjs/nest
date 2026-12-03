@@ -403,13 +403,16 @@ export class RouterExplorer {
       ExceptionFilter | Function
     >;
 
-    // 方法级 > Controller 级 > 全局级
-    return this.pickFilter([...methodFilters, ...controllerFilters, ...this.globalFilters], error);
+    // 与官方一致：先按全局 > Controller > 方法拼接，再整体反转；
+    // 结果是方法级优先，且同一层里后声明的过滤器优先。
+    const filters = [...this.globalFilters, ...controllerFilters, ...methodFilters].reverse();
+
+    return this.pickFilter(filters, error);
   }
 
   /** 只从全局过滤器中选出匹配当前异常的过滤器（Middleware 异常使用）。 */
   selectGlobalFilter(error: unknown): ExceptionFilter | undefined {
-    return this.pickFilter(this.globalFilters, error);
+    return this.pickFilter([...this.globalFilters].reverse(), error);
   }
 
   /** 在给定过滤器列表中选出第一个 @Catch 匹配的实例。 */
