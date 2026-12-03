@@ -758,6 +758,53 @@ describe('IoAdapter', () => {
     });
   });
 
+  describe('create (port of its own)', () => {
+    const getFreePort = async () => {
+      const probe = createServer();
+      await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+      const { port } = probe.address() as AddressInfo;
+      await new Promise(resolve => probe.close(resolve));
+      return port;
+    };
+    const pollingHandshake = (port: number, path: string) =>
+      new Promise<number | undefined>((resolve, reject) => {
+        get(
+          {
+            host: '127.0.0.1',
+            port,
+            path: `${path}/?EIO=4&transport=polling`,
+            agent: false,
+          },
+          response => {
+            response.resume();
+            resolve(response.statusCode);
+          },
+        ).once('error', reject);
+      });
+
+    it('should serve gateways with different paths on the same port', async () => {
+      const port = await getFreePort();
+      const first = adapter.create(port, { path: '/a' } as ServerOptions);
+      const second = adapter.create(port, { path: '/b' } as ServerOptions);
+      const errors: Error[] = [];
+      second.httpServer?.on('error', err => errors.push(err));
+      try {
+        if (!first.httpServer.listening) {
+          await once(first.httpServer, 'listening');
+        }
+
+        expect(second.httpServer).toBe(first.httpServer);
+        expect(await pollingHandshake(port, '/a')).toBe(200);
+        expect(await pollingHandshake(port, '/b')).toBe(200);
+        expect(errors).toEqual([]);
+      } finally {
+        await adapter.close(second as Server);
+        await adapter.close(first as Server);
+        await adapter.dispose();
+      }
+    });
+  });
+
   describe('createWithoutListener', () => {
     it('should create a server that is not attached to any port', async () => {
       const server = adapter.createWithoutListener() as Server;

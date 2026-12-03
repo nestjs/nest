@@ -62,6 +62,11 @@ export class IoAdapter extends AbstractWsAdapter {
   protected readonly maxConcurrentMessages: number;
   protected readonly maxWaitingMessages: number;
   private readonly disconnectMap = new WeakMap<Socket, Observable<any>>();
+  // The servers opened on a port of their own, by port. A gateway with
+  // another path on the same port is attached to the HTTP server of the
+  // first one, as gateways on the application's HTTP server are, since a
+  // second HTTP server cannot listen on that port.
+  private readonly portServers = new Map<number, Server>();
 
   constructor(
     appOrHttpServer?: INestApplicationContext | object,
@@ -124,7 +129,15 @@ export class IoAdapter extends AbstractWsAdapter {
     if (this.httpServer && port === 0) {
       return new Server(this.httpServer, serverOptions);
     }
-    return new Server(port, serverOptions);
+    const portServer = port ? this.portServers.get(port) : undefined;
+    if (portServer?.httpServer) {
+      return new Server(portServer.httpServer, serverOptions);
+    }
+    const server = new Server(port, serverOptions);
+    if (port) {
+      this.portServers.set(port, server);
+    }
+    return server;
   }
 
   /**
@@ -311,6 +324,10 @@ export class IoAdapter extends AbstractWsAdapter {
 
   public bindClientDisconnect(client: Socket, callback: Function) {
     client.once(DISCONNECT_EVENT, (reason: string) => callback(reason));
+  }
+
+  public async dispose() {
+    this.portServers.clear();
   }
 
   public async close(server: Server): Promise<void> {
