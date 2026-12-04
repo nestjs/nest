@@ -42,6 +42,11 @@ export class AppController {
     return this.appService.getFileThatDoesNotExistWithMalformedType();
   }
 
+  @Get('file/with/invalid-disposition')
+  getFileWithInvalidDisposition(): StreamableFile {
+    return this.appService.getFileWithInvalidDisposition();
+  }
+
   @Get('file/fails/midway')
   getFileThatFailsMidway(): StreamableFile {
     return this.appService.getFileThatFailsMidway();

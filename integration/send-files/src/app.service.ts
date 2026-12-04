@@ -52,6 +52,14 @@ export class AppService {
     });
   }
 
+  getFileWithInvalidDisposition(): StreamableFile {
+    // e.g. a disposition built from a file name that holds a line break
+    return new StreamableFile(
+      createReadStream(join(process.cwd(), 'Readme.md')),
+      { disposition: 'attachment; filename="read\nme.md"' },
+    );
+  }
+
   getFileThatFailsMidway(): StreamableFile {
     let reads = 0;
     const stream = new Readable({

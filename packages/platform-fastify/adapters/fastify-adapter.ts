@@ -954,6 +954,24 @@ export class FastifyAdapter<
         stream.destroy();
       }
       const streamHeaders = file.getHeaders();
+      // reply.header() accepts any value, and Fastify only rejects an invalid
+      // one (e.g. a file name with a line break) once it writes the head,
+      // past the exception filters. Throwing here goes through them, as
+      // res.setHeader() does with Express. The stream is not sent, so it is
+      // destroyed first.
+      try {
+        if (streamHeaders.type !== undefined) {
+          http.validateHeaderValue('Content-Type', streamHeaders.type);
+        }
+        for (const value of [streamHeaders.disposition ?? []].flat()) {
+          http.validateHeaderValue('Content-Disposition', value);
+        }
+      } catch (err) {
+        if (isFunction(stream?.destroy)) {
+          stream.destroy();
+        }
+        throw err;
+      }
       if (
         fastifyReply.getHeader('Content-Type') === undefined &&
         streamHeaders.type !== undefined

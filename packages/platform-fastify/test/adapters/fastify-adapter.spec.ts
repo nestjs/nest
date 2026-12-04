@@ -352,6 +352,28 @@ describe('FastifyAdapter', () => {
       expect(source.destroyed).toBe(true);
     });
 
+    it.each([
+      ['type', { type: 'text/plain\r\nX-Injected: 1' }],
+      ['disposition', { disposition: 'attachment; filename="a\nb.txt"' }],
+      ['disposition list', { disposition: ['inline', 'attachment\r\nX: 1'] }],
+    ] as const)(
+      'should throw for an invalid %s of a StreamableFile, and destroy its stream',
+      (_, options) => {
+        const reply = createReply();
+        const source = new PassThrough();
+
+        expect(() =>
+          fastifyAdapter.reply(
+            reply as any,
+            new StreamableFile(source, options),
+          ),
+        ).toThrow(expect.objectContaining({ code: 'ERR_INVALID_CHAR' }));
+        expect(reply.header).not.toHaveBeenCalled();
+        expect(reply.send).not.toHaveBeenCalled();
+        expect(source.destroyed).toBe(true);
+      },
+    );
+
     it('should destroy the streams of pipelined responses when the connection closes', async () => {
       // Responses queued behind an unread one on the same connection: they
       // have no socket of their own, and may never be closed themselves
