@@ -990,6 +990,24 @@ describe('NodeResponse', () => {
       expect(response.body.toString()).toBe(`Found. Redirecting to ${encoded}`);
     });
 
+    it.each([['301'], ['//evil.example'], [301.5]])(
+      'should throw, as Express does, for the status code %j',
+      async statusCode => {
+        // A status code that is not a number used to be taken as the URL
+        const result = await inspect((req, res) => {
+          try {
+            res.redirect(statusCode as any, target);
+          } catch (err) {
+            return { err, location: res.getHeader('location') };
+          }
+          return { err: undefined, location: res.getHeader('location') };
+        });
+
+        expect(result.err).toBeInstanceOf(TypeError);
+        expect(result.location).toBeUndefined();
+      },
+    );
+
     it('should take the status code first', async () => {
       const response = await respond((req, res) => res.redirect(301, target));
 
