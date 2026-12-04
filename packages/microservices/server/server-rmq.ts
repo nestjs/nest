@@ -434,8 +434,19 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       return this.skipOversizedMessage(message, channel);
     }
     const rawMessage = this.parseMessageContent(content);
-    const packet = await this.deserializer.deserialize(rawMessage, properties);
-    const pattern = this.getPatternAsString(packet.pattern);
+    let packet: ReadPacket;
+    let pattern: string;
+    try {
+      packet = await this.deserializer.deserialize(rawMessage, properties);
+      pattern = this.getPatternAsString(packet.pattern);
+    } catch (err) {
+      // No handler gets the message to settle it, so it would stay unacked
+      // until the channel closes, and "prefetchCount" of them stop the consumer
+      if (!this.noAck) {
+        this.nackDelivery(message as Message, channel);
+      }
+      throw err;
+    }
 
     const rmqContext = new RmqContext([message, channel, pattern]);
     if (!this.isPatternOfRoutingKey(pattern, fields)) {

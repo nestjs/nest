@@ -1073,6 +1073,68 @@ describe('ServerRMQ', () => {
       });
     });
 
+    describe('when the deserializer fails', () => {
+      const deserializeError = new Error('Invalid message');
+
+      it.each([
+        [
+          'throws',
+          () => {
+            throw deserializeError;
+          },
+        ],
+        ['rejects', () => Promise.reject(deserializeError)],
+      ])(
+        'should negative acknowledge a message the deserializer %s on when noAck option is false',
+        async (_, deserialize) => {
+          server = new ServerRMQ({
+            noAck: false,
+            deserializer: { deserialize },
+          });
+          const handler = vi.fn();
+          (server as any).messageHandlers = objectToMap({ [pattern]: handler });
+
+          await expect(server.handleMessage(msg, channel)).rejects.toBe(
+            deserializeError,
+          );
+          expect(channel.nack).toHaveBeenCalledExactlyOnceWith(
+            msg,
+            false,
+            false,
+          );
+          expect(handler).not.toHaveBeenCalled();
+        },
+      );
+
+      it('should negative acknowledge a message the deserializer returns nothing for when noAck option is false', async () => {
+        server = new ServerRMQ({
+          noAck: false,
+          deserializer: { deserialize: () => undefined as any },
+        });
+
+        await expect(server.handleMessage(msg, channel)).rejects.toThrow(
+          TypeError,
+        );
+        expect(channel.nack).toHaveBeenCalledExactlyOnceWith(msg, false, false);
+      });
+
+      it('should not negative acknowledge it when noAck option is true', async () => {
+        server = new ServerRMQ({
+          noAck: true,
+          deserializer: {
+            deserialize: () => {
+              throw deserializeError;
+            },
+          },
+        });
+
+        await expect(server.handleMessage(msg, channel)).rejects.toBe(
+          deserializeError,
+        );
+        expect(channel.nack).not.toHaveBeenCalled();
+      });
+    });
+
     describe('when the body exceeds "maxMessageSize"', () => {
       // The size of '{"pattern":"test","data":"123","id":"3"}'
       const maxMessageSize = 40;
