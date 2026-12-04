@@ -183,6 +183,19 @@ describe('NodeRequest', () => {
       },
     );
 
+    it.each(['/users', '/users?', '/users?page=1'])(
+      'should not inherit Object.prototype for "%s"',
+      async path => {
+        // Otherwise "@Query('constructor')" would be the Object function
+        // when the URL has no query string
+        const query = await inspect(req => req.query, { path });
+
+        expect(Object.getPrototypeOf(Object.getPrototypeOf(query))).toBeNull();
+        expect(query.constructor).toBeUndefined();
+        expect(query.toString).toBeUndefined();
+      },
+    );
+
     it('should parse the URL as it is when the query is first read', async () => {
       // Parsing is lazy, so a URL rewritten before the first read is the one
       // that counts

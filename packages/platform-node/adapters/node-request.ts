@@ -159,8 +159,11 @@ export class NodeRequest extends IncomingMessage {
     if (query === undefined) {
       const url = this.url!;
       const index = url.indexOf('?');
-      query = this[QUERY] =
-        index === -1 ? {} : parseQueryString(url.slice(index + 1));
+      // The parser's result has no Object.prototype, also for an empty
+      // query string, so that no key is inherited
+      query = this[QUERY] = parseQueryString(
+        index === -1 ? '' : url.slice(index + 1),
+      );
     }
     return query!;
   }
