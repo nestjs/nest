@@ -803,6 +803,50 @@ describe('IoAdapter', () => {
         await adapter.dispose();
       }
     });
+
+    it('should open a new server on the port once the first one is closed', async () => {
+      const port = await getFreePort();
+      const first = adapter.create(port, { path: '/a' } as ServerOptions);
+      if (!first.httpServer.listening) {
+        await once(first.httpServer, 'listening');
+      }
+      await adapter.close(first as Server);
+
+      const second = adapter.create(port, { path: '/b' } as ServerOptions);
+      try {
+        expect(second.httpServer).not.toBe(first.httpServer);
+        if (!second.httpServer.listening) {
+          await once(second.httpServer, 'listening');
+        }
+        expect(await pollingHandshake(port, '/b')).toBe(200);
+      } finally {
+        await adapter.close(second as Server);
+        await adapter.dispose();
+      }
+    });
+
+    it('should open a new server on the port once the first one could not listen', async () => {
+      const port = await getFreePort();
+      const blocker = createServer();
+      await new Promise<void>(resolve => blocker.listen(port, resolve));
+
+      const first = adapter.create(port, { path: '/a' } as ServerOptions);
+      const [error] = await once(first.httpServer, 'error');
+      expect((error as NodeJS.ErrnoException).code).toBe('EADDRINUSE');
+      await new Promise(resolve => blocker.close(resolve));
+
+      const second = adapter.create(port, { path: '/b' } as ServerOptions);
+      try {
+        expect(second.httpServer).not.toBe(first.httpServer);
+        if (!second.httpServer.listening) {
+          await once(second.httpServer, 'listening');
+        }
+        expect(await pollingHandshake(port, '/b')).toBe(200);
+      } finally {
+        await adapter.close(second as Server);
+        await adapter.dispose();
+      }
+    });
   });
 
   describe('createWithoutListener', () => {

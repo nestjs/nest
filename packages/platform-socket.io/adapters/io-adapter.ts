@@ -11,6 +11,7 @@ import {
   share,
   takeUntil,
 } from 'rxjs/operators';
+import { errorMonitor } from 'events';
 import { Namespace, Server, ServerOptions, Socket } from 'socket.io';
 import { types } from 'util';
 import { type INestApplicationContext, Logger } from '@nestjs/common';
@@ -136,6 +137,20 @@ export class IoAdapter extends AbstractWsAdapter {
     const server = new Server(port, serverOptions);
     if (port) {
       this.portServers.set(port, server);
+      // Forget the server once its HTTP server is closed, or if it could not
+      // listen (e.g. EADDRINUSE), so the next gateway on the port opens a new
+      // one instead of attaching to a server that does not listen
+      const forget = () => {
+        if (this.portServers.get(port) === server) {
+          this.portServers.delete(port);
+        }
+      };
+      server.httpServer.once('close', forget);
+      server.httpServer.on(errorMonitor, () => {
+        if (!server.httpServer.listening) {
+          forget();
+        }
+      });
     }
     return server;
   }
