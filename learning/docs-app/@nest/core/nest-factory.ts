@@ -38,6 +38,7 @@ import { RouteConflictDetector } from './router/route-conflict-detector.js';
 import { RouteSpecificitySorter } from './router/route-specificity-sorter.js';
 import { ExecutionContextHost } from './helpers/execution-context-host.js';
 import { HttpAdapterHost } from './helpers/http-adapter-host.js';
+import { BaseExceptionFilter } from './exceptions/base-exception-filter.js';
 
 type ResolvedModuleReference = Function | DynamicModule;
 type ModuleReference = ResolvedModuleReference | Promise<DynamicModule>;
@@ -297,6 +298,13 @@ export class NestFactory {
     const adapter = new ExpressAdapter(httpServer);
     const httpAdapterHost = new HttpAdapterHost();
     httpAdapterHost.httpAdapter = adapter;
+
+    // APP_FILTER 实例由 DI 创建，这里补上继承基类所需的适配器
+    for (const filter of globalFilters) {
+      if (filter instanceof BaseExceptionFilter) {
+        filter.setHttpAdapterHost(httpAdapterHost);
+      }
+    }
 
     const responseController = new RouterResponseController(adapter);
     const routerExplorer = new RouterExplorer(globalFilters, adapter);

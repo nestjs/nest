@@ -7,6 +7,7 @@ import {
   type ArgumentsHost,
   type ExceptionFilter,
 } from '../../common/index.js';
+import type { HttpAdapterHost } from '../helpers/http-adapter-host.js';
 
 // 过滤器处理异常所需的最小适配器能力：统一写响应。
 export interface ExceptionFilterAdapter {
@@ -20,10 +21,22 @@ export interface ExceptionFilterAdapter {
  */
 export class BaseExceptionFilter implements ExceptionFilter<unknown> {
   private readonly logger = new Logger('ExceptionsHandler');
+  private httpAdapterHost?: HttpAdapterHost;
 
-  constructor(protected readonly applicationRef: ExceptionFilterAdapter) {}
+  constructor(protected readonly applicationRef?: ExceptionFilterAdapter) {}
+
+  // APP_FILTER 由 DI 创建，构造时拿不到适配器；由框架在适配器就绪后补上。
+  setHttpAdapterHost(httpAdapterHost: HttpAdapterHost): void {
+    this.httpAdapterHost = httpAdapterHost;
+  }
 
   catch(exception: unknown, host: ArgumentsHost): unknown {
+    const applicationRef = this.applicationRef ?? this.httpAdapterHost?.httpAdapter;
+
+    if (!applicationRef) {
+      throw new Error('BaseExceptionFilter 缺少 HttpAdapter：请通过构造器传入，或由框架注入 HttpAdapterHost');
+    }
+
     const response = host.getArgByIndex(1);
 
     if (!(exception instanceof HttpException)) {
@@ -32,7 +45,7 @@ export class BaseExceptionFilter implements ExceptionFilter<unknown> {
         this.logger.error(exception instanceof Error ? (exception.stack ?? exception.message) : String(exception));
       }
 
-      return this.applicationRef.reply(
+      return applicationRef.reply(
         response,
         { statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Internal server error' },
         HttpStatus.INTERNAL_SERVER_ERROR,
@@ -57,6 +70,6 @@ export class BaseExceptionFilter implements ExceptionFilter<unknown> {
             }
           : exceptionResponse;
 
-    return this.applicationRef.reply(response, responseBody, status);
+    return applicationRef.reply(response, responseBody, status);
   }
 }
