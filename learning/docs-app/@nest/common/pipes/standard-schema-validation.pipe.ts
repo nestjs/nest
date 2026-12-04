@@ -1,3 +1,4 @@
+import { BadRequestException } from '../exceptions/bad-request.exception.js';
 interface StandardSchemaIssue {
   message: string;
 }
@@ -31,11 +32,6 @@ function isStandardSchema(schema: unknown): schema is StandardSchema {
   );
 }
 
-// Express 默认错误处理器会读取 status 属性，决定错误响应的 HTTP 状态码。
-class StandardSchemaValidationError extends Error {
-  readonly status = 400;
-}
-
 export class StandardSchemaValidationPipe {
   async transform(value: unknown, metadata: PipeMetadata): Promise<unknown> {
     const schema = metadata.schema;
@@ -51,11 +47,10 @@ export class StandardSchemaValidationPipe {
 
     const result = await schema['~standard'].validate(value);
 
-    // 暂时显式报告校验失败；转换成 HTTP 400 是下一步。
+    // 与官方一致：校验失败抛 BadRequestException，由异常层返回 400。
     if (result.issues !== undefined) {
-      throw new StandardSchemaValidationError(
-        `Standard Schema 校验失败：${result.issues.map((issue) => issue.message).join('; ')}`,
-      );
+      const messages = result.issues.map((issue) => issue.message);
+      throw new BadRequestException(messages);
     }
 
     // schema 可以转换输入，控制器应收到它返回的 value。
