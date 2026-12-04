@@ -24,6 +24,9 @@ export abstract class AbstractInstanceResolver {
       options,
     );
     const pluckInstance = ({ wrapperRef }: InstanceLink) => {
+      if (wrapperRef.isAlias) {
+        wrapperRef = this.injector.getAliasedWrapper(wrapperRef);
+      }
       if (
         wrapperRef.scope === Scope.REQUEST ||
         wrapperRef.scope === Scope.TRANSIENT ||

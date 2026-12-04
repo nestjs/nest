@@ -1,5 +1,8 @@
 import { Inject, Injectable, Scope, Type } from '@nestjs/common';
-import { RuntimeException } from '../../errors/exceptions';
+import {
+  InvalidClassScopeException,
+  RuntimeException,
+} from '../../errors/exceptions';
 import { RequestScopedCreateException } from '../../errors/exceptions/request-scoped-create.exception.js';
 import { createContextId } from '../../helpers/context-id-factory.js';
 import { NestContainer } from '../../injector/container';
@@ -623,6 +626,81 @@ describe('ModuleRef', () => {
       const contextId = { id: 99 };
       const instance = await moduleRef.resolve(ReqService, contextId);
       expect(instance).toBeInstanceOf(ReqService);
+    });
+  });
+
+  describe('get with useExisting aliases', () => {
+    let instanceLoader: InstanceLoader;
+
+    beforeEach(() => {
+      const injector = new Injector();
+      instanceLoader = new InstanceLoader(
+        container,
+        injector,
+        new GraphInspector(container),
+      );
+    });
+
+    it('should throw InvalidClassScopeException for an alias to a transient provider', async () => {
+      const ALIAS = Symbol('ALIAS');
+
+      @Injectable({ scope: Scope.TRANSIENT })
+      class TransientService {}
+
+      container.addProvider(TransientService, module.token);
+      container.addProvider(
+        { provide: ALIAS, useExisting: TransientService },
+        module.token,
+      );
+      await instanceLoader.createInstancesOfDependencies(
+        container.getModules(),
+      );
+
+      expect(() => moduleRef.get(ALIAS)).toThrow(InvalidClassScopeException);
+      expect(() => moduleRef.get(ALIAS, { each: true })).toThrow(
+        InvalidClassScopeException,
+      );
+    });
+
+    it('should throw InvalidClassScopeException for a chained alias to a transient provider', async () => {
+      const ALIAS_1 = Symbol('ALIAS_1');
+      const ALIAS_2 = Symbol('ALIAS_2');
+
+      @Injectable({ scope: Scope.TRANSIENT })
+      class TransientService {}
+
+      container.addProvider(TransientService, module.token);
+      container.addProvider(
+        { provide: ALIAS_1, useExisting: TransientService },
+        module.token,
+      );
+      container.addProvider(
+        { provide: ALIAS_2, useExisting: ALIAS_1 },
+        module.token,
+      );
+      await instanceLoader.createInstancesOfDependencies(
+        container.getModules(),
+      );
+
+      expect(() => moduleRef.get(ALIAS_2)).toThrow(InvalidClassScopeException);
+    });
+
+    it('should return the singleton instance for an alias to a default-scoped provider', async () => {
+      const ALIAS = Symbol('ALIAS');
+
+      @Injectable()
+      class StaticService {}
+
+      container.addProvider(StaticService, module.token);
+      container.addProvider(
+        { provide: ALIAS, useExisting: StaticService },
+        module.token,
+      );
+      await instanceLoader.createInstancesOfDependencies(
+        container.getModules(),
+      );
+
+      expect(moduleRef.get(ALIAS)).toBe(moduleRef.get(StaticService));
     });
   });
 });

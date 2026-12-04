@@ -1,5 +1,6 @@
 import { Inject, Injectable, Module, Scope } from '@nestjs/common';
 import { ContextIdFactory, ModuleRef } from '@nestjs/core';
+import { InvalidClassScopeException } from '@nestjs/core/errors/exceptions/invalid-class-scope.exception';
 import { Test, TestingModule } from '@nestjs/testing';
 
 const LOADER = Symbol('LOADER');
@@ -111,6 +112,13 @@ describe('Alias (useExisting) of a transient provider', () => {
     expect(first).not.toBe(second);
     expect(await moduleRef.resolve(LOADER, contextId)).toBe(
       await moduleRef.resolve(TransientLoader, contextId),
+    );
+  });
+
+  it('should throw when calling "get()" on an alias to a transient provider', () => {
+    expect(() => moduleRef.get(LOADER)).toThrow(InvalidClassScopeException);
+    expect(() => moduleRef.get(LOADER_ALIAS)).toThrow(
+      InvalidClassScopeException,
     );
   });
 
