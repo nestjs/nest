@@ -71,6 +71,11 @@ export class ExpressAdapter {
     return (response as ExpressResponseLike).status(statusCode);
   }
 
+  getRequestUrl(request: { originalUrl: string }): string {
+    // 官方 ExpressAdapter 取 originalUrl；中间件挂载会改写 url，originalUrl 保留完整路径
+    return request.originalUrl;
+  }
+
   setHeader(response: unknown, name: string, value: string): unknown {
     return (response as ExpressResponseLike).setHeader(name, value);
   }
