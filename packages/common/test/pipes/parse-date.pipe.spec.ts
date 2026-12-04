@@ -207,6 +207,9 @@ describe('ParseDatePipe', () => {
           '30 Feb 24',
           '04 31 24',
           'Fri 2/30/24',
+          '50-Feb-29',
+          '49-Feb-29',
+          '50-Feb-29 10:00',
         ]) {
           expect(() => target.transform(value)).toThrow(BadRequestException);
         }
@@ -238,6 +241,8 @@ describe('ParseDatePipe', () => {
           '99, Jan, 20',
           '99.Jan.20',
           '50-Feb-27',
+          '96-Feb-29',
+          '32-Feb-29',
         ]) {
           expect(target.transform(value)).toEqual(new Date(value));
         }

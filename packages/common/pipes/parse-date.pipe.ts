@@ -57,11 +57,13 @@ const NAMED_MONTH_DATE_PATTERNS = [
   // "Feb 30, 2024", "Thu Feb 30 2024 10:00:00 GMT+0300", "Feb-30-2024",
   // "Feb 30, 24", "Feb 30", "Thu Feb 30"
   /^\s*(?:[a-z]+,?\s+)?(?<month>[a-z]{3,})\.?[\s,./-]+(?<day>\d{1,2})(?:(?:[\s,./-]+)(?<year>\d{4}|\d{2}(?!:))(?!\d)|(?![\s\S]*\d))/i,
+  // "2024 Feb 30", "2024-Feb-30", "Fri, 2024-Feb-30", "50-Feb-29"
+  // A two-digit first number above 31 is a year to `new Date()`; 31 and
+  // below is a day, which the day-first pattern below handles.
+  /^\s*(?:[a-z]+,?\s+)?(?<year>\d{4}|3[2-9]|[4-9]\d)[\s,./-]+(?<month>[a-z]{3,})\.?[\s,./-]+(?<day>\d{1,2})(?!\d)/i,
   // "30 Feb 2024", "Thu, 30 Feb 2024 10:00:00 GMT", "30-Feb-2024", "30-Feb-24",
   // "30 Feb"
   /^\s*(?:[a-z]+,?\s+)?(?<day>\d{1,2})[\s,./-]+(?<month>[a-z]{3,})\.?(?:(?:[\s,./-]+)(?<year>\d{4}|\d{2}(?!:))(?!\d)|(?![\s\S]*\d))/i,
-  // "2024 Feb 30", "2024-Feb-30", "Fri, 2024-Feb-30"
-  /^\s*(?:[a-z]+,?\s+)?(?<year>\d{4})[\s,./-]+(?<month>[a-z]{3,})\.?[\s,./-]+(?<day>\d{1,2})(?!\d)/i,
 ];
 // "2024-02-30", "2024 02 30", "Fri, 2024/02/30", "+002024-02-30"
 const YEAR_FIRST_DATE_PATTERN =
