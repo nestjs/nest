@@ -2,6 +2,7 @@
 import type { Server } from 'node:http';
 import type { Application, RequestHandler } from 'express';
 import { Logger, type ExceptionFilter } from '../common/index.js';
+import { HttpAdapterHost } from './helpers/http-adapter-host.js';
 
 export class NestApplication {
   private initialized = false;
@@ -12,6 +13,7 @@ export class NestApplication {
     private readonly httpServer: Application,
     private readonly registerRoutes: () => void,
     private readonly globalFilters: Array<ExceptionFilter | Function> = [],
+    private readonly httpAdapterHost?: HttpAdapterHost,
   ) {}
 
   // 全局过滤器在模块上下文之外注册，按实例保存，供路由异常处理使用。
@@ -22,6 +24,15 @@ export class NestApplication {
 
   getHttpServer(): Application {
     return this.httpServer;
+  }
+
+  // 学习版最小 app.get()：当前只支持取回框架级 Provider HttpAdapterHost。
+  get<T>(token: new (...args: any[]) => T): T {
+    if ((token as unknown) === HttpAdapterHost && this.httpAdapterHost) {
+      return this.httpAdapterHost as unknown as T;
+    }
+
+    throw new Error('当前学习版 app.get() 只支持取回 HttpAdapterHost');
   }
 
   // 将 Express 应用级配置透传到底层 HTTP 服务，并支持链式调用。

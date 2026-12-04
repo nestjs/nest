@@ -37,6 +37,7 @@ import { RouteConflictException } from './errors/exceptions/route-conflict.excep
 import { RouteConflictDetector } from './router/route-conflict-detector.js';
 import { RouteSpecificitySorter } from './router/route-specificity-sorter.js';
 import { ExecutionContextHost } from './helpers/execution-context-host.js';
+import { HttpAdapterHost } from './helpers/http-adapter-host.js';
 
 type ResolvedModuleReference = Function | DynamicModule;
 type ModuleReference = ResolvedModuleReference | Promise<DynamicModule>;
@@ -294,6 +295,9 @@ export class NestFactory {
     );
 
     const adapter = new ExpressAdapter(httpServer);
+    const httpAdapterHost = new HttpAdapterHost();
+    httpAdapterHost.httpAdapter = adapter;
+
     const responseController = new RouterResponseController(adapter);
     const routerExplorer = new RouterExplorer(globalFilters, adapter);
     // 冲突告警使用统一 Logger，并标记为应用上下文日志。
@@ -474,7 +478,7 @@ export class NestFactory {
       );
     };
 
-    return new NestApplication(httpServer, registerRoutes, globalFilters);
+    return new NestApplication(httpServer, registerRoutes, globalFilters, httpAdapterHost);
   }
 }
 
