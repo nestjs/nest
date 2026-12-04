@@ -22,7 +22,6 @@ import {
   type MiddlewareRouteInfo,
   type MiddlewareConfigProxy,
   RequestMethod,
-  HttpException,
 } from '../common/index.js';
 import {
   GLOBAL_MODULE_METADATA,
@@ -355,27 +354,23 @@ export class NestFactory {
           const handleMiddlewareError = (error: unknown): void => {
             // Middleware 在路由选中前执行，只适用全局过滤器
             const filter = routerExplorer.selectGlobalFilter(error);
+            const host = new ExecutionContextHost([req, res, next]);
 
-            if (filter) {
-              // 带路径挂载会改写 req.url，过滤器应看到完整原始路径
-              const relativeUrl = req.url;
-              req.url = req.originalUrl;
+            // 带路径挂载会改写 req.url，过滤器应看到完整原始路径
+            const relativeUrl = req.url;
+            req.url = req.originalUrl;
 
-              try {
-                filter.catch(error, new ExecutionContextHost([req, res, next]));
-              } finally {
-                req.url = relativeUrl;
+            try {
+              if (filter) {
+                filter.catch(error, host);
+                return;
               }
 
-              return;
+              // 没有自定义全局过滤器时，委托内置默认异常处理
+              new BaseExceptionFilter(adapter).catch(error, host);
+            } finally {
+              req.url = relativeUrl;
             }
-
-            if (error instanceof HttpException) {
-              res.status(error.getStatus()).json(error.getResponse());
-              return;
-            }
-
-            next(error);
           };
 
           const middlewareNext: NextFunction = (error?: unknown) => {
