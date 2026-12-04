@@ -382,4 +382,16 @@ describe('NestContainer', () => {
       expect(untypedContainer.internalCoreModule).toEqual(ref);
     });
   });
+
+  describe('replaceModule', () => {
+    it('should remove the previous module from globalModules when replacing a global module', async () => {
+      const added = await container.addModule(GlobalTestModule, []);
+      expect(untypedContainer.globalModules.has(added!.moduleRef)).toBe(true);
+
+      await container.replaceModule(GlobalTestModule, TestModule, []);
+
+      expect(untypedContainer.globalModules.has(added!.moduleRef)).toBe(false);
+      expect(untypedContainer.globalModules.size).toBe(0);
+    });
+  });
 });

@@ -1,4 +1,4 @@
-import { Catch, Injectable, Logger } from '@nestjs/common';
+import { Catch, forwardRef, Global, Injectable, Logger } from '@nestjs/common';
 import { GUARDS_METADATA } from '../../common/constants.js';
 import { Controller } from '../../common/decorators/core/controller.decorator.js';
 import { UseGuards } from '../../common/decorators/core/use-guards.decorator.js';
@@ -1122,6 +1122,70 @@ describe('DependenciesScanner', () => {
       } catch (exception) {
         expect(exception instanceof InvalidModuleException).toBe(true);
       }
+    });
+    it('should not infinitely recurse when overriding circularly importing modules', async () => {
+      @Module({ imports: [forwardRef(() => CircularModuleB)] })
+      class CircularModuleA {}
+
+      @Module({ imports: [forwardRef(() => CircularModuleA)] })
+      class CircularModuleB {}
+
+      @Module({ imports: [forwardRef(() => CircularModuleB)] })
+      class MockCircularModuleA {}
+
+      @Module({ imports: [forwardRef(() => CircularModuleA)] })
+      class MockCircularModuleB {}
+
+      const replaceModuleSpy = vi.spyOn(container, 'replaceModule');
+
+      await scanner.scanForModules({
+        moduleDefinition: CircularModuleA,
+        overrides: [
+          {
+            moduleToReplace: CircularModuleA,
+            newModule: MockCircularModuleA,
+          },
+          {
+            moduleToReplace: CircularModuleB,
+            newModule: MockCircularModuleB,
+          },
+        ],
+      });
+
+      expect(replaceModuleSpy).toHaveBeenCalledTimes(2);
+    });
+    it('should only replace an overridden module once in a diamond import graph', async () => {
+      @Global()
+      @Module({})
+      class SharedGlobalModule {}
+
+      @Global()
+      @Module({})
+      class MockSharedGlobalModule {}
+
+      @Module({ imports: [SharedGlobalModule] })
+      class FeatureModule1 {}
+
+      @Module({ imports: [SharedGlobalModule] })
+      class FeatureModule2 {}
+
+      @Module({ imports: [FeatureModule1, FeatureModule2] })
+      class RootDiamondModule {}
+
+      const replaceModuleSpy = vi.spyOn(container, 'replaceModule');
+
+      await scanner.scanForModules({
+        moduleDefinition: RootDiamondModule,
+        overrides: [
+          {
+            moduleToReplace: SharedGlobalModule,
+            newModule: MockSharedGlobalModule,
+          },
+        ],
+      });
+
+      expect(replaceModuleSpy).toHaveBeenCalledTimes(1);
+      expect((container as any).globalModules.size).toBe(1);
     });
   });
   describe('scanModulesForDependencies', () => {

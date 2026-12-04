@@ -139,6 +139,19 @@ export class DependenciesScanner {
       return [];
     }
 
+    if (!ctxRegistry.includes(moduleDefinition)) {
+      ctxRegistry.push(moduleDefinition);
+    }
+
+    if (this.isForwardReference(moduleDefinition)) {
+      const resolvedRef = this.resolveForwardReference(
+        moduleDefinition as ForwardReference,
+      );
+      if (resolvedRef && !ctxRegistry.includes(resolvedRef)) {
+        ctxRegistry.push(resolvedRef);
+      }
+    }
+
     moduleDefinition =
       this.getOverrideModuleByModule(moduleDefinition, overrides)?.newModule ??
       moduleDefinition;
@@ -148,7 +161,9 @@ export class DependenciesScanner {
         ? await moduleDefinition
         : moduleDefinition;
 
-    ctxRegistry.push(moduleDefinition);
+    if (!ctxRegistry.includes(moduleDefinition)) {
+      ctxRegistry.push(moduleDefinition);
+    }
 
     if (this.isForwardReference(moduleDefinition)) {
       moduleDefinition = this.resolveForwardReference(
@@ -184,7 +199,13 @@ export class DependenciesScanner {
           innerModule,
         );
       }
-      if (ctxRegistry.includes(innerModule)) {
+      if (
+        ctxRegistry.includes(innerModule) ||
+        (this.isForwardReference(innerModule) &&
+          ctxRegistry.includes(
+            this.resolveForwardReference(innerModule as ForwardReference),
+          ))
+      ) {
         continue;
       }
       const moduleRefs = await this.scanForModules({

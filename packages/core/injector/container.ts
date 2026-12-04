@@ -150,6 +150,11 @@ export class NestContainer {
     const { type, dynamicMetadata } =
       await this.moduleCompiler.compile(newMetatype);
 
+    const existingModule = this.modules.get(token);
+    if (existingModule) {
+      this.globalModules.delete(existingModule);
+    }
+
     return {
       moduleRef: await this.setModule(
         {
