@@ -15,9 +15,9 @@ import {
 } from '../../common/constants.js';
 import { RequestMethod } from '../../common/enums/request-method.enum.js';
 import { RouterResponseController } from './router-response-controller.js';
-import { HttpException, IntrinsicException, Logger, type ExceptionFilter } from '../../common/index.js';
 import { ExecutionContextHost } from '../helpers/execution-context-host.js';
-import { STATUS_CODES } from 'node:http';
+import { Logger, type ExceptionFilter } from '../../common/index.js';
+import { BaseExceptionFilter, type ExceptionFilterAdapter } from '../exceptions/base-exception-filter.js';
 
 interface RouteDefinition {
   methodName: string;
@@ -126,7 +126,10 @@ function getNamedValue<T>(source: Record<string, T>, name?: string): unknown {
 export class RouterExplorer {
   private readonly logger = new Logger(RouterExplorer.name);
 
-  constructor(private readonly globalFilters: Array<ExceptionFilter | Function> = []) {}
+  constructor(
+    private readonly globalFilters: Array<ExceptionFilter | Function>,
+    private readonly applicationRef: ExceptionFilterAdapter,
+  ) {}
 
   /** 读取 @Controller() 设置的路径前缀。 */
   explore(controller: object): string[] {
@@ -343,50 +346,17 @@ export class RouterExplorer {
 
           return responseController.apply(result, response, replyStatusCode, paramDecorators);
         } catch (error) {
-          // 先尝试方法级 / Controller 级 @UseFilters 绑定的过滤器
+          // 方法级 / Controller 级 / 全局过滤器优先
           const filter = this.selectFilter(route.controller, route.callback, error);
+          const host = new ExecutionContextHost([request, response, next]);
 
           if (filter) {
-            const host = new ExecutionContextHost([request, response, next]);
             filter.catch(error, host);
             return;
           }
 
-          if (error instanceof HttpException) {
-            const status = error.getStatus();
-            const exceptionResponse = error.getResponse();
-
-            const responseBody =
-              typeof exceptionResponse === 'string'
-                ? {
-                    statusCode: status,
-                    message: exceptionResponse,
-                    // errorCode 属于响应体，客户端可消费；cause 仍留在实例上不返回
-                    ...(error.errorCode !== undefined ? { errorCode: error.errorCode } : {}),
-                  }
-                : exceptionResponse instanceof Error
-                  ? {
-                      statusCode: status,
-                      message: STATUS_CODES[status] ?? 'HTTP Error',
-                    }
-                  : exceptionResponse;
-
-            return responseController.apply(responseBody, response, status);
-          }
-
-          // 内置异常属于正常流程，不写错误日志
-          if (!(error instanceof IntrinsicException)) {
-            this.logger.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
-          }
-
-          return responseController.apply(
-            {
-              statusCode: 500,
-              message: 'Internal server error',
-            },
-            response,
-            500,
-          );
+          // 没有自定义过滤器时走默认异常处理基类
+          return new BaseExceptionFilter(this.applicationRef).catch(error, host);
         }
       });
       // 适配器成功注册后，记录 HTTP 方法与完整路径。
@@ -423,7 +393,9 @@ export class RouterExplorer {
 
       // 未声明 @Catch 类型时按官方语义捕获所有异常
       if (catchTypes.length === 0 || catchTypes.some((type) => error instanceof type)) {
-        return typeof filter === 'function' ? new (filter as new () => ExceptionFilter)() : filter;
+        return typeof filter === 'function'
+          ? new (filter as new (applicationRef?: ExceptionFilterAdapter) => ExceptionFilter)(this.applicationRef)
+          : filter;
       }
     }
 

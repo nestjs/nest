@@ -295,7 +295,7 @@ export class NestFactory {
 
     const adapter = new ExpressAdapter(httpServer);
     const responseController = new RouterResponseController(adapter);
-    const routerExplorer = new RouterExplorer(globalFilters);
+    const routerExplorer = new RouterExplorer(globalFilters, adapter);
     // 冲突告警使用统一 Logger，并标记为应用上下文日志。
     const logger = new Logger(NestApplication.name);
 
