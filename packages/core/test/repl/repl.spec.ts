@@ -1,6 +1,7 @@
-import { Injectable, Module } from '@nestjs/common';
+import { Injectable, Logger, Module } from '@nestjs/common';
 import type { REPLServer } from 'repl';
 import { PassThrough, Writable } from 'stream';
+import { NestFactory } from '../../nest-factory.js';
 import { repl } from '../../repl/repl.js';
 
 @Injectable()
@@ -78,5 +79,51 @@ describe('repl', () => {
 
       expect(stdout).toContain('Display all available REPL native functions.');
     });
+  });
+});
+
+describe('repl exit', () => {
+  it('should log an error instead of leaving the application close rejection unhandled', async () => {
+    const error = new Error('shutdown failed');
+    const originalCreateApplicationContext =
+      NestFactory.createApplicationContext.bind(NestFactory);
+    let app: any;
+    vi.spyOn(NestFactory, 'createApplicationContext').mockImplementation(
+      (async (...args: any[]) => {
+        app = await originalCreateApplicationContext(...args);
+        vi.spyOn(app, 'close').mockRejectedValue(error);
+        return app;
+      }) as any,
+    );
+    const loggerError = vi
+      .spyOn(Logger, 'error')
+      .mockImplementation(() => undefined);
+    const unhandledRejection = vi.fn();
+    process.on('unhandledRejection', unhandledRejection);
+
+    let replServer: REPLServer | undefined;
+    try {
+      replServer = await repl(CatsModule, {
+        input: new PassThrough(),
+        output: new Writable({
+          write(_chunk, _encoding, callback) {
+            callback();
+          },
+        }),
+        terminal: false,
+      });
+
+      replServer.emit('exit');
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(unhandledRejection).not.toHaveBeenCalled();
+      expect(loggerError).toHaveBeenCalledWith(error);
+    } finally {
+      process.off('unhandledRejection', unhandledRejection);
+      replServer?.removeAllListeners('exit');
+      replServer?.close();
+      vi.restoreAllMocks();
+      await app?.close();
+    }
   });
 });

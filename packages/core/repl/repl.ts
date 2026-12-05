@@ -44,8 +44,8 @@ export async function repl(
 
   defineDefaultCommandsOnRepl(replServer);
 
-  replServer.on('exit', async () => {
-    await app.close();
+  replServer.on('exit', () => {
+    void app.close().catch(err => Logger.error(err));
   });
 
   return replServer;
