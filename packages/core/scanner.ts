@@ -197,14 +197,19 @@ export class DependenciesScanner {
       });
       registeredModuleRefs = registeredModuleRefs.concat(moduleRefs);
     }
-    if (!moduleInstance) {
-      return registeredModuleRefs;
-    }
+    const moduleRefs = moduleInstance
+      ? [moduleInstance].concat(registeredModuleRefs)
+      : registeredModuleRefs;
 
-    if (lazy) {
-      this.container.bindGlobalsToImports(moduleInstance);
+    // Bound once the whole lazy load is scanned (as `scan()` does), since a
+    // global module imported later in the load isn't registered yet when the
+    // modules scanned before it are reached
+    if (lazy && scope.length === 0) {
+      moduleRefs.forEach(moduleRef =>
+        this.container.bindGlobalsToImports(moduleRef),
+      );
     }
-    return [moduleInstance].concat(registeredModuleRefs);
+    return moduleRefs;
   }
 
   public async insertModule(

@@ -90,6 +90,48 @@ describe('LazyModuleLoader', () => {
       });
     });
 
+    describe('when a global module is imported after the module that uses it', () => {
+      @Injectable()
+      class GlobalService {}
+
+      @Global()
+      @Module({ providers: [GlobalService], exports: [GlobalService] })
+      class GlobalModule {}
+
+      @Injectable()
+      class FeatureService {
+        constructor(readonly globalService: GlobalService) {}
+      }
+
+      @Module({ providers: [FeatureService], exports: [FeatureService] })
+      class FeatureModule {}
+
+      it('should resolve the global provider for a sibling scanned before it', async () => {
+        @Module({ imports: [FeatureModule, GlobalModule] })
+        class LazyRootModule {}
+
+        const moduleRef = await lazyModuleLoader.load(() => LazyRootModule);
+        const featureService = moduleRef.get(FeatureService, {
+          strict: false,
+        });
+        expect(featureService.globalService).toBeInstanceOf(GlobalService);
+      });
+
+      it('should resolve the global provider when it is imported by a later sibling', async () => {
+        @Module({ imports: [GlobalModule] })
+        class SharedModule {}
+
+        @Module({ imports: [FeatureModule, SharedModule] })
+        class LazyRootModule {}
+
+        const moduleRef = await lazyModuleLoader.load(() => LazyRootModule);
+        const featureService = moduleRef.get(FeatureService, {
+          strict: false,
+        });
+        expect(featureService.globalService).toBeInstanceOf(GlobalService);
+      });
+    });
+
     describe('when logger option is false', () => {
       @Module({})
       class ModuleWithLogA {}
