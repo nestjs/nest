@@ -6,6 +6,11 @@ export type ContextType = 'http' | 'ws' | 'rpc';
  * different adapters. The accessors then default to `any`, and callers can
  * supply explicit type arguments for each adapter.
  *
+ * After opting in, assignments such as `req.user = user` require the registered
+ * request type to declare `user`. Generic overrides, such as Passport's
+ * `getRequest<T = any>(context): T`, must forward their explicit type argument
+ * to `context.switchToHttp().getRequest<T>()` instead of relying on the default.
+ *
  * @example
  * ```ts
  * import type { NodeRequest, NodeResponse } from '@nestjs/platform-node';
