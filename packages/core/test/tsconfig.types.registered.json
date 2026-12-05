@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.types.json",
+  "include": ["../../common/test/interfaces/arguments-host.registered.types.ts"]
+}
