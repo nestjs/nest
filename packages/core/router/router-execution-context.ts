@@ -42,6 +42,7 @@ import {
 import { ContextUtils } from '../helpers/context-utils.js';
 import { destroyUnsentBody } from '../helpers/destroy-unsent-body.js';
 import { ExecutionContextHost } from '../helpers/execution-context-host.js';
+import { isThenable } from '../helpers/is-thenable.js';
 import {
   HandleResponseFn,
   HandlerMetadata,
@@ -108,11 +109,6 @@ class RouteHandlerObservableNotifier implements HandlerObservableNotifier {
     this.listener = undefined;
   }
 }
-
-const isThenable = (value: unknown): value is PromiseLike<unknown> =>
-  value !== null &&
-  (typeof value === 'object' || typeof value === 'function') &&
-  typeof (value as PromiseLike<unknown>).then === 'function';
 
 export class RouterExecutionContext {
   private readonly handlerMetadataStorage = new HandlerMetadataStorage();
