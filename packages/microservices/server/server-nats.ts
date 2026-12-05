@@ -116,11 +116,9 @@ export class ServerNats<
     }
     const graceful = this.getOptionsProp(this.options, 'gracefulShutdown');
     if (graceful) {
-      this.subscriptions.forEach(sub => sub.unsubscribe());
-      this.subscriptions = [];
-      await this.waitForHandlersInFlight(
-        this.getOptionsProp(this.options, 'gracePeriod'),
-      );
+      const gracePeriod = this.getOptionsProp(this.options, 'gracePeriod');
+      await this.stopReceivingMessages(gracePeriod);
+      await this.waitForHandlersInFlight(gracePeriod);
     }
     // Reset first, so that the status updates do not take this close for a
     // connection that gave up
@@ -132,6 +130,33 @@ export class ServerNats<
     } finally {
       this.statusEventEmitter.removeAllListeners();
     }
+  }
+
+  // Draining, unlike unsubscribing, still delivers the messages the server
+  // routed to a subscription before it processed the unsubscription. It ends
+  // with a round trip to the server, which a client that is reconnecting may
+  // not complete, so it is not waited for longer than the grace period.
+  private async stopReceivingMessages(gracePeriod?: number) {
+    const subscriptions = this.subscriptions;
+    this.subscriptions = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, this.normalizeGracePeriod(gracePeriod));
+    });
+    await Promise.race([
+      Promise.all(
+        subscriptions.map(async sub => {
+          try {
+            await sub.drain();
+          } catch {
+            // A subscription of a closed connection cannot be drained, and
+            // receives nothing either way.
+          }
+        }),
+      ),
+      timeout,
+    ]);
+    clearTimeout(timer);
   }
 
   public async createNatsClient(): Promise<Client> {

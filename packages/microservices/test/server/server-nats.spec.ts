@@ -100,10 +100,13 @@ describe('ServerNats', () => {
     });
 
     describe('when "gracefulShutdown" is true', () => {
-      let subscriptions: Array<{ unsubscribe: ReturnType<typeof vi.fn> }>;
+      let subscriptions: Array<{ drain: ReturnType<typeof vi.fn> }>;
       beforeEach(() => {
         natsClient.close.mockClear();
-        subscriptions = [{ unsubscribe: vi.fn() }, { unsubscribe: vi.fn() }];
+        subscriptions = [
+          { drain: vi.fn().mockResolvedValue(undefined) },
+          { drain: vi.fn().mockResolvedValue(undefined) },
+        ];
         untypedServer.subscriptions = subscriptions;
         untypedServer.options.gracefulShutdown = true;
       });
@@ -111,27 +114,57 @@ describe('ServerNats', () => {
         vi.useRealTimers();
       });
 
-      it('should unsubscribe all subscriptions', async () => {
+      it('should drain all subscriptions', async () => {
         await server.close();
         for (const subscription of subscriptions) {
-          expect(subscription.unsubscribe).toHaveBeenCalledOnce();
+          expect(subscription.drain).toHaveBeenCalledOnce();
         }
         expect(untypedServer.subscriptions).toEqual([]);
       });
 
-      it('should unsubscribe, wait for the handlers in flight, then close the connection', async () => {
+      it('should drain, wait for the handlers in flight, then close the connection', async () => {
+        let drained = false;
+        subscriptions[1].drain.mockImplementation(async () => {
+          await Promise.resolve();
+          drained = true;
+        });
         const waitSpy = vi
           .spyOn(untypedServer, 'waitForHandlersInFlight')
-          .mockResolvedValue(undefined);
+          .mockImplementation(async () => {
+            expect(drained).toBe(true);
+          });
 
         await server.close();
 
-        const [unsubscribed] =
-          subscriptions[1].unsubscribe.mock.invocationCallOrder;
         const [waited] = waitSpy.mock.invocationCallOrder;
         const [closed] = natsClient.close.mock.invocationCallOrder;
-        expect(unsubscribed).toBeLessThan(waited);
+        expect(waitSpy).toHaveBeenCalledOnce();
         expect(waited).toBeLessThan(closed);
+      });
+
+      it('should close the connection when a subscription cannot be drained', async () => {
+        subscriptions[0].drain.mockRejectedValue(
+          new Error('subscription is already closed'),
+        );
+
+        await server.close();
+
+        expect(subscriptions[1].drain).toHaveBeenCalledOnce();
+        expect(natsClient.close).toHaveBeenCalledOnce();
+      });
+
+      it('should not wait for a drain longer than "gracePeriod"', async () => {
+        vi.useFakeTimers();
+        untypedServer.options.gracePeriod = 500;
+        subscriptions[0].drain.mockReturnValue(new Promise(() => {}));
+
+        const closing = server.close();
+        await vi.advanceTimersByTimeAsync(499);
+        expect(natsClient.close).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await closing;
+        expect(natsClient.close).toHaveBeenCalledOnce();
       });
 
       it('should wait for "gracePeriod" at most', async () => {
@@ -211,16 +244,17 @@ describe('ServerNats', () => {
 
     describe('when "gracefulShutdown" is false', () => {
       const subscriptions = [
-        { unsubscribe: vi.fn() },
-        { unsubscribe: vi.fn() },
+        { unsubscribe: vi.fn(), drain: vi.fn() },
+        { unsubscribe: vi.fn(), drain: vi.fn() },
       ];
       beforeEach(() => {
         untypedServer.subscriptions = subscriptions;
         untypedServer.options.gracefulShutdown = false;
       });
-      it('should not unsubscribe all subscriptions', async () => {
+      it('should neither drain nor unsubscribe the subscriptions', async () => {
         await server.close();
         for (const subscription of subscriptions) {
+          expect(subscription.drain).not.toHaveBeenCalled();
           expect(subscription.unsubscribe).not.toHaveBeenCalled();
         }
       });
