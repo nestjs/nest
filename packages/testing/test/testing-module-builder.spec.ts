@@ -373,6 +373,35 @@ describe('TestingModuleBuilder', () => {
       expect(first).not.toBe(second);
     });
 
+    it('should support overriding a request-scoped provider with useFactory', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class OriginalService {}
+
+      @Injectable()
+      class Consumer {
+        constructor(@Inject('SERVICE') readonly service: unknown) {}
+      }
+
+      @ModuleDecorator({
+        providers: [
+          { provide: 'SERVICE', useClass: OriginalService },
+          Consumer,
+        ],
+      })
+      class TestModule {}
+
+      const mock = { mocked: true };
+      const module = await Test.createTestingModule({
+        imports: [TestModule],
+      })
+        .overrideProvider('SERVICE')
+        .useFactory({ factory: () => mock })
+        .compile();
+
+      expect(module.get('SERVICE')).toBe(mock);
+      expect(module.get(Consumer).service).toBe(mock);
+    });
+
     it('should support overriding a value provider with useClass', async () => {
       @ModuleDecorator({
         providers: [{ provide: 'SERVICE', useValue: 'real-service' }],
