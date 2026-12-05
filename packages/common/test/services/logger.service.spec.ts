@@ -2126,6 +2126,28 @@ describe('Logger', () => {
         expect(output).not.toContain('Bearer abc');
       });
 
+      it('should mask the properties under symbol keys', () => {
+        const logger = new ConsoleLogger({
+          colors: false,
+          redact: ['authorization'],
+        });
+        // As an Axios error holds the Node.js request with its headers
+        const error = Object.assign(new Error('Request failed'), {
+          request: {
+            [Symbol('kOutHeaders')]: {
+              authorization: ['Authorization', 'Bearer abc'],
+            },
+          },
+        });
+
+        logger.error(error);
+
+        const output = processStderrWriteSpy.mock.calls[0][0];
+        expect(output).toContain('Request failed');
+        expect(output).toContain("authorization: '[REDACTED]'");
+        expect(output).not.toContain('Bearer abc');
+      });
+
       it('should mask the entries of headers, search params and form data', () => {
         const logger = new ConsoleLogger({
           colors: false,
