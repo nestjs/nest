@@ -30,8 +30,6 @@ export const RMQ_WILDCARD_ALL = '#';
 export const RMQ_MAX_SHORT_STRING_LENGTH = 255;
 
 export const ECONNREFUSED = 'ECONNREFUSED';
-export const CONN_ERR = 'CONN_ERR';
-export const EADDRINUSE = 'EADDRINUSE';
 export const ENOTFOUND = 'ENOTFOUND';
 
 export const PATTERN_METADATA = 'microservices:pattern';
@@ -41,8 +39,6 @@ export const CLIENT_CONFIGURATION_METADATA = 'microservices:client';
 export const PATTERN_HANDLER_METADATA = 'microservices:handler_type';
 export const CLIENT_METADATA = 'microservices:is_client_instance';
 export const PARAM_ARGS_METADATA = ROUTE_ARGS_METADATA;
-export const REQUEST_PATTERN_METADATA = 'microservices:request_pattern';
-export const REPLY_PATTERN_METADATA = 'microservices:reply_pattern';
 
 export const RMQ_NO_EVENT_HANDLER = (
   text: TemplateStringsArray,

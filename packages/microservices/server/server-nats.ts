@@ -161,7 +161,6 @@ export class ServerNats<
 
   public async handleMessage(channel: string, natsMsg: NatsMsg) {
     const callerSubject = natsMsg.subject;
-    const rawMessage = natsMsg.data;
     const replyTo = natsMsg.reply;
 
     const natsCtx = new NatsContext([callerSubject, natsMsg.headers]);

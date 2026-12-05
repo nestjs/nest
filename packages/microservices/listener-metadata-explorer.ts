@@ -30,11 +30,6 @@ export interface EventOrMessageListenerDefinition {
   extras?: Record<string, any>;
 }
 
-export interface MessageRequestProperties {
-  requestPattern: PatternMetadata;
-  replyPattern: PatternMetadata;
-}
-
 export class ListenerMetadataExplorer {
   constructor(private readonly metadataScanner: MetadataScanner) {}
 

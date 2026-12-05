@@ -110,7 +110,7 @@ export class SocketModule<
     wrapper: InstanceWrapper<Injectable>,
     moduleName: string,
   ) {
-    const { instance, metatype } = wrapper;
+    const { metatype } = wrapper;
     const metadataKeys = Reflect.getMetadataKeys(metatype!);
     if (!metadataKeys.includes(GATEWAY_METADATA)) {
       return;
