@@ -619,6 +619,11 @@ export class InstanceWrapper<T = any> {
     } else if (isFactoryProvider(provider)) {
       this.metatype = provider.useFactory;
       this.inject = provider.inject || [];
+      this.scope = provider.scope ?? Scope.DEFAULT;
+      this.durable = provider.durable;
+      if (this.scope === Scope.TRANSIENT && !this.transientMap) {
+        this.transientMap = new Map();
+      }
       this.resetStaticInstance();
     }
     this.isAlias = false;
