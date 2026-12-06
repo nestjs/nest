@@ -2148,6 +2148,21 @@ describe('Logger', () => {
         expect(output).not.toContain('Bearer abc');
       });
 
+      it('should mask the values under symbol keys of arrays', () => {
+        const logger = new ConsoleLogger({
+          colors: false,
+          redact: ['password'],
+        });
+        const entries: any[] = [{ password: 'a' }];
+        entries[Symbol('meta')] = { password: 'secret' };
+
+        logger.log(entries);
+
+        const output = processStdoutWriteSpy.mock.calls[0][0];
+        expect(output).toContain("password: '[REDACTED]'");
+        expect(output).not.toContain('secret');
+      });
+
       it('should mask the entries of headers, search params and form data', () => {
         const logger = new ConsoleLogger({
           colors: false,

@@ -160,12 +160,22 @@ export function createRedactor(
 
     const redactArray = (array: unknown[]) => {
       let copy: unknown[] | undefined;
-      for (const index of Object.keys(array)) {
-        const item = array[index as unknown as number];
-        const redacted = visit(item);
+      const keysToVisit: (string | symbol)[] = Object.keys(array);
+      // Printed by util.inspect(), like the symbol keys of objects
+      // (#18853), so their values are traversed as well.
+      for (const symbol of Object.getOwnPropertySymbols(array)) {
+        if (Object.prototype.propertyIsEnumerable.call(array, symbol)) {
+          keysToVisit.push(symbol);
+        }
+      }
+      for (const key of keysToVisit) {
+        const item = (array as Record<string | symbol, unknown>)[key];
+        // A symbol key never matches, only its value is traversed.
+        const redacted =
+          typeof key === 'symbol' ? visitProperty(key, item) : visit(item);
         if (!Object.is(redacted, item)) {
           copy ??= Object.assign(new Array(array.length), array);
-          copy[index as unknown as number] = redacted;
+          (copy as Record<string | symbol, unknown>)[key] = redacted;
         }
       }
       return copy ?? array;

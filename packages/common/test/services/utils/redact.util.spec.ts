@@ -447,6 +447,42 @@ describe('createRedactor', () => {
     });
   });
 
+  describe('symbol keys on arrays', () => {
+    it('should redact the values of enumerable symbol keys', () => {
+      const meta = Symbol('meta');
+      const value: any[] = [{ password: 'a' }];
+      value[meta] = { password: 'secret' };
+
+      const redacted: any = redact(['password'], value);
+
+      expect(redacted[0]).toEqual({ password: '[REDACTED]' });
+      expect(redacted[meta]).toEqual({ password: '[REDACTED]' });
+      // The input is never mutated.
+      expect(value[meta]).toEqual({ password: 'secret' });
+    });
+
+    it('should not match a symbol key by its description', () => {
+      const value: any[] = [1];
+      value[Symbol('password')] = 'kept';
+
+      expect(redact(['password'], value)).toBe(value);
+    });
+
+    it('should not traverse non-enumerable symbol keys', () => {
+      const hidden = Symbol('hidden');
+      const value: any[] = [1];
+      Object.defineProperty(value, hidden, {
+        value: { password: 'secret' },
+        enumerable: false,
+      });
+
+      const redacted: any = redact(['password'], value);
+
+      expect(redacted).toBe(value);
+      expect(redacted[hidden]).toEqual({ password: 'secret' });
+    });
+  });
+
   describe('circular structures', () => {
     it('should redact them without throwing', () => {
       const value: any = { password: 'a', child: { password: 'b' } };
