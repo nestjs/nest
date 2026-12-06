@@ -1533,16 +1533,31 @@ describe('ServerRMQ', () => {
       server['channel'] = channel;
     });
 
-    it('should publish message to indicated queue', () => {
+    it('should publish message to indicated queue', async () => {
       const message = { test: true };
       const replyTo = 'test';
       const correlationId = '0';
 
-      server.sendMessage(message, replyTo, correlationId, context);
+      await server.sendMessage(message, replyTo, correlationId, context);
       expect(channel.sendToQueue).toHaveBeenCalledWith(
         replyTo,
         Buffer.from(JSON.stringify(message)),
         { correlationId },
+      );
+    });
+    it('should publish what an async serializer resolves to', async () => {
+      const asyncServer = new ServerRMQ({
+        serializer: {
+          serialize: async () => ({ async: true, options: { priority: 5 } }),
+        },
+      });
+      asyncServer['channel'] = channel;
+      await asyncServer.sendMessage({ test: true }, 'test', '0', context);
+
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test',
+        Buffer.from(JSON.stringify({ async: true })),
+        { priority: 5, correlationId: '0' },
       );
     });
     it('should reject if the reply cannot be published', async () => {
@@ -1571,10 +1586,10 @@ describe('ServerRMQ', () => {
         expect(channel.sendToQueue).not.toHaveBeenCalled();
         expect(loggerErrorSpy).toHaveBeenCalledTimes(2);
       });
-      it('should publish values of up to 255 bytes', () => {
+      it('should publish values of up to 255 bytes', async () => {
         const longest = 'a'.repeat(255);
 
-        server.sendMessage({ test: true }, longest, longest, context);
+        await server.sendMessage({ test: true }, longest, longest, context);
 
         expect(channel.sendToQueue).toHaveBeenCalledWith(
           longest,
@@ -1582,8 +1597,8 @@ describe('ServerRMQ', () => {
           { correlationId: longest },
         );
       });
-      it('should publish a reply without "replyTo" as before', () => {
-        server.sendMessage({ test: true }, undefined, '0', context);
+      it('should publish a reply without "replyTo" as before', async () => {
+        await server.sendMessage({ test: true }, undefined, '0', context);
 
         expect(channel.sendToQueue).toHaveBeenCalledWith(
           undefined,
@@ -1596,13 +1611,13 @@ describe('ServerRMQ', () => {
       const replyTo = 'test';
       const correlationId = '0';
 
-      it('should publish the record data as "response" with the record options', () => {
+      it('should publish the record data as "response" with the record options', async () => {
         const options = { priority: 5, headers: { key: 'value' } };
         const record = new RmqRecordBuilder({ value: 'test' })
           .setOptions(options)
           .build();
 
-        server.sendMessage(
+        await server.sendMessage(
           { response: record, isDisposed: true },
           replyTo,
           correlationId,
@@ -1638,13 +1653,13 @@ describe('ServerRMQ', () => {
           { ...options, correlationId },
         );
       });
-      it('should keep the correlation id of the request when the options set another one', () => {
+      it('should keep the correlation id of the request when the options set another one', async () => {
         const options = { priority: 5, correlationId: 'other' };
         const record = new RmqRecordBuilder({ value: 'test' })
           .setOptions(options)
           .build();
 
-        server.sendMessage(
+        await server.sendMessage(
           { response: record },
           replyTo,
           correlationId,

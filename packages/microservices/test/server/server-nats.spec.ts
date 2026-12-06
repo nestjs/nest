@@ -783,7 +783,7 @@ describe('ServerNats', () => {
         'function',
       );
     });
-    it(`should call "respond" when reply topic provided`, () => {
+    it(`should call "respond" when reply topic provided`, async () => {
       const replyTo = 'test';
       const natsMsg = {
         data: new Uint8Array(),
@@ -795,11 +795,33 @@ describe('ServerNats', () => {
       const publisher = server.getPublisher(natsMsg, id, context);
 
       const response = 'test';
-      publisher({ response, isDisposed: true });
+      await publisher({ response, isDisposed: true });
       expect(natsMsg.respond).toHaveBeenCalledWith(
         JSON.stringify({ response, isDisposed: true, id }),
         { headers: undefined },
       );
+    });
+    it('should respond with what an async serializer resolves to', async () => {
+      const data = new Uint8Array([1]);
+      const asyncServer = new ServerNats({
+        serializer: { serialize: async () => ({ data }) },
+      });
+      const natsMsg = {
+        data: new Uint8Array(),
+        subject: '',
+        sid: +id,
+        respond: vi.fn(),
+        reply: 'test',
+      } as NatsMsg;
+      await asyncServer.getPublisher(
+        natsMsg,
+        id,
+        context,
+      )({ response: 'test' });
+
+      expect(natsMsg.respond).toHaveBeenCalledWith(data, {
+        headers: undefined,
+      });
     });
     describe('when the response is a record', () => {
       const payload = JSON.stringify({
@@ -823,7 +845,7 @@ describe('ServerNats', () => {
         return options.headers;
       }
 
-      it(`should respond with the record data as "response" and the record headers`, () => {
+      it(`should respond with the record data as "response" and the record headers`, async () => {
         const natsMsg = {
           data: new Uint8Array(),
           subject: '',
@@ -837,7 +859,7 @@ describe('ServerNats', () => {
           .setHeaders(headers)
           .build();
 
-        publisher({ response: record, isDisposed: true });
+        await publisher({ response: record, isDisposed: true });
 
         const sent = replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>);
         expect(() => sent.encode()).not.toThrow();
@@ -868,7 +890,7 @@ describe('ServerNats', () => {
         expect(sent.get('key')).toBe('value');
         expect(() => sent.encode()).not.toThrow();
       });
-      it('should encode an empty plain header object', () => {
+      it('should encode an empty plain header object', async () => {
         const natsMsg = {
           data: new Uint8Array(),
           subject: '',
@@ -881,13 +903,13 @@ describe('ServerNats', () => {
           .setHeaders({})
           .build();
 
-        publisher({ response: record, isDisposed: true });
+        await publisher({ response: record, isDisposed: true });
 
         const sent = replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>);
         expect(sent.keys()).toEqual([]);
         expect(() => sent.encode()).not.toThrow();
       });
-      it('should pass a MsgHdrs through, repeated values included', () => {
+      it('should pass a MsgHdrs through, repeated values included', async () => {
         const natsMsg = {
           data: new Uint8Array(),
           subject: '',
@@ -903,13 +925,13 @@ describe('ServerNats', () => {
           .setHeaders(headers)
           .build();
 
-        publisher({ response: record, isDisposed: true });
+        await publisher({ response: record, isDisposed: true });
 
         const sent = replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>);
         expect(sent).toBe(headers);
         expect(sent.values('x-tag')).toEqual(['a', 'b']);
       });
-      it('should pass an object that already has encode() through', () => {
+      it('should pass an object that already has encode() through', async () => {
         const natsMsg = {
           data: new Uint8Array(),
           subject: '',
@@ -923,13 +945,13 @@ describe('ServerNats', () => {
           .setHeaders(headers)
           .build();
 
-        publisher({ response: record, isDisposed: true });
+        await publisher({ response: record, isDisposed: true });
 
         expect(replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>)).toBe(
           headers,
         );
       });
-      it('should not publish a plain header whose value is not a string', () => {
+      it('should not publish a plain header whose value is not a string', async () => {
         const natsMsg = {
           data: new Uint8Array(),
           subject: '',
@@ -942,9 +964,9 @@ describe('ServerNats', () => {
           .setHeaders({ 'x-n': 1 })
           .build();
 
-        expect(() =>
+        await expect(
           publisher({ response: record, isDisposed: true }),
-        ).toThrow();
+        ).rejects.toThrow();
         expect(natsMsg.respond).not.toHaveBeenCalled();
       });
     });

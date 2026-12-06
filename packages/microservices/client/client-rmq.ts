@@ -39,6 +39,7 @@ import {
 import { RmqRecord } from '../record-builders/index.js';
 import { RmqRecordSerializer } from '../serializers/rmq-record.serializer.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
+import { sendWhenSerialized } from '../utils/serialize.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
 import {
@@ -605,11 +606,6 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       Object.assign(message, { id: correlationId });
       // The metadata travels as headers, not in the payload
       const { metadata, ...outgoingMessage } = message;
-      const serializedPacket: ReadPacket & Partial<RmqRecord> =
-        this.serializer.serialize(outgoingMessage);
-
-      const options = serializedPacket.options;
-      delete serializedPacket.options;
 
       this.responseEmitter.on(correlationId, listener);
       this.routingMap.set(correlationId, callback);
@@ -618,43 +614,57 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
         this.responseEmitter.removeListener(correlationId, listener);
       };
 
-      const content = Buffer.from(JSON.stringify(serializedPacket));
-      const sendOptions = {
-        replyTo: this.replyQueue,
-        persistent: this.getOptionsProp(
-          this.options,
-          'persistent',
-          RMQ_DEFAULT_PERSISTENT,
-        ),
-        ...options,
-        headers: this.mergeHeaders(options?.headers, metadata),
-        correlationId,
+      const send = (serializedPacket: ReadPacket & Partial<RmqRecord>) => {
+        const options = serializedPacket.options;
+        delete serializedPacket.options;
+
+        const content = Buffer.from(JSON.stringify(serializedPacket));
+        const sendOptions = {
+          replyTo: this.replyQueue,
+          persistent: this.getOptionsProp(
+            this.options,
+            'persistent',
+            RMQ_DEFAULT_PERSISTENT,
+          ),
+          ...options,
+          headers: this.mergeHeaders(options?.headers, metadata),
+          correlationId,
+        };
+
+        if (this.options.wildcards || this.options.exchangeType === 'fanout') {
+          const stringifiedPattern = this.normalizePattern(message.pattern);
+
+          // The exchange is the same as the queue when wildcards are enabled
+          // and the exchange is not explicitly set
+          const exchange = this.getOptionsProp(
+            this.options,
+            'exchange',
+            this.queue,
+          );
+          this.assertShortStrings(sendOptions, stringifiedPattern);
+
+          this.channel!.publish(
+            exchange,
+            stringifiedPattern,
+            content,
+            sendOptions,
+          ).catch(err => callback({ err }));
+        } else {
+          this.assertShortStrings(sendOptions);
+          this.channel!.sendToQueue(this.queue, content, sendOptions).catch(
+            err => callback({ err }),
+          );
+        }
       };
-
-      if (this.options.wildcards || this.options.exchangeType === 'fanout') {
-        const stringifiedPattern = this.normalizePattern(message.pattern);
-
-        // The exchange is the same as the queue when wildcards are enabled
-        // and the exchange is not explicitly set
-        const exchange = this.getOptionsProp(
-          this.options,
-          'exchange',
-          this.queue,
-        );
-        this.assertShortStrings(sendOptions, stringifiedPattern);
-
-        this.channel!.publish(
-          exchange,
-          stringifiedPattern,
-          content,
-          sendOptions,
-        ).catch(err => callback({ err }));
-      } else {
-        this.assertShortStrings(sendOptions);
-        this.channel!.sendToQueue(this.queue, content, sendOptions).catch(err =>
-          callback({ err }),
-        );
-      }
+      sendWhenSerialized(
+        this.serializer.serialize(outgoingMessage),
+        send,
+        () => this.routingMap.has(correlationId),
+        err => {
+          cleanup();
+          callback({ err });
+        },
+      );
       return cleanup;
     } catch (err) {
       cleanup();
@@ -663,10 +673,10 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
     }
   }
 
-  protected dispatchEvent(packet: ReadPacket): Promise<any> {
+  protected async dispatchEvent(packet: ReadPacket): Promise<any> {
     const { metadata, ...outgoingPacket } = packet;
     const serializedPacket: ReadPacket & Partial<RmqRecord> =
-      this.serializer.serialize(outgoingPacket);
+      await this.serializer.serialize(outgoingPacket);
 
     const options = serializedPacket.options;
     delete serializedPacket.options;

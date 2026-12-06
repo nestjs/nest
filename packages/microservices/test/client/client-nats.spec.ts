@@ -57,6 +57,34 @@ describe('ClientNats', () => {
       connectSpy.mockRestore();
       createClient.mockRestore();
     });
+    describe('when the serializer returns a promise', () => {
+      it('should publish what it resolves to', async () => {
+        const data = new Uint8Array([1]);
+        untypedClient.serializer = { serialize: async () => ({ data }) };
+        client['publish'](msg, () => {});
+
+        await vi.waitFor(() =>
+          expect(publishSpy).toHaveBeenCalledWith(
+            pattern,
+            data,
+            expect.objectContaining({ reply: expect.any(String) }),
+          ),
+        );
+      });
+      it('should fail the request and unsubscribe when it rejects', async () => {
+        const error = new Error('Cannot serialize');
+        untypedClient.serializer = { serialize: () => Promise.reject(error) };
+        const callback = vi.fn();
+        client['publish'](msg, callback);
+
+        await vi.waitFor(() =>
+          expect(callback).toHaveBeenCalledWith({ err: error }),
+        );
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(unsubscribeSpy).toHaveBeenCalled();
+        expect(untypedClient.routingMap.size).toBe(0);
+      });
+    });
     it('should publish stringified message to pattern name', () => {
       client['publish'](msg, () => {});
       expect(publishSpy.mock.calls[0][0]).toEqual(pattern);

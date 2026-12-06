@@ -111,6 +111,53 @@ describe('ClientRedis', () => {
         expect.any(Function),
       );
     });
+    describe('when the serializer returns a promise', () => {
+      let serializer: unknown;
+      beforeEach(() => {
+        serializer = untypedClient.serializer;
+      });
+      afterEach(() => {
+        untypedClient.serializer = serializer;
+      });
+
+      it('should publish what it resolves to', async () => {
+        untypedClient.serializer = {
+          serialize: async (packet: object) => ({ ...packet, async: true }),
+        };
+        client['publish'](msg, () => {});
+
+        await vi.waitFor(() =>
+          expect(publishSpy).toHaveBeenCalledWith(
+            pattern,
+            expect.stringContaining('"async":true'),
+            expect.any(Function),
+          ),
+        );
+      });
+      it('should fail the request when it rejects', async () => {
+        const error = new Error('Cannot serialize');
+        untypedClient.serializer = { serialize: () => Promise.reject(error) };
+        const callback = vi.fn();
+        client['publish'](msg, callback);
+
+        await vi.waitFor(() =>
+          expect(callback).toHaveBeenCalledWith({ err: error }),
+        );
+        expect(publishSpy).not.toHaveBeenCalled();
+      });
+      it('should not publish a request torn down meanwhile', async () => {
+        let resolve!: (value: unknown) => void;
+        untypedClient.serializer = {
+          serialize: () => new Promise(done => (resolve = done)),
+        };
+        const dispose = client['publish'](msg, () => {});
+        dispose();
+        resolve(msg);
+        await new Promise(done => setImmediate(done));
+
+        expect(publishSpy).not.toHaveBeenCalled();
+      });
+    });
     it('should not keep a count for the reply channels no request waits on', () => {
       client['subscriptionsCount'].clear();
       // Patterns may be built from request data, e.g. one per device
@@ -1452,6 +1499,24 @@ describe('ClientRedis', () => {
       await client['dispatchEvent'](msg);
 
       expect(publishStub).toHaveBeenCalled();
+    });
+    it('should publish what an async serializer resolves to', async () => {
+      const serializer = untypedClient.serializer;
+      untypedClient.serializer = {
+        serialize: async (packet: object) => ({ ...packet, async: true }),
+      };
+      publishStub.mockImplementation((a, b, c) => c());
+      try {
+        await client['dispatchEvent'](msg);
+      } finally {
+        untypedClient.serializer = serializer;
+      }
+
+      expect(publishStub).toHaveBeenCalledWith(
+        msg.pattern,
+        JSON.stringify({ ...msg, async: true }),
+        expect.any(Function),
+      );
     });
     it('should throw error', async () => {
       publishStub.mockImplementation((a, b, c) => c(new Error()));

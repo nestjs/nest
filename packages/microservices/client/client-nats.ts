@@ -21,6 +21,7 @@ import {
 import { NatsRecord } from '../record-builders/index.js';
 import { NatsRecordSerializer } from '../serializers/nats-record.serializer.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
+import { sendWhenSerialized } from '../utils/serialize.utils.js';
 import { ClientProxy } from './client-proxy.js';
 
 let natsPackage = {} as any;
@@ -324,9 +325,6 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
       const channel = this.normalizePattern(partialPacket.pattern);
       // The metadata travels as headers, not in the payload
       const { metadata, ...outgoingPacket } = packet;
-      const serializedPacket: NatsRecord = this.serializer.serialize(
-        outgoingPacket,
-      ) as NatsRecord;
       // A reply is accepted on its inbox even without an id, and createInbox()
       // names the inbox after a counter that grows by a constant step, so the
       // name gets random bits too. They stay in the same token, so that
@@ -352,12 +350,19 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
         subscription.unsubscribe();
       };
 
-      const headers = this.mergeHeaders(serializedPacket.headers, metadata);
-      this.natsClient!.publish(channel, serializedPacket.data, {
-        reply: inbox,
-        headers,
-      });
-
+      sendWhenSerialized<NatsRecord>(
+        this.serializer.serialize(outgoingPacket),
+        serializedPacket =>
+          this.natsClient!.publish(channel, serializedPacket.data, {
+            reply: inbox,
+            headers: this.mergeHeaders(serializedPacket.headers, metadata),
+          }),
+        () => this.routingMap.has(packet.id),
+        err => {
+          cleanup();
+          callback({ err });
+        },
+      );
       return cleanup;
     } catch (err) {
       cleanup();

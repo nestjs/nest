@@ -17,6 +17,7 @@ import {
   WritePacket,
 } from '../interfaces/index.js';
 import { TcpClientOptions } from '../interfaces/client-metadata.interface.js';
+import { sendWhenSerialized } from '../utils/serialize.utils.js';
 import { ClientProxy } from './client-proxy.js';
 
 /**
@@ -288,13 +289,18 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
     let cleanup = () => {};
     try {
       const packet = this.assignPacketId(partialPacket);
-      const serializedPacket = this.serializer.serialize(packet);
-
       this.routingMap.set(packet.id, callback);
       cleanup = () => this.routingMap.delete(packet.id);
 
-      this.socket!.sendMessage(serializedPacket);
-
+      sendWhenSerialized(
+        this.serializer.serialize(packet),
+        serializedPacket => this.socket!.sendMessage(serializedPacket),
+        () => this.routingMap.has(packet.id),
+        err => {
+          cleanup();
+          callback({ err });
+        },
+      );
       return cleanup;
     } catch (err) {
       cleanup();
@@ -305,7 +311,7 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
 
   protected async dispatchEvent(packet: ReadPacket): Promise<any> {
     const pattern = this.normalizePattern(packet.pattern);
-    const serializedPacket = this.serializer.serialize({
+    const serializedPacket = await this.serializer.serialize({
       ...packet,
       pattern,
     });

@@ -1008,18 +1008,30 @@ describe('ServerMqtt', () => {
         server.getPublisher(pub, new MqttContext([longestTopic, {}]), id),
       ).not.toThrow();
     });
-    it(`should call "publish" with expected arguments`, () => {
+    it('should publish what an async serializer resolves to', async () => {
+      const asyncServer = new ServerMqtt({
+        serializer: { serialize: async () => 'serialized' },
+      });
+      await asyncServer.getPublisher(pub, context, id)({ response: 'test' });
+
+      expect(publisherSpy).toHaveBeenCalledWith(
+        `${pattern}/reply`,
+        'serialized',
+        {},
+      );
+    });
+    it(`should call "publish" with expected arguments`, async () => {
       const response = 'test';
-      publisher({ response, isDisposed: true });
+      await publisher({ response, isDisposed: true });
       expect(publisherSpy).toHaveBeenCalledWith(
         `${pattern}/reply`,
         JSON.stringify({ response, isDisposed: true, id }),
         {},
       );
     });
-    it(`should publish a plain object that looks like a record as is, with empty options`, () => {
+    it(`should publish a plain object that looks like a record as is, with empty options`, async () => {
       const response = { data: 'x', options: { qos: 1 } };
-      publisher({ response, isDisposed: true });
+      await publisher({ response, isDisposed: true });
       expect(publisherSpy).toHaveBeenCalledWith(
         `${pattern}/reply`,
         JSON.stringify({ response, isDisposed: true, id }),
@@ -1034,14 +1046,14 @@ describe('ServerMqtt', () => {
         properties: { userProperties: { key: 'value' } },
       };
 
-      it(`should publish the record data as "response" with the record options`, () => {
+      it(`should publish the record data as "response" with the record options`, async () => {
         const record = new MqttRecordBuilder({ value: 'test' })
           .setQoS(options.qos)
           .setRetain(options.retain)
           .setProperties(options.properties)
           .build();
 
-        publisher({ response: record, isDisposed: true });
+        await publisher({ response: record, isDisposed: true });
 
         expect(publisherSpy).toHaveBeenCalledWith(
           `${pattern}/reply`,
@@ -1073,14 +1085,14 @@ describe('ServerMqtt', () => {
           options,
         );
       });
-      it(`should not change the record`, () => {
+      it(`should not change the record`, async () => {
         const record = new MqttRecordBuilder({ value: 'test' })
           .setQoS(options.qos)
           .setRetain(options.retain)
           .setProperties(options.properties)
           .build();
 
-        publisher({ response: record });
+        await publisher({ response: record });
 
         expect(record.data).toEqual({ value: 'test' });
         expect(record.options).toEqual(options);

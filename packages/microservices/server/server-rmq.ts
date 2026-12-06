@@ -645,7 +645,7 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     }
   }
 
-  public sendMessage<T = any>(
+  public async sendMessage<T = any>(
     message: T,
     replyTo: any,
     correlationId: string,
@@ -660,9 +660,9 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       this.logger.error(
         `Dropped a reply whose "replyTo" or "correlationId" is longer than ${RMQ_MAX_SHORT_STRING_LENGTH} bytes.`,
       );
-      return Promise.resolve();
+      return;
     }
-    const outgoingResponse = this.serializer.serialize(
+    const outgoingResponse = await this.serializer.serialize(
       message as unknown as OutgoingResponse,
     );
     const options = outgoingResponse.options;

@@ -266,7 +266,9 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
         status,
         err: NO_MESSAGE_HANDLER,
       });
-      return socket.sendMessage(noHandlerPacket);
+      return Promise.resolve(noHandlerPacket).then(serializedPacket =>
+        socket.sendMessage(serializedPacket),
+      );
     }
     this.warnIfEventHandlerReplies(handler, pattern);
     return this.handleRequest(
@@ -277,9 +279,9 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
           tcpContext,
           socket,
         ),
-      data => {
+      async data => {
         Object.assign(data, { id: (packet as IncomingRequest).id });
-        const outgoingResponse = this.serializer.serialize(
+        const outgoingResponse = await this.serializer.serialize(
           data as WritePacket & PacketId,
         );
 

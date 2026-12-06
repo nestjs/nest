@@ -812,6 +812,34 @@ describe('ClientRMQ', function () {
       connectSpy.mockRestore();
     });
 
+    describe('when the serializer returns a promise', () => {
+      it('should send what it resolves to, with its options', async () => {
+        untypedClient.serializer = {
+          serialize: async () => ({ async: true, options: { priority: 5 } }),
+        };
+        client['publish'](msg, () => {});
+
+        await vi.waitFor(() =>
+          expect(sendToQueueStub).toHaveBeenCalledWith(
+            client['queue'],
+            Buffer.from(JSON.stringify({ async: true })),
+            expect.objectContaining({ priority: 5 }),
+          ),
+        );
+      });
+      it('should fail the request when it rejects', async () => {
+        const error = new Error('Cannot serialize');
+        untypedClient.serializer = { serialize: () => Promise.reject(error) };
+        const callback = vi.fn();
+        client['publish'](msg, callback);
+
+        await vi.waitFor(() =>
+          expect(callback).toHaveBeenCalledWith({ err: error }),
+        );
+        expect(sendToQueueStub).not.toHaveBeenCalled();
+        expect(untypedClient.routingMap.size).toBe(0);
+      });
+    });
     it('should send message to a proper queue', () => {
       client['publish'](msg, () => {
         expect(sendToQueueStub).toHaveBeenCalled();
@@ -1497,6 +1525,15 @@ describe('ClientRMQ', function () {
       await client['dispatchEvent'](msg);
 
       expect(sendToQueueStub).toHaveBeenCalled();
+    });
+    it('should publish what an async serializer resolves to', async () => {
+      untypedClient.serializer = { serialize: async () => ({ async: true }) };
+      sendToQueueStub.mockImplementation((a, b, c, d) => d());
+      await client['dispatchEvent'](msg);
+
+      expect(sendToQueueStub.mock.calls[0][1]).toEqual(
+        Buffer.from(JSON.stringify({ async: true })),
+      );
     });
     it('should publish packet to exchange when exchangeType is fanout', async () => {
       untypedClient['options']['exchangeType'] = 'fanout';

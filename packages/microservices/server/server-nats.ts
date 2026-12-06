@@ -298,10 +298,10 @@ export class ServerNats<
 
   public getPublisher(natsMsg: NatsMsg, id: string, ctx: NatsContext) {
     if (natsMsg.reply) {
-      return (response: any) => {
+      return async (response: any) => {
         Object.assign(response, { id });
         const outgoingResponse: NatsRecord =
-          this.serializer.serialize(response);
+          await this.serializer.serialize(response);
 
         return natsMsg.respond(outgoingResponse.data, {
           headers: this.toMsgHdrs(outgoingResponse.headers),

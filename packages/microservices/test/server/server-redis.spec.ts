@@ -898,9 +898,25 @@ describe('ServerRedis', () => {
         'function',
       );
     });
-    it(`should call "publish" with expected arguments`, () => {
+    it('should publish what an async serializer resolves to', async () => {
+      const asyncServer = new ServerRedis({
+        serializer: { serialize: async () => ({ async: true }) },
+      });
+      await asyncServer.getPublisher(
+        pub,
+        pattern,
+        id,
+        context,
+      )({ response: 'test' });
+
+      expect(publisherSpy).toHaveBeenCalledWith(
+        `${pattern}.reply`,
+        JSON.stringify({ async: true }),
+      );
+    });
+    it(`should call "publish" with expected arguments`, async () => {
       const respond = 'test';
-      publisher({ respond, id });
+      await publisher({ respond, id });
       expect(publisherSpy).toHaveBeenCalledWith(
         `${pattern}.reply`,
         JSON.stringify({ respond, id }),

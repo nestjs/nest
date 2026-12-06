@@ -10,6 +10,7 @@ import {
   RedisOptions,
   WritePacket,
 } from '../interfaces/index.js';
+import { sendWhenSerialized } from '../utils/serialize.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
 import { isNumber, isString, loadPackage } from '@nestjs/common/internal';
@@ -403,7 +404,6 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     try {
       const packet = this.assignPacketId(partialPacket);
       const pattern = this.normalizePattern(partialPacket.pattern);
-      const serializedPacket = this.serializer.serialize(packet);
       const responseChannel = this.getReplyPattern(pattern);
 
       // Counted right away rather than once published, as in ClientMqtt: a
@@ -432,24 +432,32 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
           return;
         }
 
+        const failRequest = (err: unknown) => {
+          undoBookkeeping();
+          callback({ err });
+        };
         try {
-          this.pubClient.publish(
-            this.getRequestPattern(pattern),
-            JSON.stringify(serializedPacket),
-            err => {
-              if (err && isCounted) {
-                undoBookkeeping();
-                callback({ err });
-              }
-            },
+          sendWhenSerialized(
+            this.serializer.serialize(packet),
+            serializedPacket =>
+              this.pubClient.publish(
+                this.getRequestPattern(pattern),
+                JSON.stringify(serializedPacket),
+                err => {
+                  if (err && isCounted) {
+                    failRequest(err);
+                  }
+                },
+              ),
+            () => isCounted,
+            failRequest,
           );
         } catch (err) {
           // The broker can acknowledge the subscription later, so this runs
           // outside the outer catch and has to undo its own work. Only the
           // bookkeeping though, as in #17822: the next request on this
           // pattern subscribes again.
-          undoBookkeeping();
-          callback({ err });
+          failRequest(err);
         }
       };
 
@@ -502,9 +510,9 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     }
   }
 
-  protected dispatchEvent(packet: ReadPacket): Promise<any> {
+  protected async dispatchEvent(packet: ReadPacket): Promise<any> {
     const pattern = this.normalizePattern(packet.pattern);
-    const serializedPacket = this.serializer.serialize(packet);
+    const serializedPacket = await this.serializer.serialize(packet);
 
     return new Promise<void>((resolve, reject) =>
       this.pubClient.publish(pattern, JSON.stringify(serializedPacket), err =>

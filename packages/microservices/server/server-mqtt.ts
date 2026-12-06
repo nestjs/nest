@@ -279,7 +279,7 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     // Checked before the handler runs, as none of its replies could be sent
     this.assertTopicLength(this.getReplyPattern(context.getTopic()));
 
-    return (response: any) => {
+    return async (response: any) => {
       Object.assign(response, { id });
 
       const options =
@@ -288,7 +288,7 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
           : {};
 
       const outgoingResponse: string | Buffer =
-        this.serializer.serialize(response);
+        await this.serializer.serialize(response);
 
       return client.publish(
         this.getReplyPattern(context.getTopic()),

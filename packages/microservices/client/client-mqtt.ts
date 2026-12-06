@@ -28,6 +28,7 @@ import {
 } from '../record-builders/mqtt.record-builder.js';
 import { MqttRecordSerializer } from '../serializers/mqtt-record.serializer.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
+import { sendWhenSerialized } from '../utils/serialize.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
 import {
@@ -440,6 +441,10 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
           return;
         }
 
+        const failRequest = (err: unknown) => {
+          undoBookkeeping();
+          callback({ err });
+        };
         try {
           const options =
             isObject(packet?.data) && packet.data instanceof MqttRecord
@@ -447,27 +452,29 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
               : undefined;
           // The metadata travels as user properties, not in the payload
           const { metadata, ...outgoingPacket } = packet;
-          const serializedPacket: string | Buffer =
-            this.serializer.serialize(outgoingPacket);
 
-          this.mqttClient!.publish(
-            this.getRequestPattern(pattern),
-            serializedPacket,
-            this.mergePacketOptions(options, metadata),
-            (err?: Error) => {
-              if (err && isCounted) {
-                undoBookkeeping();
-                callback({ err });
-              }
-            },
+          sendWhenSerialized<string | Buffer>(
+            this.serializer.serialize(outgoingPacket),
+            serializedPacket =>
+              this.mqttClient!.publish(
+                this.getRequestPattern(pattern),
+                serializedPacket,
+                this.mergePacketOptions(options, metadata),
+                (err?: Error) => {
+                  if (err && isCounted) {
+                    failRequest(err);
+                  }
+                },
+              ),
+            () => isCounted,
+            failRequest,
           );
         } catch (err) {
           // The broker can acknowledge the subscription later, so this runs
           // outside the outer catch and has to undo its own work. Only the
           // bookkeeping though, as in #17822: the next request on this
           // pattern reuses the subscription.
-          undoBookkeeping();
-          callback({ err });
+          failRequest(err);
         }
       };
 
@@ -508,7 +515,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
     }
   }
 
-  protected dispatchEvent(packet: ReadPacket): Promise<any> {
+  protected async dispatchEvent(packet: ReadPacket): Promise<any> {
     const pattern = this.normalizePattern(packet.pattern);
     this.assertTopicName(pattern);
     this.assertTopicLength(pattern);
@@ -519,7 +526,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
     const { metadata, ...outgoingPacket } = packet;
     const serializedPacket: string | Buffer =
-      this.serializer.serialize(outgoingPacket);
+      await this.serializer.serialize(outgoingPacket);
     return new Promise<void>((resolve, reject) =>
       this.mqttClient!.publish(
         pattern,

@@ -317,9 +317,9 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
   }
 
   public getPublisher(pub: Redis, pattern: any, id: string, ctx: RedisContext) {
-    return (response: any) => {
+    return async (response: any) => {
       Object.assign(response, { id });
-      const outgoingResponse = this.serializer.serialize(response);
+      const outgoingResponse = await this.serializer.serialize(response);
 
       return pub.publish(
         this.getReplyPattern(pattern),

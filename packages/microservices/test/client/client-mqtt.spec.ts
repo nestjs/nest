@@ -71,6 +71,33 @@ describe('ClientMqtt', () => {
       client['publish'](msg, () => {});
       expect(subscribeSpy.mock.calls[0][0]).toEqual(`${pattern}/reply`);
     });
+    describe('when the serializer returns a promise', () => {
+      it('should publish what it resolves to', async () => {
+        untypedClient.serializer = { serialize: async () => 'serialized' };
+        client['publish'](msg, () => {});
+
+        await vi.waitFor(() =>
+          expect(publishSpy).toHaveBeenCalledWith(
+            pattern,
+            'serialized',
+            undefined,
+            expect.any(Function),
+          ),
+        );
+      });
+      it('should fail the request when it rejects', async () => {
+        const error = new Error('Cannot serialize');
+        untypedClient.serializer = { serialize: () => Promise.reject(error) };
+        const callback = vi.fn();
+        client['publish'](msg, callback);
+
+        await vi.waitFor(() =>
+          expect(callback).toHaveBeenCalledWith({ err: error }),
+        );
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(untypedClient.routingMap.size).toBe(0);
+      });
+    });
     it('should publish stringified message to request pattern name', async () => {
       client['publish'](msg, () => {});
       expect(publishSpy.mock.calls[0][0]).toEqual(pattern);
@@ -1256,6 +1283,18 @@ describe('ClientMqtt', () => {
 
       expect(publishStub).toHaveBeenCalled();
     });
+    it('should publish what an async serializer resolves to', async () => {
+      untypedClient.serializer = { serialize: async () => 'serialized' };
+      publishStub.mockImplementation((a, b, c, d) => d());
+      await client['dispatchEvent'](msg);
+
+      expect(publishStub).toHaveBeenCalledWith(
+        msg.pattern,
+        'serialized',
+        undefined,
+        expect.any(Function),
+      );
+    });
     it('should throw error', async () => {
       publishStub.mockImplementation((a, b, c, d) => d(new Error()));
       client['dispatchEvent'](msg).catch(err =>
@@ -1264,19 +1303,19 @@ describe('ClientMqtt', () => {
     });
     it.each(['devices/+/status', 'devices/#', 'devices/\u0000'])(
       'should not publish an event on %j',
-      pattern => {
-        expect(() =>
+      async pattern => {
+        await expect(
           client['dispatchEvent']({ pattern, data: 'data' }),
-        ).toThrow(InvalidMqttTopicNameException);
+        ).rejects.toThrow(InvalidMqttTopicNameException);
         expect(publishStub).not.toHaveBeenCalled();
       },
     );
-    it('should not publish an event whose topic exceeds the maximum topic length', () => {
+    it('should not publish an event whose topic exceeds the maximum topic length', async () => {
       const pattern = 'a'.repeat(MQTT_MAX_TOPIC_LENGTH + 1);
 
-      expect(() => client['dispatchEvent']({ pattern, data: 'data' })).toThrow(
-        MaxMqttTopicLengthExceededException,
-      );
+      await expect(
+        client['dispatchEvent']({ pattern, data: 'data' }),
+      ).rejects.toThrow(MaxMqttTopicLengthExceededException);
       expect(publishStub).not.toHaveBeenCalled();
     });
     describe('headers', () => {
