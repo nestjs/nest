@@ -66,6 +66,7 @@
 | CT-001 | 官方文档明确行为 + 用户决定暂缓；[Observing routes in production](./1_Overview/1_Controller/17.Observing%20routes%20in%20production.md) | `NestFactory.create()` 的 `instrument` 选项、`@nestjs/observe` SDK 与 `instrument.instanceDecorator` 生命周期接入。 | 学习版无 `instrument`、无 observe 依赖；文档记录用户决定暂缓 SDK 与核心 hook，待 Injector/生命周期（[17.Observing routes in production.md](./1_Overview/1_Controller/17.Observing%20routes%20in%20production.md#L11-L18)）。 | **暂缓**：按用户决定保留。 |
 | CT-002 | 用户决定暂缓；[Route conflicts](./1_Overview/1_Controller/6.Route%20conflicts%20and%20resolution%20order.md) | 路由冲突边界矩阵：非重叠路径、HTTP 方法、host 与所有 wildcard 语法的组合不做穷举。 | 文档第 44 行记录：该矩阵不属于当前学习主线，暂缓验证。 | **暂缓**：按用户决定保留。 |
 | CT-003 | 官方文档明确行为 + 用户决定暂缓；[Request payloads](./1_Overview/1_Controller/14.Request%20payloads.md) | `ValidationPipe` 的 whitelist / 剥离 DTO 未声明属性。 | 文档第 22 行：用户决定留待后续学习 ValidationPipe 时处理。 | **后续主题处理**：ValidationPipe 主题。 |
+| PI-001 | 官方文档明确行为；[Built-in pipes](./1_Overview/6_Pipes/2.Built-in%20pipes.md) | 官方内置 `ValidationPipe`、`ParseIntPipe`、`ParseFloatPipe`、`ParseBoolPipe`、`ParseArrayPipe`、`ParseUUIDPipe`、`ParseEnumPipe`、`DefaultValuePipe`、`ParseFilePipe`、`ParseDatePipe`；学习版已有 `StandardSchemaValidationPipe`。 | [pipes/index.ts](../@nest/common/pipes/index.ts) 只导出 `StandardSchemaValidationPipe`；其余内置管道均无实现，参数级管道的执行骨架位于 [router-explorer.ts](../@nest/core/router/router-explorer.ts#L319-L327)。 | **待覆盖**：先实现并验证 `ParseIntPipe`，其余按 Binding pipes / Custom pipes / ValidationPipe 主题逐项补。 |
 
 ## 已记录差异（不计入未完成清单）
 
