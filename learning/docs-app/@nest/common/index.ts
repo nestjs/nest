@@ -23,6 +23,9 @@ export type {
   NestMiddleware,
   NestModule,
   MiddlewareRouteInfo,
+  ArgumentMetadata,
+  ArgumentMetadataType,
+  PipeTransform,
 } from './interfaces/index.js';
 export { BadRequestException } from './exceptions/bad-request.exception.js';
 export { HttpException } from './exceptions/http.exception.js';

@@ -16,7 +16,7 @@ import {
 import { RequestMethod } from '../../common/enums/request-method.enum.js';
 import { RouterResponseController } from './router-response-controller.js';
 import { ExecutionContextHost } from '../helpers/execution-context-host.js';
-import { Logger, type ExceptionFilter } from '../../common/index.js';
+import { Logger, type ArgumentMetadata, type ExceptionFilter, type PipeTransform } from '../../common/index.js';
 import { BaseExceptionFilter, type ExceptionFilterAdapter } from '../exceptions/base-exception-filter.js';
 
 interface RouteDefinition {
@@ -45,16 +45,6 @@ interface ParamDecoratorInfo {
     pipes?: unknown[];
     schema?: unknown;
   };
-}
-
-// metadata 携带参数装饰器上的 schema，管道据此决定如何处理参数。
-interface PipeMetadata {
-  schema?: unknown;
-  metatype?: unknown;
-}
-
-interface PipeLike {
-  transform(value: unknown, metadata: PipeMetadata): unknown;
 }
 
 interface ParamResolverContext {
@@ -318,11 +308,14 @@ export class RouterExplorer {
             // 按声明顺序依次执行参数上的管道，每个管道的返回值交给下一个。
             for (const pipe of paramInfo.options?.pipes ?? []) {
               // 管道可以是类（需要实例化）或已经创建好的实例。
-              const instance = typeof pipe === 'function' ? new (pipe as new () => PipeLike)() : (pipe as PipeLike);
-              // 参数类型元数据与装饰器配置的 schema 一起交给管道。
+              const instance =
+                typeof pipe === 'function' ? new (pipe as new () => PipeTransform)() : (pipe as PipeTransform);
+              // 完整参数元数据：来源类型、装饰器名称、运行时类型与 schema。
               value = await instance.transform(value, {
-                schema: paramInfo.options?.schema,
+                type: getArgumentType(paramInfo.decorator),
+                data: paramInfo.options?.name,
                 metatype: parameterTypes[Number(paramIndex)],
+                schema: paramInfo.options?.schema,
               });
             }
 
@@ -400,6 +393,19 @@ export class RouterExplorer {
     }
 
     return undefined;
+  }
+}
+
+function getArgumentType(decorator: string): ArgumentMetadata['type'] {
+  switch (decorator) {
+    case 'Param':
+      return 'param';
+    case 'Query':
+      return 'query';
+    case 'Body':
+      return 'body';
+    default:
+      return 'custom';
   }
 }
 
