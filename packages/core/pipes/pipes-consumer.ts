@@ -1,11 +1,7 @@
+import { isThenable } from '../helpers/is-thenable.js';
 import { ParamsTokenFactory } from './params-token-factory.js';
 import type { RouteParamtypes } from '@nestjs/common/internal';
 import type { ArgumentMetadata, PipeTransform } from '@nestjs/common';
-
-const isThenable = (value: unknown): value is PromiseLike<unknown> =>
-  value !== null &&
-  (typeof value === 'object' || typeof value === 'function') &&
-  typeof (value as PromiseLike<unknown>).then === 'function';
 
 export class PipesConsumer {
   private readonly paramsTokenFactory = new ParamsTokenFactory();

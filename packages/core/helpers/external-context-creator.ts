@@ -26,6 +26,7 @@ import { getClassRef } from './class-ref-registry.js';
 import { ContextUtils, ParamProperties } from './context-utils.js';
 import { ExternalErrorProxy } from './external-proxy.js';
 import { HandlerMetadataStorage } from './handler-metadata-storage.js';
+import { isThenable } from './is-thenable.js';
 import { ExternalHandlerMetadata } from './interfaces/external-handler-metadata.interface.js';
 import { ParamsMetadata } from './interfaces/params-metadata.interface.js';
 
@@ -38,11 +39,6 @@ export interface ExternalContextOptions {
   interceptors?: boolean;
   filters?: boolean;
 }
-
-const isThenable = (value: unknown): value is PromiseLike<unknown> =>
-  value !== null &&
-  (typeof value === 'object' || typeof value === 'function') &&
-  typeof (value as PromiseLike<unknown>).then === 'function';
 
 export class ExternalContextCreator {
   private readonly contextUtils = new ContextUtils();
