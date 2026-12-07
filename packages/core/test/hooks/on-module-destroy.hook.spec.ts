@@ -42,6 +42,17 @@ describe('OnModuleDestroy', () => {
       expect(hookSpy).toHaveBeenCalled();
     });
 
+    it('should call "onModuleDestroy" once for an instance given to several providers', async () => {
+      moduleRef.addProvider({
+        provide: 'SAMPLE_PROVIDER_ALIAS',
+        useValue: sampleProvider,
+      });
+      const hookSpy = vi.spyOn(sampleProvider, 'onModuleDestroy');
+      await callModuleDestroyHook(moduleRef);
+
+      expect(hookSpy).toHaveBeenCalledTimes(1);
+    });
+
     it('should not throw when a provider onModuleDestroy rejects', async () => {
       class RejectingProvider implements OnModuleDestroy {
         async onModuleDestroy() {
