@@ -1,3 +1,6 @@
+import { ClientRequest } from 'node:http';
+import { Socket } from 'node:net';
+import { Duplex } from 'node:stream';
 import { stripVTControlCharacters } from 'node:util';
 import {
   ConsoleLogger,
@@ -2145,6 +2148,40 @@ describe('Logger', () => {
         const output = processStderrWriteSpy.mock.calls[0][0];
         expect(output).toContain('Request failed');
         expect(output).toContain("authorization: '[REDACTED]'");
+        expect(output).not.toContain('Bearer abc');
+      });
+
+      it('should mask the headers in the head of a request it prints', async () => {
+        const logger = new ConsoleLogger({
+          colors: false,
+          redact: ['authorization'],
+        });
+        // As an Axios error holds the Node.js request, whose "_header" is
+        // the head it sent
+        const request = new ClientRequest({
+          host: 'localhost',
+          headers: { Authorization: 'Bearer abc' },
+          createConnection: () =>
+            // Takes what the request writes and never answers
+            new Duplex({
+              read() {},
+              write: (_chunk, _encoding, callback) => callback(),
+            }) as unknown as Socket,
+        });
+        request.on('error', () => {});
+        // Once written to the socket, the head is only kept in "_header"
+        await new Promise(resolve => request.end(resolve));
+        const error = Object.assign(new Error('Request failed'), { request });
+
+        try {
+          logger.error(error);
+        } finally {
+          request.destroy();
+        }
+
+        const output = processStderrWriteSpy.mock.calls[0][0];
+        expect(output).toContain('Request failed');
+        expect(output).toContain('Authorization: [REDACTED]');
         expect(output).not.toContain('Bearer abc');
       });
 

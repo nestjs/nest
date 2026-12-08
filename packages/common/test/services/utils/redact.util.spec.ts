@@ -1,3 +1,6 @@
+import { ClientRequest, IncomingMessage, ServerResponse } from 'http';
+import { Socket } from 'net';
+import { Duplex } from 'stream';
 import { createRedactor } from '../../../services/utils/redact.util.js';
 
 describe('createRedactor', () => {
@@ -444,6 +447,114 @@ describe('createRedactor', () => {
       });
 
       expect(redact(['password'], value)).toBe(value);
+    });
+  });
+
+  describe('raw headers of http messages', () => {
+    const createIncomingMessage = (rawHeaders: string[]) => {
+      const message = new IncomingMessage(new Socket());
+      message.rawHeaders = rawHeaders;
+      return message;
+    };
+
+    it('should redact the headers in the head of an outgoing request', () => {
+      const request = new ClientRequest({
+        host: 'localhost',
+        path: '/?authorization=kept',
+        headers: { Authorization: 'Bearer abc', Accept: '*/*' },
+        createConnection: () =>
+          // Takes what the request writes and never answers
+          new Duplex({
+            read() {},
+            write: (_chunk, _encoding, callback) => callback(),
+          }) as unknown as Socket,
+      });
+      request.on('error', () => {});
+      request.end();
+
+      try {
+        const redacted = redact(['authorization'], {
+          request,
+        }) as { request: ClientRequest & { _header: string } };
+
+        expect(redacted.request).toBeInstanceOf(ClientRequest);
+        expect(redacted.request._header).toBe(
+          'GET /?authorization=kept HTTP/1.1\r\n' +
+            'Authorization: [REDACTED]\r\n' +
+            'Accept: */*\r\n' +
+            'Host: localhost:80\r\n' +
+            'Connection: close\r\n\r\n',
+        );
+        expect((request as unknown as { _header: string })._header).toContain(
+          'Authorization: Bearer abc',
+        );
+      } finally {
+        request.destroy();
+      }
+    });
+
+    it('should redact the headers in the head of a response', () => {
+      const response = new ServerResponse(new IncomingMessage(new Socket()));
+      response.setHeader('Set-Cookie', ['a=1', 'b=2']);
+      response.writeHead(200);
+
+      const redacted = redact(['set-cookie'], response) as {
+        _header: string;
+      };
+
+      expect(redacted._header).toMatch(
+        /^HTTP\/1\.1 200 OK\r\nSet-Cookie: \[REDACTED\]\r\nSet-Cookie: \[REDACTED\]\r\n/,
+      );
+    });
+
+    it('should redact the values of the raw headers and trailers of an incoming message', () => {
+      const message = createIncomingMessage([
+        'Authorization',
+        'Bearer abc',
+        'Host',
+        'localhost',
+      ]);
+      message.rawTrailers = ['X-Token', 'abc'];
+
+      const redacted = redact(
+        ['authorization', 'x-token'],
+        message,
+      ) as IncomingMessage;
+
+      expect(redacted).toBeInstanceOf(IncomingMessage);
+      expect(redacted.rawHeaders).toEqual([
+        'Authorization',
+        '[REDACTED]',
+        'Host',
+        'localhost',
+      ]);
+      expect(redacted.rawTrailers).toEqual(['X-Token', '[REDACTED]']);
+      expect(message.rawHeaders[1]).toBe('Bearer abc');
+    });
+
+    it('should match dotted paths through the key holding them', () => {
+      const message = createIncomingMessage(['Authorization', 'Bearer abc']);
+
+      expect(
+        (redact(['rawHeaders.authorization'], message) as IncomingMessage)
+          .rawHeaders,
+      ).toEqual(['Authorization', '[REDACTED]']);
+      expect(redact(['other.authorization'], message)).toBe(message);
+    });
+
+    it('should return the message as it is when no header matches', () => {
+      const message = createIncomingMessage(['Host', 'localhost']);
+
+      expect(redact(['authorization'], message)).toBe(message);
+    });
+
+    it('should leave the same keys of other objects as they are', () => {
+      const value = {
+        _header: 'GET / HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n',
+        rawHeaders: ['Authorization', 'Bearer abc'],
+      };
+
+      expect(redact(['authorization'], value)).toBe(value);
     });
   });
 

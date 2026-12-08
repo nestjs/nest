@@ -1,3 +1,5 @@
+import { IncomingMessage, OutgoingMessage } from 'http';
+
 export const DEFAULT_REDACT_CENSOR = '[REDACTED]';
 
 const CIRCULAR = '[Circular]';
@@ -23,7 +25,8 @@ export type Redactor = (value: unknown) => unknown;
  * Plain objects, arrays, class instances, errors (including `cause`,
  * `AggregateError#errors` and the `error` and `suppressed` of a
  * `SuppressedError`), `Map`s, `Set`s, `Headers`, `URLSearchParams`,
- * `FormData` and `URL`s (their username, password and search params) are
+ * `FormData`, `URL`s (their username, password and search params) and the
+ * raw headers of Node.js HTTP messages (see `getRawHeaderKeys()`) are
  * traversed.
  * Only the objects on the way to a redacted property are copied; the rest is
  * returned as is, and the input is never mutated. A circular reference is
@@ -117,6 +120,56 @@ export function createRedactor(
       return redacted;
     };
 
+    // The headers in the raw headers of an HTTP message (see
+    // `getRawHeaderKeys()`) are matched as the properties of an object under
+    // `key` would be.
+    const visitRawHeaders = (key: string, rawHeaders: string | string[]) => {
+      const normalizedKey = key.toLowerCase();
+      if (isRedacted(normalizedKey)) {
+        return censor;
+      }
+      path.push(parentSegments.has(normalizedKey) ? normalizedKey : '');
+      const redacted =
+        typeof rawHeaders === 'string'
+          ? redactHead(rawHeaders)
+          : redactHeaderPairs(rawHeaders);
+      path.pop();
+      return redacted;
+    };
+
+    // "GET / HTTP/1.1\r\nAuthorization: Bearer abc\r\n...". The first line
+    // is the request or status line.
+    const redactHead = (head: string) => {
+      const lines = head.split('\r\n');
+      let changed = false;
+      for (let i = 1; i < lines.length; i++) {
+        const colon = lines[i].indexOf(':');
+        if (
+          colon > 0 &&
+          isRedacted(lines[i].slice(0, colon).trim().toLowerCase())
+        ) {
+          lines[i] = `${lines[i].slice(0, colon)}: ${censor}`;
+          changed = true;
+        }
+      }
+      return changed ? lines.join('\r\n') : head;
+    };
+
+    // ["Authorization", "Bearer abc", "Host", "localhost", ...]
+    const redactHeaderPairs = (pairs: string[]) => {
+      let copy: string[] | undefined;
+      for (let i = 0; i + 1 < pairs.length; i += 2) {
+        if (
+          typeof pairs[i] === 'string' &&
+          isRedacted(pairs[i].toLowerCase())
+        ) {
+          copy ??= [...pairs];
+          copy[i + 1] = censor;
+        }
+      }
+      return copy ?? pairs;
+    };
+
     const visit = (current: unknown): unknown => {
       if (typeof current !== 'object' || current === null) {
         return current;
@@ -151,7 +204,7 @@ export function createRedactor(
       } else if (getEntryListType(current)) {
         redacted = redactEntryList(current as EntryList);
       } else {
-        redacted = redactObject(current);
+        redacted = redactObject(current, getRawHeaderKeys(current));
       }
       ancestors.pop();
       results.set(current, redacted);
@@ -248,7 +301,8 @@ export function createRedactor(
       return copy;
     };
 
-    const redactObject = (object: object) => {
+    // `rawHeaderKeys`: see `getRawHeaderKeys()`
+    const redactObject = (object: object, rawHeaderKeys?: string[]) => {
       const source = object as Record<string | symbol, unknown>;
       const keysToVisit: (string | symbol)[] = Object.keys(source);
       if (object instanceof Error) {
@@ -271,7 +325,11 @@ export function createRedactor(
       let changes: Map<string | symbol, unknown> | undefined;
       for (const key of keysToVisit) {
         const original = source[key];
-        const redacted = visitProperty(key, original);
+        const redacted =
+          rawHeaderKeys?.includes(key as string) &&
+          (typeof original === 'string' || Array.isArray(original))
+            ? visitRawHeaders(key as string, original)
+            : visitProperty(key, original);
         if (!Object.is(redacted, original)) {
           changes ??= new Map();
           changes.set(key, redacted);
@@ -328,6 +386,25 @@ export function createRedactor(
       return censor;
     }
   };
+}
+
+const OUTGOING_RAW_HEADER_KEYS = ['_header'];
+const INCOMING_RAW_HEADER_KEYS = ['rawHeaders', 'rawTrailers'];
+
+/**
+ * The keys under which a Node.js HTTP message holds its headers as they were
+ * sent or received, which `util.inspect()` prints along with the rest of the
+ * message (e.g. the `request` of an Axios error): the head of an outgoing
+ * message (a string), and the names and values of an incoming one (arrays).
+ */
+function getRawHeaderKeys(object: object): string[] | undefined {
+  if (object instanceof OutgoingMessage) {
+    return OUTGOING_RAW_HEADER_KEYS;
+  }
+  if (object instanceof IncomingMessage) {
+    return INCOMING_RAW_HEADER_KEYS;
+  }
+  return undefined;
 }
 
 type EntryList = Headers | URLSearchParams | FormData;
