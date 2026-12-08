@@ -21,6 +21,7 @@ import {
   type NestMiddleware,
   type MiddlewareRouteInfo,
   type MiddlewareConfigProxy,
+  type PipeTransform,
   RequestMethod,
 } from '../common/index.js';
 import {
@@ -306,7 +307,8 @@ export class NestFactory {
     }
 
     const responseController = new RouterResponseController(adapter);
-    const routerExplorer = new RouterExplorer(globalFilters, adapter);
+    const globalPipes: Array<PipeTransform | Function> = [];
+    const routerExplorer = new RouterExplorer(globalFilters, adapter, globalPipes);
     // 冲突告警使用统一 Logger，并标记为应用上下文日志。
     const logger = new Logger(NestApplication.name);
 
@@ -481,7 +483,7 @@ export class NestFactory {
       );
     };
 
-    return new NestApplication(httpServer, registerRoutes, globalFilters, httpAdapterHost);
+    return new NestApplication(httpServer, registerRoutes, globalFilters, httpAdapterHost, globalPipes);
   }
 }
 

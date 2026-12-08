@@ -120,6 +120,7 @@ export class RouterExplorer {
   constructor(
     private readonly globalFilters: Array<ExceptionFilter | Function>,
     private readonly applicationRef: ExceptionFilterAdapter,
+    private readonly globalPipes: Array<PipeTransform | Function> = [],
   ) {}
 
   /** 读取 @Controller() 设置的路径前缀。 */
@@ -311,7 +312,7 @@ export class RouterExplorer {
             let value = resolve({ request, response, next }, paramInfo.options?.name);
 
             // 方法级管道先执行，再执行参数上声明的管道。
-            for (const pipe of [...methodPipes, ...(paramInfo.options?.pipes ?? [])]) {
+            for (const pipe of [...this.globalPipes, ...methodPipes, ...(paramInfo.options?.pipes ?? [])]) {
               // 管道可以是类（需要实例化）或已经创建好的实例。
               const instance =
                 typeof pipe === 'function' ? new (pipe as new () => PipeTransform)() : (pipe as PipeTransform);
