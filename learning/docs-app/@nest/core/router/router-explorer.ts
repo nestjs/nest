@@ -8,6 +8,7 @@ import {
   METHOD_METADATA,
   PATH_METADATA,
   PARAM_DECORATORS_METADATA,
+  PIPES_METADATA,
   HTTP_CODE_METADATA,
   HOST_METADATA,
   HEADERS_METADATA,
@@ -296,6 +297,10 @@ export class RouterExplorer {
           const paramDecorators = (Reflect.getOwnMetadata(PARAM_DECORATORS_METADATA, route.target, route.methodName) ||
             {}) as Record<number, ParamDecoratorInfo>;
           const args: any[] = [];
+          // 方法级 @UsePipes() 的管道，先于参数级管道执行。
+          const methodPipes = (Reflect.getMetadata(PIPES_METADATA, route.callback) ?? []) as Array<
+            PipeTransform | Function
+          >;
 
           for (const [paramIndex, paramInfo] of Object.entries(paramDecorators)) {
             const resolve = PARAM_RESOLVERS[paramInfo.decorator];
@@ -305,8 +310,8 @@ export class RouterExplorer {
 
             let value = resolve({ request, response, next }, paramInfo.options?.name);
 
-            // 按声明顺序依次执行参数上的管道，每个管道的返回值交给下一个。
-            for (const pipe of paramInfo.options?.pipes ?? []) {
+            // 方法级管道先执行，再执行参数上声明的管道。
+            for (const pipe of [...methodPipes, ...(paramInfo.options?.pipes ?? [])]) {
               // 管道可以是类（需要实例化）或已经创建好的实例。
               const instance =
                 typeof pipe === 'function' ? new (pipe as new () => PipeTransform)() : (pipe as PipeTransform);
