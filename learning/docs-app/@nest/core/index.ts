@@ -5,7 +5,7 @@ export { NestFactory } from './nest-factory.js';
 export { NestApplication } from './nest-application.js';
 // Arguments host 的运行时实现，供过滤器取得 request / response。
 export { ExecutionContextHost } from './helpers/execution-context-host.js';
-export { APP_FILTER } from './constants.js';
+export { APP_FILTER, APP_PIPE } from './constants.js';
 // 默认异常处理基类，供自定义过滤器继承并委托父类逻辑。
 export { BaseExceptionFilter } from './exceptions/base-exception-filter.js';
 // 框架级 Provider：保存当前 HTTP 适配器，供 app.get() 取用。
