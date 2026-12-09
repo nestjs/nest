@@ -1242,7 +1242,7 @@ export class ServerGrpc extends Server<never, never> {
     let replayBuffer: ReplaySubject<T> | null = new ReplaySubject<T>();
     let hasDrained = false;
 
-    function drainBuffer(this: DrainableSubject<T>) {
+    function drainBuffer() {
       if (hasDrained || !replayBuffer) {
         return;
       }
