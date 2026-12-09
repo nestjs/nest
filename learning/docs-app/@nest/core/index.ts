@@ -10,3 +10,4 @@ export { APP_FILTER, APP_GUARD, APP_PIPE } from './constants.js';
 export { BaseExceptionFilter } from './exceptions/base-exception-filter.js';
 // 框架级 Provider：保存当前 HTTP 适配器，供 app.get() 取用。
 export { HttpAdapterHost } from './helpers/http-adapter-host.js';
+export { Reflector } from './services/reflector.service.js';
