@@ -103,6 +103,19 @@ export interface StandardSchemaSerializerInterceptorOptions {
    * Can be overridden per-handler via `@SerializeOptions({ validateOptions })`.
    */
   validateOptions?: StandardSchemaV1.Options;
+  /**
+   * Called when the response does not match the schema, instead of throwing.
+   * Whatever it returns is sent as the response; it can also throw its own error.
+   *
+   * @param issues The issues returned by the standard schema validation
+   * @param value The value that failed validation
+   * @param context The execution context, when called from `intercept()`
+   */
+  onIssues?: (
+    issues: readonly StandardSchemaV1.Issue[],
+    value: unknown,
+    context?: ExecutionContext,
+  ) => any;
 }
 
 /**
@@ -114,7 +127,7 @@ export interface StandardSchemaSerializerInterceptorOptions {
  *
  * When a schema is present, the interceptor validates/transforms the response
  * through the schema's `~standard.validate()` method. If validation fails,
- * the issues are thrown as an error.
+ * the issues are thrown as an error, unless an `onIssues` option handles them.
  *
  * @see [Standard Schema](https://github.com/standard-schema/standard-schema)
  *
@@ -149,9 +162,10 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
                     chunk as PlainLiteralObject,
                     schema,
                     validateOptions,
+                    context,
                   ),
                 )
-              : this.serialize(res, schema, validateOptions),
+              : this.serialize(res, schema, validateOptions, context),
         ),
       );
   }
@@ -163,6 +177,7 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     response: PlainLiteralObject | Array<PlainLiteralObject>,
     schema: StandardSchemaV1 | undefined,
     validateOptions?: StandardSchemaV1.Options,
+    context?: ExecutionContext,
   ):
     | PlainLiteralObject
     | Array<PlainLiteralObject>
@@ -179,16 +194,17 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     return Array.isArray(response)
       ? Promise.all(
           response.map(item =>
-            this.transformToPlain(item, schema, validateOptions),
+            this.transformToPlain(item, schema, validateOptions, context),
           ),
         )
-      : this.transformToPlain(response, schema, validateOptions);
+      : this.transformToPlain(response, schema, validateOptions, context);
   }
 
   async transformToPlain(
     plainOrClass: any,
     schema: StandardSchemaV1,
     validateOptions?: StandardSchemaV1.Options,
+    context?: ExecutionContext,
   ): Promise<PlainLiteralObject> {
     if (!plainOrClass) {
       return plainOrClass;
@@ -200,6 +216,13 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     );
 
     if (result.issues) {
+      if (this.defaultOptions.onIssues) {
+        return this.defaultOptions.onIssues(
+          result.issues,
+          plainOrClass,
+          context,
+        );
+      }
       throw new Error(
         `Serialization failed: ${result.issues.map(i => i.message).join(', ')}`,
       );

@@ -376,6 +376,67 @@ describe('StandardSchemaSerializerInterceptor', () => {
       });
     });
 
+    describe('when onIssues is provided', () => {
+      const issues = [{ message: 'field is required' }];
+      const schema = createSchema(() => ({ issues }));
+      const response = { id: 1 };
+
+      beforeEach(() => {
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of(response),
+        );
+      });
+
+      it('should send what the handler returns instead of throwing', async () => {
+        const onIssues = vi.fn().mockReturnValue({ id: 1, fallback: true });
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema,
+          onIssues,
+        });
+
+        const result = await lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        );
+
+        expect(result).toEqual({ id: 1, fallback: true });
+        expect(onIssues).toHaveBeenCalledWith(
+          issues,
+          response,
+          mockExecutionContext,
+        );
+      });
+
+      it('should fail with the error the handler throws', async () => {
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema,
+          onIssues: () => {
+            throw new Error('custom');
+          },
+        });
+
+        await expect(
+          lastValueFrom(
+            interceptor.intercept(mockExecutionContext, mockCallHandler),
+          ),
+        ).rejects.toThrow('custom');
+      });
+
+      it('should not be called when validation passes', async () => {
+        const onIssues = vi.fn();
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: createSchema(value => ({ value })),
+          onIssues,
+        });
+
+        const result = await lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        );
+
+        expect(result).toBe(response);
+        expect(onIssues).not.toHaveBeenCalled();
+      });
+    });
+
     describe('when async schema is used', () => {
       it('should resolve the async validation result', async () => {
         const schema = createSchema(async value => ({
