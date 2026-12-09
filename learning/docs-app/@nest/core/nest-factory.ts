@@ -9,6 +9,7 @@ import { RouterExplorer } from './router/router-explorer.js';
 import { RouterResponseController } from './router/router-response-controller.js';
 import {
   Logger,
+  type CanActivate,
   type ClassProvider,
   type DynamicModule,
   type ExceptionFilter,
@@ -103,6 +104,8 @@ export class NestFactory {
     const globalFilters: Array<ExceptionFilter | Function> = [];
     // APP_PIPE 与 app.useGlobalPipes() 共用的全局管道列表
     const globalPipes: Array<PipeTransform | Function> = [];
+    // app.useGlobalGuards() 注册的全局 Guard 列表
+    const globalGuards: Array<CanActivate | Function> = [];
 
     // 先登记所有 useValue；useClass 需要等依赖解析后再实例化。
     for (const context of moduleContexts) {
@@ -322,7 +325,7 @@ export class NestFactory {
     }
 
     const responseController = new RouterResponseController(adapter);
-    const routerExplorer = new RouterExplorer(globalFilters, adapter, globalPipes);
+    const routerExplorer = new RouterExplorer(globalFilters, adapter, globalPipes, globalGuards);
     // 冲突告警使用统一 Logger，并标记为应用上下文日志。
     const logger = new Logger(NestApplication.name);
 
@@ -497,7 +500,7 @@ export class NestFactory {
       );
     };
 
-    return new NestApplication(httpServer, registerRoutes, globalFilters, httpAdapterHost, globalPipes);
+    return new NestApplication(httpServer, registerRoutes, globalFilters, httpAdapterHost, globalPipes, globalGuards);
   }
 }
 

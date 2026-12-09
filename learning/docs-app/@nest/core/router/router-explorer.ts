@@ -129,6 +129,7 @@ export class RouterExplorer {
     private readonly globalFilters: Array<ExceptionFilter | Function>,
     private readonly applicationRef: ExceptionFilterAdapter,
     private readonly globalPipes: Array<PipeTransform | Function> = [],
+    private readonly globalGuards: Array<CanActivate | Function> = [],
   ) {}
 
   /** 读取 @Controller() 设置的路径前缀。 */
@@ -297,14 +298,14 @@ export class RouterExplorer {
           }
 
           // Guard 在管道之前执行：canActivate 返回 false 时抛 ForbiddenException，交给异常过滤器层。
-          // 与官方一致：Controller 级在前，方法级在后。
+          // 与官方一致：全局 → Controller 级 → 方法级。
           const controllerGuards = (Reflect.getMetadata(GUARDS_METADATA, route.controller.constructor) ?? []) as Array<
             CanActivate | Function
           >;
           const methodGuards = (Reflect.getMetadata(GUARDS_METADATA, route.callback) ?? []) as Array<
             CanActivate | Function
           >;
-          const guards = [...controllerGuards, ...methodGuards];
+          const guards = [...this.globalGuards, ...controllerGuards, ...methodGuards];
           if (guards.length > 0) {
             const guardContext = new ExecutionContextHost(
               [request, response, next],
