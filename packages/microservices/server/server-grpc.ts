@@ -1261,7 +1261,14 @@ export class ServerGrpc extends Server<never, never> {
         get(target, prop, receiver) {
           if (prop === 'asObservable') {
             return () => {
-              const stream = subject.asObservable();
+              // Drain on subscribe: an async handler that awaits the whole
+              // stream would otherwise wait for a completion that only its
+              // own resolved promise can release.
+              const stream = new Observable<T>(subscriber => {
+                const subscription = subject.subscribe(subscriber);
+                drainBuffer();
+                return subscription;
+              });
 
               // "drainBuffer" will be called before the evaluation of the handler
               // but after any enhancers have been applied (e.g., `interceptors`)

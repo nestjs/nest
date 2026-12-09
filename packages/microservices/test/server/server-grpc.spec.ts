@@ -11,6 +11,7 @@ import {
   from,
   lastValueFrom,
   NEVER,
+  Observable,
   of,
   ReplaySubject,
   Subject,
@@ -20,7 +21,11 @@ import {
 import { ignoreElements, map, mergeAll, tap } from 'rxjs/operators';
 import { InvalidGrpcPackageException } from '../../errors/invalid-grpc-package.exception.js';
 import { InvalidProtoDefinitionException } from '../../errors/invalid-proto-definition.exception.js';
-import { GrpcMethodStreamingType, GrpcStatus } from '../../index.js';
+import {
+  GrpcMethodStreamingType,
+  GrpcStatus,
+  GrpcStreamMethod,
+} from '../../index.js';
 import { ServerGrpc } from '../../server/index.js';
 import { isUndefined } from '@nestjs/common/internal';
 import { objectToMap } from './utils/object-to-map.js';
@@ -1303,6 +1308,75 @@ describe('ServerGrpc', () => {
       stream.drainBuffer();
       buffer.complete();
       await tick();
+    });
+  });
+
+  describe('createRequestStreamMethod with an async @GrpcStreamMethod handler', () => {
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+
+    function createCall() {
+      return Object.assign(new EventEmitter(), {
+        request: {},
+        metadata: {},
+        cancelled: false,
+        write: vi.fn(() => true),
+        end: vi.fn(),
+      });
+    }
+
+    async function sendRequests(
+      handler: (stream: Observable<number>) => Promise<unknown>,
+      afterData: () => void = () => {},
+    ) {
+      const call = createCall();
+      const callback = vi.fn();
+      void server.createRequestStreamMethod(handler, false)(
+        call as never,
+        callback,
+      );
+      await tick();
+      call.emit('data', 1);
+      call.emit('data', 2);
+      afterData();
+      call.emit('end');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return callback;
+    }
+
+    it('should answer a handler that awaits the whole request stream', async () => {
+      class Controller {
+        @GrpcStreamMethod('Svc', 'Sum')
+        async sum(messages: Observable<number>) {
+          const all = await lastValueFrom(messages.pipe(toArray()));
+          return { total: all.reduce((a, b) => a + b, 0) };
+        }
+      }
+      const controller = new Controller();
+
+      const callback = await sendRequests(messages => controller.sum(messages));
+
+      expect(callback).toHaveBeenCalledWith(null, { total: 3 });
+    });
+
+    it('should deliver each message once to a handler that subscribes before awaiting', async () => {
+      const seen: number[] = [];
+      let release!: () => void;
+      class Controller {
+        @GrpcStreamMethod('Svc', 'Collect')
+        async collect(messages: Observable<number>) {
+          messages.subscribe(value => seen.push(value));
+          await new Promise<void>(resolve => (release = resolve));
+          return {};
+        }
+      }
+      const controller = new Controller();
+
+      await sendRequests(
+        messages => controller.collect(messages),
+        () => release(),
+      );
+
+      expect(seen).toEqual([1, 2]);
     });
   });
 
