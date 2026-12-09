@@ -1,21 +1,26 @@
 import { type INestApplicationContext, Logger } from '@nestjs/common';
 import { AbstractWsAdapter } from '@nestjs/websockets';
 import * as http from 'http';
-import { createRequire } from 'module';
+import type { Socket } from 'net';
 import type { Duplex } from 'stream';
-import { EMPTY, fromEvent, Observable } from 'rxjs';
-import { catchError, filter, first, share, takeUntil } from 'rxjs/operators';
-import { loadPackageSync, isNil, normalizePath } from '@nestjs/common/internal';
+import { defer, EMPTY, fromEvent, Observable } from 'rxjs';
+import {
+  catchError,
+  filter,
+  finalize,
+  first,
+  share,
+  takeUntil,
+} from 'rxjs/operators';
+import { WebSocketServer } from 'ws';
+import { isFunction, isNil, normalizePath } from '@nestjs/common/internal';
 import {
   CLOSE_EVENT,
   CONNECTION_EVENT,
-  DEFAULT_MAX_CONCURRENT_MESSAGES,
   ERROR_EVENT,
-  mergeMapBounded,
 } from '@nestjs/websockets/internal';
 import type { MessageMappingProperties } from '@nestjs/websockets';
-
-let wsPackage: any = {};
+import { mergeMapBounded } from '../utils/merge-map-bounded.util.js';
 
 enum READY_STATE {
   CONNECTING_STATE = 0,
@@ -33,9 +38,13 @@ type UpgradeListener = (
   socket: Duplex,
   head: Buffer,
 ) => void;
+type UpgradeHook = (...args: any[]) => any;
 type WsData = string | Buffer | ArrayBuffer | Buffer[];
 type WsMessageParser = (data: WsData) => { event: string; data: any } | void;
-type WsAdapterOptions = {
+/**
+ * @publicApi
+ */
+export type WsAdapterOptions = {
   messageParser?: WsMessageParser;
   /**
    * How many messages a client may have handled at the same time. Later ones
@@ -51,12 +60,76 @@ type WsAdapterOptions = {
    * @default 134217728 (128 MB)
    */
   maxSendBufferSize?: number;
+  /**
+   * How many milliseconds an upgrade request for a path that no gateway serves
+   * is left open when another `upgrade` listener on the same server may claim
+   * it. A socket that nothing has been written to by then is closed. Raise it
+   * when another listener answers the handshake late, for example after a slow
+   * authentication, or set it to `0` to leave such sockets to the other
+   * listeners entirely.
+   *
+   * @default 1000
+   */
+  unclaimedUpgradeTimeout?: number;
+  /**
+   * The largest message, in bytes, a client may send. A client that sends a
+   * larger one is disconnected with the close code 1009. The `maxPayload`
+   * option of a gateway takes precedence. Set it to `0` to lift the limit.
+   *
+   * @default 1048576 (1 MB)
+   */
+  maxPayload?: number;
+  /**
+   * When `true`, `close()` stops accepting new connections (an upgrade request
+   * on a server shared with the HTTP adapter gets HTTP 503, a dedicated port
+   * stops listening), ignores new messages from connected clients, waits up to
+   * `gracePeriod` milliseconds for in-flight message handlers and pending
+   * replies to finish, and closes each socket with code 1001 ("Going Away").
+   * Sockets still open once `gracePeriod` has passed are terminated.
+   *
+   * @default false
+   */
+  gracefulShutdown?: boolean;
+  /**
+   * Maximum time in milliseconds to wait for active message handlers, pending
+   * replies, and clean WebSocket close handshakes during graceful shutdown
+   * before forcibly terminating remaining clients.
+   *
+   * @default 10000
+   */
+  gracePeriod?: number;
 };
 
 const UNDERLYING_HTTP_SERVER_PORT = 0;
+// How many messages of a client are handled at the same time. Kept here, like
+// mergeMapBounded(), so that this package still loads with an older
+// `@nestjs/websockets`.
+const DEFAULT_MAX_CONCURRENT_MESSAGES = 1000;
 // Reading from a client stops while more than this is queued for it
 const SEND_BUFFER_HIGH_WATER_MARK = 1024 * 1024;
 const DEFAULT_MAX_SEND_BUFFER_SIZE = 128 * 1024 * 1024;
+const DEFAULT_UNCLAIMED_UPGRADE_TIMEOUT = 1000;
+// How often a client that is not read from is pinged, to find out whether it
+// is still there. One that has left is noticed by the second ping at the
+// latest: the first may still be accepted, and answered with a reset.
+const PAUSED_CLIENT_PING_INTERVAL = 5000;
+// ws takes up to 100 MB by default, and the default parser runs JSON.parse()
+// on the whole message at once, before any guard can run
+const DEFAULT_MAX_PAYLOAD = 1024 * 1024;
+const DEFAULT_GRACE_PERIOD = 10000;
+const MAX_TIMEOUT = 2_147_483_647;
+const WS_GOING_AWAY_CODE = 1001;
+const WS_GOING_AWAY_REASON = 'Going Away';
+
+/**
+ * A limit that is missing, or that is not a number (e.g. NaN from
+ * "Number(process.env.UNSET)"), gets its default: none of the checks on a
+ * limit trips for NaN, so keeping it would turn the limit off. 0 and
+ * Infinity are kept.
+ */
+function resolveLimit(value: number | undefined, defaultValue: number) {
+  return value == null || isNaN(value) ? defaultValue : value;
+}
 
 // Kept out of the class so that an adapter can be compared against it to tell
 // whether the parser in use is still the built-in one.
@@ -93,31 +166,60 @@ export class WsAdapter extends AbstractWsAdapter {
     HttpServerRegistryKey,
     UpgradeListener
   >();
+  // The "host" each port opened here listens on: that of the gateway the port
+  // was opened for, which every other gateway on the port shares
+  private readonly hostsRegistry = new Map<
+    HttpServerRegistryKey,
+    string | undefined
+  >();
   protected messageParser: WsMessageParser = defaultMessageParser;
   protected readonly maxConcurrentMessages: number;
   protected readonly maxSendBufferSize: number;
+  protected readonly unclaimedUpgradeTimeout: number;
+  protected readonly maxPayload: number;
+  protected readonly gracefulShutdown: boolean;
+  protected readonly gracePeriod: number;
+  // How many gateways hold each client back. Gateways that share a server
+  // bind their handlers to the same client, and a single resume() undoes
+  // every pause().
+  private readonly pauseRequests = new WeakMap<object, number>();
+  // Upgrade requests whose "handleProtocols" threw, which ws goes on to
+  // complete anyway
+  private readonly refusedUpgrades = new WeakSet<object>();
+  private readonly closingServers = new WeakSet<object>();
+  private readonly clientClosing = new WeakSet<object>();
+  private readonly clientActiveHandlers = new WeakMap<object, number>();
+  private readonly clientPendingReplies = new WeakMap<object, number>();
+  private readonly clientDrainWaiters = new WeakMap<object, Set<() => void>>();
 
   constructor(
     appOrHttpServer?: INestApplicationContext | object,
     options?: WsAdapterOptions,
   ) {
     super(appOrHttpServer);
-    wsPackage = loadPackageSync('ws', 'WsAdapter', () =>
-      createRequire(import.meta.url)('ws'),
-    );
-    // Normalize CJS/ESM: In CJS, require('ws') returns WebSocket with .Server.
-    // We need .Server for creating WebSocketServer instances.
-    if (!wsPackage.Server) {
-      wsPackage = { ...wsPackage, Server: wsPackage.WebSocketServer };
-    }
 
     if (options?.messageParser) {
       this.messageParser = options.messageParser;
     }
-    this.maxConcurrentMessages =
-      options?.maxConcurrentMessages ?? DEFAULT_MAX_CONCURRENT_MESSAGES;
-    this.maxSendBufferSize =
-      options?.maxSendBufferSize ?? DEFAULT_MAX_SEND_BUFFER_SIZE;
+    this.maxConcurrentMessages = resolveLimit(
+      options?.maxConcurrentMessages,
+      DEFAULT_MAX_CONCURRENT_MESSAGES,
+    );
+    this.maxSendBufferSize = resolveLimit(
+      options?.maxSendBufferSize,
+      DEFAULT_MAX_SEND_BUFFER_SIZE,
+    );
+    this.unclaimedUpgradeTimeout = resolveLimit(
+      options?.unclaimedUpgradeTimeout,
+      DEFAULT_UNCLAIMED_UPGRADE_TIMEOUT,
+    );
+    this.maxPayload = resolveLimit(options?.maxPayload, DEFAULT_MAX_PAYLOAD);
+    this.gracefulShutdown = Boolean(options?.gracefulShutdown);
+    const rawGracePeriod = resolveLimit(
+      options?.gracePeriod,
+      DEFAULT_GRACE_PERIOD,
+    );
+    this.gracePeriod = Math.min(Math.max(0, rawGracePeriod), MAX_TIMEOUT);
   }
 
   public create(
@@ -134,19 +236,20 @@ export class WsAdapter extends AbstractWsAdapter {
       path?: string;
       host?: string;
       backlog?: number;
+      maxPayload?: number;
+      verifyClient?: UpgradeHook;
+      handleProtocols?: UpgradeHook;
     };
-    if (wsOptions?.namespace) {
-      const error = new Error(
-        '"WsAdapter" does not support namespaces. If you need namespaces in your project, consider using the "@nestjs/platform-socket.io" package instead.',
-      );
-      this.logger.error(error);
-      throw error;
-    }
+    // A copy, so the gateway's options are left as they are. ws reads an
+    // undefined (or NaN) "maxPayload" as no limit at all.
+    wsOptions.maxPayload = resolveLimit(wsOptions.maxPayload, this.maxPayload);
+    this.guardUpgradeHooks(wsOptions);
+    this.ensureNoNamespace(wsOptions);
 
     if (port === UNDERLYING_HTTP_SERVER_PORT && this.httpServer) {
       this.ensureHttpServerExists(port, this.httpServer);
       const wsServer = this.bindErrorHandler(
-        new wsPackage.Server({
+        new WebSocketServer({
           noServer: true,
           ...wsOptions,
         }),
@@ -164,12 +267,17 @@ export class WsAdapter extends AbstractWsAdapter {
       // sharing a single HTTP/S server running on different port
       // than a regular HTTP application
       const httpServer = this.ensureHttpServerExists(port);
-      // ws listens with "host" and "backlog" only on a server it creates
-      // itself, and the one below has none (noServer)
-      httpServer?.listen(port, wsOptions.host, wsOptions.backlog);
+      if (httpServer) {
+        // ws listens with "host" and "backlog" only on a server it creates
+        // itself, and the one below has none (noServer)
+        httpServer.listen(port, wsOptions.host, wsOptions.backlog);
+        this.hostsRegistry.set(port, wsOptions.host);
+      } else {
+        this.ensureSameHost(port, path, wsOptions.host);
+      }
 
       const wsServer = this.bindErrorHandler(
-        new wsPackage.Server({
+        new WebSocketServer({
           noServer: true,
           ...wsOptions,
         }),
@@ -178,13 +286,143 @@ export class WsAdapter extends AbstractWsAdapter {
       return wsServer;
     }
     const wsServer = this.bindErrorHandler(
-      new wsPackage.Server({
+      new WebSocketServer({
         port,
         path,
         ...wsOptions,
       }),
     );
     return wsServer;
+  }
+
+  /**
+   * Creates the server of a gateway without a port in an application without
+   * an HTTP server, such as a standalone microservice. It does not listen,
+   * so no client ever connects to it.
+   */
+  public createWithoutListener(
+    options?: Record<string, any> & {
+      namespace?: string;
+      server?: any;
+      path?: string;
+    },
+  ) {
+    const { server: _, path: __, ...wsOptions } = options ?? {};
+    this.ensureNoNamespace(wsOptions);
+    return this.bindErrorHandler(
+      new WebSocketServer({ ...wsOptions, noServer: true }),
+    );
+  }
+
+  private ensureNoNamespace(options: { namespace?: string }) {
+    if (options.namespace) {
+      const error = new Error(
+        '"WsAdapter" does not support namespaces. If you need namespaces in your project, consider using the "@nestjs/platform-socket.io" package instead.',
+      );
+      this.logger.error(error);
+      throw error;
+    }
+  }
+
+  /**
+   * ws calls "verifyClient" and "handleProtocols" while it handles an upgrade
+   * request, and catches nothing they throw. On a server that ws creates
+   * itself (a port without a path) nothing else does either, and a promise
+   * that "verifyClient" returns is not waited for on any server. An error in
+   * a gateway's check of what a client sent would end the process, and
+   * without a callback, a promise would let every client in. Here an error is
+   * logged and the client is refused, and a promise is waited for.
+   */
+  protected guardUpgradeHooks(wsOptions: {
+    verifyClient?: UpgradeHook;
+    handleProtocols?: UpgradeHook;
+  }) {
+    const { verifyClient, handleProtocols } = wsOptions;
+    if (isFunction(verifyClient)) {
+      // ws tells the two forms apart the same way
+      const takesCallback = verifyClient.length === 2;
+      wsOptions.verifyClient = (info: unknown, callback: UpgradeHook) => {
+        // A function that fails after it has called back must not answer
+        // again
+        let isSettled = false;
+        const settle = (...verdict: unknown[]) => {
+          if (!isSettled) {
+            isSettled = true;
+            callback(...verdict);
+          }
+        };
+        const refuse = (err: unknown) => {
+          this.logger.error(err);
+          settle(false, 500);
+        };
+        let result: any;
+        try {
+          result = takesCallback
+            ? verifyClient(info, settle)
+            : verifyClient(info);
+        } catch (err) {
+          return refuse(err);
+        }
+        if (isFunction(result?.then)) {
+          Promise.resolve(result)
+            .then(verdict => !takesCallback && settle(verdict))
+            .catch(refuse);
+        } else if (!takesCallback) {
+          settle(result);
+        }
+      };
+    }
+    if (isFunction(handleProtocols)) {
+      wsOptions.handleProtocols = (
+        protocols: Set<string>,
+        request: http.IncomingMessage,
+      ) => {
+        try {
+          return handleProtocols(protocols, request);
+        } catch (err) {
+          // ws completes the handshake whatever this returns, without a
+          // subprotocol for a falsy value, so the client is cut off here and
+          // its connection is not handed to the gateway (bindClientConnect)
+          this.logger.error(err);
+          this.refusedUpgrades.add(request);
+          request.socket.destroy();
+          return false;
+        }
+      };
+    }
+  }
+
+  public bindClientConnect(server: any, callback: Function) {
+    server.on(CONNECTION_EVENT, (client: any, request: any, ...rest: any[]) => {
+      if (request && this.refusedUpgrades.has(request)) {
+        return;
+      }
+      callback(client, request, ...rest);
+    });
+  }
+
+  /**
+   * Gateways with a port of their own and different paths share one server,
+   * which listens on the "host" of the gateway it was opened for. A gateway
+   * that joins it with another "host" would be served on addresses its own
+   * "host" was meant to keep it off, so the application does not start.
+   */
+  private ensureSameHost(port: number, path: string, host?: string) {
+    const listeningHost = this.hostsRegistry.get(port);
+    if (host === listeningHost) {
+      return;
+    }
+    if (isNil(host)) {
+      this.logger.warn(
+        `The gateway with the path "${path}" sets no "host", but shares port ${port} with gateways that listen on the host "${listeningHost}" only, so it does too.`,
+      );
+      return;
+    }
+    const error = new Error(
+      `The gateway with the path "${path}" sets the host "${host}", but shares port ${port} with gateways that listen on ${isNil(listeningHost) ? 'every address' : `the host "${listeningHost}"`}. Set the same "host" on every gateway of a port, or give the gateway a port of its own.`,
+    );
+    this.logger.error(error);
+    throw error;
   }
 
   public bindMessageHandlers(
@@ -198,10 +436,26 @@ export class WsAdapter extends AbstractWsAdapter {
     // ws reads everything a client sends, whether or not its messages can be
     // handled yet and whether or not it reads the replies. Reading stops while
     // messages wait for their turn, or while replies the client has not read
-    // pile up, and resumes once it has caught up.
+    // pile up, and resumes once it has caught up with every gateway whose
+    // handlers are bound to it.
     let isBacklogged = false;
     let pendingReplies = 0;
     let isPaused = false;
+    // A socket that is neither read from nor written to does not learn that
+    // the client has left, as the end of the connection waits behind the data
+    // not read yet, so "close" never comes. Handlers that never complete would
+    // then keep the client paused, and themselves running, for good. So a
+    // client that is not read from is pinged from time to time: the write
+    // fails once the client is gone, which closes the socket. A client with
+    // data queued for it has a write pending already.
+    let pingTimer: ReturnType<typeof setInterval> | undefined;
+    const pingPausedClient = () => {
+      if (client.readyState !== READY_STATE.OPEN_STATE) {
+        clearInterval(pingTimer);
+      } else if (!client.bufferedAmount) {
+        client.ping?.();
+      }
+    };
     const updatePaused = () => {
       const shouldPause =
         isBacklogged ||
@@ -211,9 +465,17 @@ export class WsAdapter extends AbstractWsAdapter {
         return;
       }
       isPaused = shouldPause;
+      clearInterval(pingTimer);
       if (isPaused) {
+        pingTimer = setInterval(pingPausedClient, PAUSED_CLIENT_PING_INTERVAL);
+        pingTimer.unref?.();
+      }
+      const pauseRequests =
+        (this.pauseRequests.get(client) ?? 0) + (isPaused ? 1 : -1);
+      this.pauseRequests.set(client, pauseRequests);
+      if (isPaused && pauseRequests === 1) {
         client.pause?.();
-      } else {
+      } else if (!isPaused && pauseRequests === 0) {
         client.resume?.();
       }
     };
@@ -223,22 +485,32 @@ export class WsAdapter extends AbstractWsAdapter {
       // ws still emits what a client sent before it got the close frame, e.g.
       // after handleConnection() called client.close(). Like socket.io does
       // for a disconnected socket, drop those instead of handling them.
-      filter(() => client.readyState === READY_STATE.OPEN_STATE),
+      filter(
+        () =>
+          !this.clientClosing.has(client) &&
+          client.readyState === READY_STATE.OPEN_STATE,
+      ),
       filter(() => this.ensureSendBufferWithinLimit(client)),
       // How many messages are pending at once is up to the client: ws emits
       // all the messages of a read before any handler can settle.
       mergeMapBounded(
         data =>
-          this.bindMessageHandler(data, handlersMap, transform).pipe(
-            filter(result => !isNil(result)),
-            // a handler that rejects through an error filter that rethrows
-            // would error the client's stream and silence every later message;
-            // that rethrow is an app bug, so it gets logged, not dropped silently
-            catchError(err => {
-              this.logger.error(err);
-              return EMPTY;
-            }),
-          ),
+          defer(() => {
+            this.incrementClientWork(client, this.clientActiveHandlers);
+            return this.bindMessageHandler(data, handlersMap, transform).pipe(
+              filter(result => !isNil(result)),
+              // a handler that rejects through an error filter that rethrows
+              // would error the client's stream and silence every later message;
+              // that rethrow is an app bug, so it gets logged, not dropped silently
+              catchError(err => {
+                this.logger.error(err);
+                return EMPTY;
+              }),
+              finalize(() =>
+                this.decrementClientWork(client, this.clientActiveHandlers),
+              ),
+            );
+          }),
         this.maxConcurrentMessages,
         backlogged => {
           isBacklogged = backlogged;
@@ -246,6 +518,7 @@ export class WsAdapter extends AbstractWsAdapter {
         },
       ),
       takeUntil(close$),
+      finalize(() => clearInterval(pingTimer)),
     );
     const onMessage = (response: any) => {
       if (client.readyState !== READY_STATE.OPEN_STATE) {
@@ -263,10 +536,18 @@ export class WsAdapter extends AbstractWsAdapter {
         return;
       }
       pendingReplies++;
-      client.send(payload, () => {
+      this.incrementClientWork(client, this.clientPendingReplies);
+      let replySettled = false;
+      const settleReply = () => {
+        if (replySettled) {
+          return;
+        }
+        replySettled = true;
         pendingReplies--;
+        this.decrementClientWork(client, this.clientPendingReplies);
         updatePaused();
-      });
+      };
+      client.send(payload, settleReply);
       if (this.ensureSendBufferWithinLimit(client)) {
         updatePaused();
       }
@@ -355,15 +636,157 @@ export class WsAdapter extends AbstractWsAdapter {
   }
 
   public async close(server: any) {
-    const closeEventSignal = new Promise((resolve, reject) =>
-      server.close((err: Error) => (err ? reject(err) : resolve(undefined))),
-    );
-    if (server.clients) {
-      for (const ws of server.clients) {
-        ws.terminate();
+    if (!this.gracefulShutdown) {
+      const closeEventSignal = this.closeServer(server);
+      if (server.clients) {
+        for (const ws of server.clients) {
+          ws.terminate();
+        }
       }
+      await closeEventSignal;
+      return;
+    }
+
+    this.closingServers.add(server);
+    const closeEventSignal = this.closeServer(server);
+    const clients: any[] = server.clients ? [...server.clients] : [];
+    if (clients.length > 0) {
+      await this.drainAndCloseClients(clients);
     }
     await closeEventSignal;
+  }
+
+  private incrementClientWork(
+    client: object,
+    counter: WeakMap<object, number>,
+  ) {
+    counter.set(client, (counter.get(client) ?? 0) + 1);
+  }
+
+  private decrementClientWork(
+    client: object,
+    counter: WeakMap<object, number>,
+  ) {
+    const next = (counter.get(client) ?? 0) - 1;
+    if (next > 0) {
+      counter.set(client, next);
+      return;
+    }
+    counter.delete(client);
+    if (this.getClientWorkCount(client) === 0) {
+      const waiters = this.clientDrainWaiters.get(client);
+      if (waiters) {
+        this.clientDrainWaiters.delete(client);
+        waiters.forEach(resolve => resolve());
+      }
+    }
+  }
+
+  private getClientWorkCount(client: object): number {
+    return (
+      (this.clientActiveHandlers.get(client) ?? 0) +
+      (this.clientPendingReplies.get(client) ?? 0)
+    );
+  }
+
+  private closeServer(server: any): Promise<void> {
+    // ws only reports an error for a server that is not running (e.g., one a
+    // gateway closed itself), which is the state this is after anyway. Like
+    // AbstractWsAdapter, it resolves, as a rejection would stop app.close()
+    // before the HTTP server is closed.
+    return new Promise(resolve => server.close(() => resolve()));
+  }
+
+  private async drainAndCloseClients(clients: any[]): Promise<void> {
+    const cleanups: Array<() => void> = [];
+    let timedOut = false;
+
+    const waitForClose = (ws: any): Promise<void> => {
+      if (ws.readyState === READY_STATE.CLOSED_STATE) {
+        return Promise.resolve();
+      }
+      return new Promise<void>(resolve => {
+        const onClose = () => resolve();
+        ws.once(CLOSE_EVENT, onClose);
+        cleanups.push(() => ws.removeListener(CLOSE_EVENT, onClose));
+      });
+    };
+
+    const waitForDrain = (ws: any): Promise<void> => {
+      if (
+        this.getClientWorkCount(ws) === 0 ||
+        ws.readyState === READY_STATE.CLOSED_STATE
+      ) {
+        return Promise.resolve();
+      }
+      return new Promise<void>(resolve => {
+        let settled = false;
+        const done = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          ws.removeListener(CLOSE_EVENT, done);
+          const set = this.clientDrainWaiters.get(ws);
+          set?.delete(done);
+          if (set?.size === 0) {
+            this.clientDrainWaiters.delete(ws);
+          }
+          resolve();
+        };
+        let waiters = this.clientDrainWaiters.get(ws);
+        if (!waiters) {
+          waiters = new Set();
+          this.clientDrainWaiters.set(ws, waiters);
+        }
+        waiters.add(done);
+        ws.once(CLOSE_EVENT, done);
+        cleanups.push(done);
+      });
+    };
+
+    const clientPromises = clients.map(async ws => {
+      this.clientClosing.add(ws);
+      await waitForDrain(ws);
+      if (timedOut) {
+        return;
+      }
+      if (ws.readyState === READY_STATE.OPEN_STATE) {
+        const closed = waitForClose(ws);
+        ws.close(WS_GOING_AWAY_CODE, WS_GOING_AWAY_REASON);
+        await closed;
+      } else if (ws.readyState === READY_STATE.CLOSING_STATE) {
+        await waitForClose(ws);
+      }
+    });
+
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<void>(resolve => {
+      graceTimer = setTimeout(() => {
+        timedOut = true;
+        let terminated = 0;
+        for (const ws of clients) {
+          if (ws.readyState !== READY_STATE.CLOSED_STATE) {
+            terminated++;
+            ws.terminate();
+          }
+        }
+        if (terminated > 0) {
+          this.logger.warn(
+            `Graceful shutdown timed out after ${this.gracePeriod}ms; forcibly terminating ${terminated} remaining WebSocket client(s).`,
+          );
+        }
+        resolve();
+      }, this.gracePeriod);
+      graceTimer.unref?.();
+    });
+
+    try {
+      await Promise.race([Promise.all(clientPromises), timeoutPromise]);
+    } finally {
+      clearTimeout(graceTimer);
+      cleanups.forEach(fn => fn());
+    }
   }
 
   public async dispose() {
@@ -382,6 +805,7 @@ export class WsAdapter extends AbstractWsAdapter {
     this.httpServersRegistry.clear();
     this.wsServersRegistry.clear();
     this.upgradeListenersRegistry.clear();
+    this.hostsRegistry.clear();
   }
 
   public setMessageParser(parser: WsMessageParser) {
@@ -398,37 +822,91 @@ export class WsAdapter extends AbstractWsAdapter {
     this.httpServersRegistry.set(port, httpServer);
 
     const upgradeListener: UpgradeListener = (request, socket, head) => {
+      let pathname: string;
       try {
         const baseUrl = 'ws://' + request.headers.host + '/';
-        const pathname = new URL(request.url!, baseUrl).pathname;
+        pathname = new URL(request.url!, baseUrl).pathname;
+      } catch {
+        return this.abortUpgrade(socket, 400);
+      }
+      // A listener of the "connection" event runs within handleUpgrade()
+      let client: { terminate(): void } | undefined;
+      try {
         const wsServersCollection = this.wsServersRegistry.get(port)!;
 
         let isRequestDelegated = false;
         for (const wsServer of wsServersCollection) {
           if (pathname === wsServer.path) {
-            wsServer.handleUpgrade(request, socket, head, (ws: unknown) => {
+            if (this.closingServers.has(wsServer)) {
+              this.abortUpgrade(socket, 503);
+              isRequestDelegated = true;
+              break;
+            }
+            wsServer.handleUpgrade(request, socket, head, (ws: any) => {
+              client = ws;
               wsServer.emit('connection', ws, request);
             });
             isRequestDelegated = true;
             break;
           }
         }
+        // Another upgrade listener on the same server (e.g. GraphQL
+        // subscriptions) may own this path, so the socket is closed only when
+        // no other listener can claim it. Node removes its own listeners from
+        // the socket before emitting "upgrade", so a connection reset on a
+        // socket that nobody claims would raise an unhandled "error" event.
         if (!isRequestDelegated) {
-          socket.destroy();
+          socket.on(ERROR_EVENT, () => socket.destroy());
+          if (httpServer.listenerCount('upgrade') <= 1) {
+            socket.destroy();
+          } else if (this.unclaimedUpgradeTimeout > 0) {
+            // A listener that claims the socket answers the handshake, so a
+            // socket nothing has been written to by then is one that nobody
+            // claimed. The HTTP server's timeouts no longer apply after
+            // "upgrade", so it would otherwise stay open until the client
+            // hangs up. engine.io handles the same case this way. The count
+            // covers the whole connection, so on a keep-alive connection it
+            // already includes the responses to earlier requests.
+            const writtenBeforeUpgrade = (socket as Socket).bytesWritten;
+            setTimeout(() => {
+              if (
+                socket.writable &&
+                (socket as Socket).bytesWritten <= writtenBeforeUpgrade
+              ) {
+                socket.destroy();
+              }
+            }, this.unclaimedUpgradeTimeout).unref();
+          }
         }
       } catch (err) {
-        // Node hands the socket over without listeners of its own, and end()
-        // only half-closes it. A client resetting the connection afterwards
-        // would raise an unhandled 'error' event, and one that never closes
-        // would keep the socket open. ws's own abortHandshake() does the same.
-        socket.on(ERROR_EVENT, () => socket.destroy());
-        socket.once('finish', () => socket.destroy());
-        socket.end(`HTTP/1.1 400\r\n${err.message}`);
+        // What went wrong is for the logs, not for the client
+        this.logger.error(err);
+        if (client) {
+          client.terminate();
+        } else {
+          this.abortUpgrade(socket, 500);
+        }
       }
     };
     httpServer.on('upgrade', upgradeListener);
     this.upgradeListenersRegistry.set(port, upgradeListener);
     return httpServer;
+  }
+
+  /**
+   * Answers an upgrade request with an error status and closes its socket.
+   * Node hands the socket over without listeners of its own, and end() only
+   * half-closes it. A client resetting the connection afterwards would raise
+   * an unhandled 'error' event, and one that never closes would keep the
+   * socket open. ws's own abortHandshake() does the same.
+   */
+  protected abortUpgrade(socket: Duplex, statusCode: number) {
+    socket.on(ERROR_EVENT, () => socket.destroy());
+    socket.once('finish', () => socket.destroy());
+    socket.end(
+      `HTTP/1.1 ${statusCode} ${http.STATUS_CODES[statusCode]}\r\n` +
+        'Connection: close\r\nContent-Length: 0\r\n\r\n',
+    );
   }
 
   protected addWsServerToRegistry<T extends Record<'path', string> = any>(

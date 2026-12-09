@@ -1,13 +1,24 @@
-import { Exclude, Expose, Type } from 'class-transformer';
+import {
+  Exclude,
+  Expose,
+  instanceToPlain,
+  Transform,
+  Type,
+} from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
   IsBoolean,
   IsDefined,
+  IsInstance,
   IsNotEmpty,
+  IsObject,
   IsOptional,
   IsString,
+  Validate,
+  ValidateIf,
   ValidateNested,
+  ValidatorConstraint,
 } from 'class-validator';
 import { HttpStatus } from '../../enums/index.js';
 import { UnprocessableEntityException } from '../../exceptions/index.js';
@@ -203,6 +214,10 @@ describe('ValidationPipe', () => {
       },
     ];
 
+    it('should use the default limit for a value that is not a number', () => {
+      const pipe = new ValidationPipe({ maxErrorMessagesLength: NaN });
+      expect(pipe['maxErrorMessagesLength']).toBe(1_000_000);
+    });
     it('should leave out the messages past the limit and say so', () => {
       const pipe = new ValidationPipe({ maxErrorMessagesLength: 30 });
       expect(
@@ -809,6 +824,84 @@ describe('ValidationPipe', () => {
           ).rejects.toBeDefined();
         });
       });
+      describe('when only transformOptions is set', () => {
+        class QueryDto {
+          @Transform(({ value }) => value === 'true')
+          @IsBoolean()
+          active: boolean;
+
+          @Transform(({ value }) => value.split(','))
+          @IsArray()
+          tags: string[];
+        }
+
+        it('should return the incoming value without running @Transform() again', async () => {
+          target = new ValidationPipe({
+            transformOptions: { enableImplicitConversion: true },
+          });
+          const value = { active: 'true', tags: 'a,b' };
+          const result = await target.transform(value, {
+            type: 'query',
+            metatype: QueryDto,
+            data: '',
+          });
+          expect(result).toBe(value);
+        });
+      });
+    });
+    describe('when the value holds a sparse array', () => {
+      class TagsDto {
+        @IsArray()
+        @IsString({ each: true })
+        tags: string[];
+      }
+      const tagsMetadata: ArgumentMetadata = {
+        type: 'body',
+        metatype: TagsDto,
+        data: '',
+      };
+      const sparse = () => {
+        const tags: string[] = [];
+        tags[1000] = 'a';
+        return tags;
+      };
+
+      it('should return the array that was validated, without its gaps', async () => {
+        for (const options of [{}, { transform: true }, { whitelist: true }]) {
+          target = new ValidationPipe(options);
+          const value = { tags: sparse() };
+          const result = await target.transform(value, tagsMetadata);
+          expect(result.tags).toEqual(['a']);
+          expect(result.tags).toHaveLength(1);
+        }
+      });
+
+      it('should close the gaps in place, as it strips prototype keys', async () => {
+        target = new ValidationPipe({ transform: true });
+        const value = { tags: sparse() };
+        const { tags } = value;
+        await target.transform(value, tagsMetadata);
+        expect(tags).toEqual(['a']);
+        expect(value.tags).toBe(tags);
+      });
+
+      it('should validate the items that are present', async () => {
+        target = new ValidationPipe();
+        const tags: unknown[] = [];
+        tags[3] = 1;
+        await expect(
+          target.transform({ tags }, tagsMetadata),
+        ).rejects.toBeDefined();
+      });
+
+      it('should let a subclass override closeArrayGaps', async () => {
+        class KeepGapsPipe extends ValidationPipe {
+          protected override closeArrayGaps() {}
+        }
+        target = new KeepGapsPipe();
+        const result = await target.transform({ tags: sparse() }, tagsMetadata);
+        expect(result.tags).toHaveLength(1001);
+      });
     });
     describe("when type doesn't match", () => {
       describe('when validation rules are applied', () => {
@@ -857,6 +950,49 @@ describe('ValidationPipe', () => {
               ).rejects.toMatchObject(rejection);
             }
           }
+        });
+        it('should throw an error for a binary value', async () => {
+          for (const options of [
+            {},
+            { transform: true },
+            { forbidUnknownValues: true },
+            { whitelist: true },
+            { whitelist: true, transform: true },
+            { whitelist: true, forbidNonWhitelisted: true },
+          ]) {
+            target = new ValidationPipe(options);
+            for (const binary of [Buffer.alloc(0), Buffer.from('{}')]) {
+              await expect(
+                target.transform(binary, optionalMetadata),
+              ).rejects.toMatchObject(rejection);
+            }
+          }
+        });
+        it('should validate the rules of the class for a binary value', async () => {
+          target = new ValidationPipe({
+            whitelist: true,
+            forbidNonWhitelisted: true,
+          });
+          await expect(
+            target.transform(Buffer.from('abc'), metadata),
+          ).rejects.toMatchObject({
+            response: {
+              message: ['prop1 must be a string', 'prop2 must be a string'],
+            },
+          });
+        });
+        it('should return a binary value as it is for a class without rules', async () => {
+          const binary = Buffer.from('abc');
+          for (const options of [{ whitelist: true }, { transform: true }]) {
+            target = new ValidationPipe(options);
+            expect(
+              await target.transform(binary, {
+                ...optionalMetadata,
+                metatype: TestModelNoValidation,
+              }),
+            ).toEqual(binary);
+          }
+          expect(binary.toString()).toBe('abc');
         });
         it('should throw an error for an empty array when non-whitelisted properties are forbidden', async () => {
           target = new ValidationPipe({
@@ -958,7 +1094,403 @@ describe('ValidationPipe', () => {
           expect(await target.transform(3, objMetadata)).toEqual(3);
           expect(await target.transform(true, objMetadata)).toEqual(true);
         });
+        it('should not leave a "constructor" key on the value', async () => {
+          target = new ValidationPipe({ transform: true });
+          const objMetadata = { ...metadata, metatype: TestModelNoValidation };
+
+          for (const value of [[], [{ prop1: 'value1' }], Buffer.alloc(0)]) {
+            const result = await target.transform(value, objMetadata);
+            expect(Object.hasOwn(result, 'constructor')).toBe(false);
+          }
+        });
+        it('should not make a copy of the value look like an instance of the class', async () => {
+          class UserEntity {
+            name: string;
+
+            @Exclude()
+            passwordHash: string;
+          }
+          target = new ValidationPipe({ transform: true });
+          const dto = await target.transform([], {
+            ...metadata,
+            metatype: TestModelNoValidation,
+          });
+
+          const user = Object.assign(new UserEntity(), {
+            ...dto,
+            name: 'name',
+            passwordHash: 'hash',
+          });
+          expect(instanceToPlain(user)).toEqual({ name: 'name' });
+        });
       });
+    });
+  });
+
+  describe('when a nested value is binary', () => {
+    class Nested {
+      @IsString()
+      public prop: string;
+    }
+    class WithNested {
+      @IsOptional()
+      @IsObject()
+      @ValidateNested()
+      @Type(() => Nested)
+      public nested: Nested;
+
+      @IsOptional()
+      @IsArray()
+      @ValidateNested({ each: true })
+      @Type(() => Nested)
+      public items: Nested[];
+
+      @ValidateIf(object => object.kind === 'nested')
+      @ValidateNested()
+      @Type(() => Nested)
+      public conditional: Nested;
+
+      @IsOptional()
+      @IsString()
+      public kind: string;
+
+      @IsOptional()
+      @IsInstance(Buffer)
+      public file: Buffer;
+    }
+    class WithDeepNested {
+      @ValidateNested()
+      @Type(() => WithNested)
+      public parent: WithNested;
+    }
+    const nestedMetadata: ArgumentMetadata = {
+      type: 'body',
+      metatype: WithNested,
+      data: '',
+    };
+    const nestedMessage =
+      'nested property nested must be either object or array';
+    const itemsMessage =
+      'each value in nested property items must be either object or array';
+
+    it('should throw an error instead of skipping the rules of the nested class', async () => {
+      for (const options of [
+        {},
+        { transform: true },
+        { whitelist: true },
+        { whitelist: true, forbidNonWhitelisted: true, transform: true },
+        { forbidUnknownValues: true },
+      ]) {
+        target = new ValidationPipe(options);
+        for (const binary of [Buffer.alloc(0), Buffer.from('abc')]) {
+          await expect(
+            target.transform({ nested: binary }, nestedMetadata),
+          ).rejects.toMatchObject({ response: { message: [nestedMessage] } });
+          await expect(
+            target.transform(
+              { items: [{ prop: 'value' }, binary] },
+              nestedMetadata,
+            ),
+          ).rejects.toMatchObject({
+            response: { message: [`items.${itemsMessage}`] },
+          });
+        }
+      }
+    });
+    it('should throw an error for a binary value in place of the items or in a nested array', async () => {
+      target = new ValidationPipe();
+      await expect(
+        target.transform({ items: Buffer.alloc(0) }, nestedMetadata),
+      ).rejects.toMatchObject({ response: { message: [itemsMessage] } });
+      await expect(
+        target.transform({ items: [[Buffer.alloc(0)]] }, nestedMetadata),
+      ).rejects.toMatchObject({
+        response: { message: [`items.0.${itemsMessage}`] },
+      });
+    });
+    it('should pass the path of the value to the exception factory', async () => {
+      target = new ValidationPipe({ exceptionFactory: errors => errors });
+      await expect(
+        target.transform(
+          { parent: { nested: Buffer.alloc(0), items: [Buffer.alloc(0)] } },
+          { ...nestedMetadata, metatype: WithDeepNested },
+        ),
+      ).rejects.toEqual([
+        {
+          property: 'parent',
+          children: [
+            {
+              property: 'nested',
+              constraints: { nestedValidation: nestedMessage },
+              children: [],
+            },
+            {
+              property: 'items',
+              children: [
+                {
+                  property: '0',
+                  constraints: { nestedValidation: itemsMessage },
+                  children: [],
+                },
+              ],
+            },
+          ],
+        },
+      ]);
+    });
+    it('should keep a custom message of the nested validation', async () => {
+      class WithMessage {
+        @ValidateNested({ message: '$property must be an address' })
+        @Type(() => Nested)
+        public address: Nested;
+      }
+      target = new ValidationPipe();
+      await expect(
+        target.transform(
+          { address: Buffer.alloc(0) },
+          { ...nestedMetadata, metatype: WithMessage },
+        ),
+      ).rejects.toMatchObject({
+        response: { message: ['address must be an address'] },
+      });
+    });
+    it('should not throw an error for a binary value that is not validated as a nested one', async () => {
+      const file = Buffer.from('abc');
+      target = new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+      });
+      const result = await target.transform(
+        {
+          file,
+          conditional: file,
+          nested: { prop: 'value' },
+          items: [{ prop: 'value' }],
+        },
+        nestedMetadata,
+      );
+      expect(result).toBeInstanceOf(WithNested);
+      expect(result.file).toEqual(file);
+      expect(result.conditional).toEqual(file);
+      expect(result.nested).toBeInstanceOf(Nested);
+
+      await expect(
+        target.transform({ kind: 'nested', conditional: file }, nestedMetadata),
+      ).rejects.toBeDefined();
+    });
+    it('should not throw an error when the validator has no metadata storage', async () => {
+      target = new ValidationPipe({
+        validatorPackage: { validate: () => [] },
+      });
+      const value = { nested: Buffer.alloc(0) };
+      expect(await target.transform(value, nestedMetadata)).toBe(value);
+    });
+    it('should report a binary sibling inside a self-circular plain object without leaking constructor', async () => {
+      target = new ValidationPipe({
+        errorFormat: 'grouped',
+        transformerPackage: {
+          plainToInstance: <T>(_metatype: unknown, val: unknown) => val as T,
+          classToPlain: val => val as object,
+        },
+      });
+      const value: Record<string, unknown> = {
+        items: [Buffer.alloc(0)],
+      };
+      value.nested = value;
+
+      await expect(
+        target.transform(value, nestedMetadata),
+      ).rejects.toHaveProperty('response.message', {
+        'items.0': [itemsMessage],
+      });
+      expect(Object.hasOwn(value, 'constructor')).toBe(false);
+    });
+    it('should report a binary sibling inside mutually circular objects produced by @Transform', async () => {
+      const inner = new WithNested();
+      const outer = new WithNested();
+      outer.nested = inner as unknown as Nested;
+      inner.nested = outer as unknown as Nested;
+      inner.items = [Buffer.alloc(0) as unknown as Nested];
+
+      class WithTransformedNested {
+        @Transform(() => outer)
+        @ValidateNested()
+        public nested: WithNested;
+      }
+
+      target = new ValidationPipe({ errorFormat: 'grouped' });
+      await expect(
+        target.transform(
+          { nested: {} },
+          { ...nestedMetadata, metatype: WithTransformedNested },
+        ),
+      ).rejects.toHaveProperty('response.message', {
+        'nested.nested.items.0': [itemsMessage],
+      });
+    });
+    it.each([
+      [
+        'array',
+        () => {
+          const array: unknown[] = [];
+          array.push(array, Buffer.alloc(0));
+          return array;
+        },
+      ],
+      [
+        'set',
+        () => {
+          const set = new Set<unknown>();
+          set.add(set).add(Buffer.alloc(0));
+          return set;
+        },
+      ],
+      [
+        'map',
+        () => {
+          const map = new Map<number, unknown>();
+          map.set(0, map).set(1, Buffer.alloc(0));
+          return map;
+        },
+      ],
+    ])(
+      'should report binary values after a circular reference in a shared %s',
+      async (_, createCollection) => {
+        class WithSharedCircularCollections {
+          @ValidateNested()
+          public first: unknown;
+
+          @ValidateNested()
+          public second: unknown;
+        }
+
+        target = new ValidationPipe({
+          errorFormat: 'grouped',
+          transformerPackage: {
+            plainToInstance: <T>(_metatype: unknown, val: unknown) => val as T,
+            classToPlain: val => val as object,
+          },
+        });
+        const collection = createCollection();
+        const value = { first: collection, second: collection };
+
+        await expect(
+          target.transform(value, {
+            ...nestedMetadata,
+            metatype: WithSharedCircularCollections,
+          }),
+        ).rejects.toHaveProperty('response.message', {
+          'first.1': ['nested property first must be either object or array'],
+          'second.1': ['nested property second must be either object or array'],
+        });
+        expect(Object.hasOwn(value, 'constructor')).toBe(false);
+      },
+    );
+    it('should still reject a binary value in a shared object when an earlier property is excluded by @ValidateIf', async () => {
+      const shared = new WithNested();
+      shared.nested = Buffer.alloc(0) as unknown as Nested;
+
+      class WithSharedNested {
+        @Transform(() => shared)
+        @ValidateIf(() => false)
+        @ValidateNested()
+        public skipped: WithNested;
+
+        @Transform(() => shared)
+        @ValidateNested()
+        public active: WithNested;
+      }
+
+      target = new ValidationPipe({ errorFormat: 'grouped' });
+      await expect(
+        target.transform(
+          { skipped: {}, active: {} },
+          { ...nestedMetadata, metatype: WithSharedNested },
+        ),
+      ).rejects.toHaveProperty('response.message', {
+        'active.nested': [nestedMessage],
+      });
+    });
+    it('should not follow a cycle under a property that a condition rules out', async () => {
+      const cyclic = new WithNested();
+      cyclic.nested = cyclic as unknown as Nested;
+
+      class WithSkippedCycle {
+        @Transform(() => cyclic)
+        @ValidateIf(() => false)
+        @ValidateNested()
+        public skipped: WithNested;
+      }
+
+      target = new ValidationPipe();
+      const value = { skipped: {} };
+      expect(
+        await target.transform(value, {
+          ...nestedMetadata,
+          metatype: WithSkippedCycle,
+        }),
+      ).toBe(value);
+    });
+    it('should not follow a cycle that "stopAtFirstError" keeps class-validator from', async () => {
+      const cyclic = new WithNested();
+      cyclic.nested = cyclic as unknown as Nested;
+
+      class WithStoppedCycle {
+        @Transform(() => cyclic)
+        @IsString()
+        @ValidateNested()
+        public stopped: WithNested;
+      }
+
+      target = new ValidationPipe({ stopAtFirstError: true });
+      await expect(
+        target.transform(
+          { stopped: {} },
+          { ...nestedMetadata, metatype: WithStoppedCycle },
+        ),
+      ).rejects.toHaveProperty('response.message', [
+        'stopped must be a string',
+      ]);
+    });
+    it('should preserve single getter evaluation on a non-circular DTO without own object properties', async () => {
+      let reads = 0;
+      class WithNestedGetter {
+        @IsString()
+        public label: string;
+
+        @ValidateNested()
+        public get computed(): Nested | undefined {
+          reads++;
+          return reads === 1 ? undefined : ('invalid' as unknown as Nested);
+        }
+      }
+
+      target = new ValidationPipe();
+      const result = await target.transform(
+        { label: 'ok' },
+        { ...nestedMetadata, metatype: WithNestedGetter },
+      );
+      expect(result).toEqual({ label: 'ok' });
+      expect(reads).toBe(1);
+    });
+    it('should remove temporary constructor when validate throws an unexpected error', async () => {
+      const validationFailure = new Error('validator failed');
+      target = new ValidationPipe({
+        transformerPackage: {
+          plainToInstance: <T>(_metatype: unknown, val: unknown) => val as T,
+          classToPlain: val => val as object,
+        },
+        validatorPackage: {
+          validate: () => Promise.reject(validationFailure),
+        },
+      });
+      const value = { nested: {} };
+
+      await expect(target.transform(value, nestedMetadata)).rejects.toBe(
+        validationFailure,
+      );
+      expect(Object.hasOwn(value, 'constructor')).toBe(false);
     });
   });
 
@@ -1053,11 +1585,9 @@ describe('ValidationPipe', () => {
         [
           {
             property: 'items',
-            value: [{ name: 1 }],
             children: [
               {
                 property: '0',
-                value: { name: 1 },
                 children: [
                   {
                     property: 'name',
@@ -1097,6 +1627,64 @@ describe('ValidationPipe', () => {
       expect(await sizeOfErrors(200)).toBeLessThan(
         3 * (await sizeOfErrors(100)),
       );
+    });
+    it('should not repeat a nested value in each of the errors above it', async () => {
+      class NestedOrder {
+        @ValidateNested({ each: true })
+        @Type(() => Item)
+        items: unknown[];
+      }
+      target = new ValidationPipe({ exceptionFactory });
+      const item = 'a'.repeat(1_000);
+      const depth = 100;
+      let items: unknown = [item];
+      for (let i = 0; i < depth; i++) {
+        items = [items];
+      }
+
+      const errors: ValidationError[] = await target
+        .transform({ items }, { type: 'body', metatype: NestedOrder })
+        .catch(err => err);
+
+      let error = errors[0];
+      for (let i = 0; i <= depth; i++) {
+        expect(error).not.toHaveProperty('value');
+        error = error.children![0];
+      }
+      expect(error.value).toBe(item);
+      expect(error.children).toEqual([]);
+      expect(JSON.stringify(errors).split(item)).toHaveLength(2);
+    });
+    it('should keep the value of an error without children', async () => {
+      class LimitedOrder {
+        @ArrayMinSize(2)
+        @ValidateNested({ each: true })
+        @Type(() => Item)
+        items: Item[];
+      }
+      target = new ValidationPipe({ exceptionFactory });
+
+      const [error]: ValidationError[] = await target
+        .transform(
+          { items: [{ name: 'a' }] },
+          { type: 'body', metatype: LimitedOrder },
+        )
+        .catch(err => err);
+      expect(error.constraints).toHaveProperty('arrayMinSize');
+      expect(error.value).toEqual([{ name: 'a' }]);
+    });
+    it('should expose the value of every error when asked to', async () => {
+      target = new ValidationPipe({
+        exceptionFactory,
+        validationError: { value: true },
+      });
+
+      const [error]: ValidationError[] = await target
+        .transform(orderOf(1), orderMetadata)
+        .catch(err => err);
+      expect(error.value).toEqual(orderOf(1).items);
+      expect(error.children![0].value).toEqual(orderOf(1).items[0]);
+      expect(error).not.toHaveProperty('target');
     });
     it('should expose the target when asked to', async () => {
       target = new ValidationPipe({
@@ -1196,6 +1784,31 @@ describe('ValidationPipe', () => {
       const testObj = { prop1: 'value1', prop2: 'value2' };
       const result = await target.transform(testObj, metadata);
       expect(result).toBe(testObj);
+    });
+  });
+
+  describe('when another pipe is created during the validation', () => {
+    it('should return the value', async () => {
+      @ValidatorConstraint({ async: true })
+      class CreatesPipe {
+        async validate() {
+          // e.g. a request-scoped pipe, created for another request
+          new ValidationPipe();
+          return true;
+        }
+      }
+      class TestDto {
+        @IsString()
+        @Validate(CreatesPipe)
+        prop: string;
+      }
+      target = new ValidationPipe({ whitelist: true });
+
+      const result = await target.transform(
+        { prop: 'value' },
+        { type: 'body', metatype: TestDto },
+      );
+      expect(result).toEqual({ prop: 'value' });
     });
   });
 

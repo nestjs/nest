@@ -1,6 +1,7 @@
 import { iterate } from 'iterare';
 import { pathToRegexp } from 'path-to-regexp';
 import { LegacyRouteConverter } from '../router/legacy-route-converter.js';
+import { isRequestMethodAll } from '../router/utils/index.js';
 import { RouteInfoPathExtractor } from './route-info-path-extractor.js';
 import { RoutesMapper } from './routes-mapper.js';
 import { filterMiddleware, isStaticPath } from './utils.js';
@@ -16,8 +17,17 @@ import {
   type RouteInfo,
 } from '@nestjs/common/internal';
 
+/**
+ * Returns the path the router serves the routes of a mount path at, which is
+ * also the path the adapters mount it on: without the "$" that marks an
+ * exact-match path, and without a trailing slash.
+ */
+const toServedPath = (mountPath: string): string =>
+  mountPath.replace(/\$$/, '').replace(/\/+$/, '') || '/';
+
 export class MiddlewareBuilder implements MiddlewareConsumer {
   private readonly middlewareCollection = new Set<MiddlewareConfiguration>();
+  private servedRoutes?: RouteInfo[];
 
   constructor(
     private readonly routesMapper: RoutesMapper,
@@ -41,6 +51,20 @@ export class MiddlewareBuilder implements MiddlewareConsumer {
 
   public getHttpAdapter(): HttpServer {
     return this.httpAdapter;
+  }
+
+  /**
+   * Returns the routes of the controllers of the application at the paths
+   * the router serves them at (global prefix and version included).
+   */
+  public getServedRoutes(): RouteInfo[] {
+    return (this.servedRoutes ??= this.routesMapper
+      .mapControllersToRouteInfo()
+      .flatMap(route =>
+        this.routeInfoPathExtractor
+          .extractPathsFrom(route)
+          .map(path => ({ ...route, path: toServedPath(path) })),
+      ));
   }
 
   private static readonly ConfigProxy = class implements MiddlewareConfigProxy {
@@ -88,6 +112,7 @@ export class MiddlewareBuilder implements MiddlewareConsumer {
           this.excludedRoutes,
           this.builder.getHttpAdapter(),
           this.routeInfoPathExtractor.getVersioningOptions(),
+          () => this.builder.getServedRoutes(),
         ),
         forRoutes,
       };
@@ -110,13 +135,18 @@ export class MiddlewareBuilder implements MiddlewareConsumer {
      * Adds the routes excluded from the global prefix that a route covers
      * without being excluded itself (e.g. "users/me" for "users/:id"): the
      * router serves them outside of the prefix the route is mounted under.
+     * Also adds the routes of the controllers that a route covers on the
+     * other side of the prefix (see `extractControllerRoutesCoveredBy()`).
      */
     private addCoveredExcludedRoutes(routes: RouteInfo[]): RouteInfo[] {
       const allRoutes = [...routes];
       for (const route of routes) {
-        for (const excludedRoute of this.routeInfoPathExtractor.extractExcludedRoutesCoveredBy(
-          route,
-        )) {
+        for (const excludedRoute of [
+          ...this.routeInfoPathExtractor.extractExcludedRoutesCoveredBy(route),
+          ...this.routeInfoPathExtractor.extractControllerRoutesCoveredBy(
+            route,
+          ),
+        ]) {
           const isListed = allRoutes.some(
             item =>
               item.path === excludedRoute.path &&
@@ -132,15 +162,20 @@ export class MiddlewareBuilder implements MiddlewareConsumer {
     }
 
     /**
-     * Removes the routes that a parameterized route of the same method is
-     * mounted on as well (e.g. "/users/me" next to "/users/:id"), so that
-     * the middleware runs once for them. Only a route without parameters or
-     * wildcards is removed, and only when the parameterized route matches
-     * every path it would be mounted on (global prefix and version included).
+     * Removes the routes that a parameterized or wildcard route of the same
+     * method is mounted on as well (e.g. "/users/me" next to "/users/:id",
+     * "/media/favicon.ico" next to "/media/*"), so that the middleware runs
+     * once for them. Only a route without parameters or wildcards is removed,
+     * and only when the parameterized or wildcard route matches every path it
+     * would be mounted on (global prefix and version included).
+     *
+     * The paths are compared as the router serves them, without a trailing
+     * slash: the root route of a controller is mounted on "/cats/" and served
+     * at "/cats", which "/:id/{*path}" matches only with the slash.
      */
     private removeOverlappedRoutes(routes: RouteInfo[]) {
       const routesWithRegex = routes
-        .filter(route => route.path.includes(':'))
+        .filter(route => route.path.includes(':') || route.path.includes('*'))
         .map(route => ({
           method: route.method,
           regexes: this.compileMountPaths(route),
@@ -155,9 +190,19 @@ export class MiddlewareBuilder implements MiddlewareConsumer {
           method: RequestMethod;
           regexes: RegExp[];
         }): boolean =>
-          route.method === item.method &&
+          // A parameterized or wildcard route mounted for every method (a
+          // plain string passed to forRoutes(), or RequestMethod.ALL) also
+          // serves the requests of a route declared for a specific method,
+          // while a specific-method one covers none of the methods an
+          // all-methods route is mounted on. A plain string is only covered
+          // by another one: Express and the node adapter mount it with use(),
+          // which also matches paths below it, while RequestMethod.ALL only
+          // matches its own pattern
+          (route.method === item.method ||
+            (isRequestMethodAll(item.method) &&
+              (route.method as number) !== -1)) &&
           mountPaths.every(path =>
-            item.regexes.some(regex => regex.test(path)),
+            item.regexes.some(regex => regex.test(toServedPath(path))),
           );
         return !routesWithRegex.some(isOverlapped);
       });
@@ -168,7 +213,7 @@ export class MiddlewareBuilder implements MiddlewareConsumer {
         return this.routeInfoPathExtractor.extractPathsFrom(route).map(
           path =>
             pathToRegexp(
-              LegacyRouteConverter.tryConvert(path.replace(/\$$/, ''), {
+              LegacyRouteConverter.tryConvert(toServedPath(path), {
                 logs: false,
               }),
               { sensitive: true },

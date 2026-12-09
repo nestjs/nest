@@ -93,6 +93,19 @@ describe('Fastify FileSend', () => {
         expect(statusCode).toBe(500);
       });
   });
+  it('should answer with JSON if the file does not exist and its type is malformed', async () => {
+    const { statusCode, headers, payload } = await app.inject({
+      method: 'GET',
+      url: '/file/not/exist/malformed-type',
+    });
+
+    expect(statusCode).toBe(500);
+    expect(headers['content-type']).toBe('application/json; charset=utf-8');
+    expect(JSON.parse(payload)).toEqual({
+      statusCode: 500,
+      message: 'Internal server error',
+    });
+  });
   it('should answer a HEAD request with the headers of a file', async () => {
     return app
       .inject({ url: '/file/with/headers', method: 'HEAD' })
@@ -120,6 +133,48 @@ describe('Fastify FileSend', () => {
         expect(statusCode).toBe(200);
       });
   });
+
+  afterEach(async () => {
+    await app.close();
+  });
+});
+
+describe('Fastify static assets', () => {
+  let app: NestFastifyApplication;
+
+  beforeEach(async () => {
+    const modRef = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+
+    app = modRef.createNestApplication(new FastifyAdapter());
+    app.useStaticAssets({
+      root: join(process.cwd(), 'integration/send-files/src'),
+      prefix: '/static/',
+    });
+    await app.init();
+  });
+
+  it('should serve a file', async () => {
+    const { statusCode } = await app.inject({
+      method: 'GET',
+      url: '/static/non-file.ts',
+    });
+    expect(statusCode).toBe(200);
+  });
+
+  /**
+   * The plugin refuses these paths, as plain Fastify does with a 403. The
+   * answer must not be a 500, which is for a server fault.
+   */
+  it.each(['/static/a%00', '/static/%00', '/static/%5Ca.txt'])(
+    'should answer 403 for the path %s that the plugin refuses',
+    async url => {
+      const { statusCode, json } = await app.inject({ method: 'GET', url });
+      expect(statusCode).toBe(403);
+      expect(json()).toEqual({ statusCode: 403, message: 'Forbidden' });
+    },
+  );
 
   afterEach(async () => {
     await app.close();

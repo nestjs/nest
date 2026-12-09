@@ -36,8 +36,7 @@ export class UnprocessableEntityException extends HttpException {
   constructor(
     objectOrError?: any,
     descriptionOrOptions:
-      | string
-      | HttpExceptionOptions = 'Unprocessable Entity',
+      string | HttpExceptionOptions = 'Unprocessable Entity',
   ) {
     const { description = 'Unprocessable Entity', httpExceptionOptions } =
       HttpException.extractDescriptionAndOptionsFrom(descriptionOrOptions);

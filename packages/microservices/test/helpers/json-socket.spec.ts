@@ -4,6 +4,8 @@ import { DrainTimeoutException } from '../../errors/drain-timeout.exception.js';
 import { IncompleteMessageTimeoutException } from '../../errors/incomplete-message-timeout.exception.js';
 import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
 import { MaxSendBufferSizeExceededException } from '../../errors/max-send-buffer-size-exceeded.exception.js';
+import { MessageReceiveTimeoutException } from '../../errors/message-receive-timeout.exception.js';
+import { PendingMessagesTimeoutException } from '../../errors/pending-messages-timeout.exception.js';
 import { JsonSocket } from '../../helpers/json-socket.js';
 
 function makeSocketStub(): any {
@@ -66,6 +68,66 @@ describe('JsonSocket', () => {
     });
   });
 
+  describe('handleData – packets arriving in many small reads', () => {
+    let bufferFrom: ReturnType<typeof vi.spyOn>;
+    const countFlattenings = () =>
+      bufferFrom.mock.calls.filter(([, encoding]) => encoding === 'utf16le')
+        .length;
+
+    beforeEach(() => {
+      jsonSocket = new JsonSocket(socketStub, {
+        incompleteMessageTimeout: 0,
+        messageReceiveTimeout: 0,
+      });
+      bufferFrom = vi.spyOn(Buffer, 'from');
+    });
+    afterEach(() => {
+      bufferFrom.mockRestore();
+    });
+
+    it('flattens the buffer of a packet that arrives a character per read', () => {
+      // Each appended read would otherwise stay a piece of its own until the
+      // packet is complete
+      const body = JSON.stringify('x'.repeat(5000));
+      (jsonSocket as any).handleData(`${body.length}#`);
+      for (const character of body) {
+        (jsonSocket as any).handleData(character);
+      }
+
+      expect(countFlattenings()).toBeGreaterThan(0);
+      expect(countFlattenings()).toBeLessThan(10);
+      expect(received).toEqual(['x'.repeat(5000)]);
+    });
+
+    it('does not flatten the buffer for reads of an ordinary size', () => {
+      const body = JSON.stringify('x'.repeat(2048 * 1024));
+      (jsonSocket as any).handleData(`${body.length}#`);
+      for (let i = 0; i < body.length; i += 1024) {
+        (jsonSocket as any).handleData(body.substring(i, i + 1024));
+      }
+
+      expect(countFlattenings()).toBe(0);
+      expect(received).toEqual(['x'.repeat(2048 * 1024)]);
+    });
+
+    it('keeps a surrogate pair that is split across reads intact', () => {
+      const text = 'a'.repeat(1021) + '😀';
+      const body = JSON.stringify(text);
+      (jsonSocket as any).handleData(`${body.length}#`);
+      for (const character of body.substring(0, 1022)) {
+        (jsonSocket as any).handleData(character);
+      }
+      expect(countFlattenings()).toBe(0);
+      // The 1024th read ends between the halves of the pair, and the buffer
+      // is flattened right after it
+      (jsonSocket as any).handleData('\uD83D');
+      expect(countFlattenings()).toBe(1);
+      (jsonSocket as any).handleData('\uDE00"');
+
+      expect(received).toEqual([text]);
+    });
+  });
+
   describe('handleData – pipelined messages (stack-overflow regression)', () => {
     it('processes many small pipelined frames without a stack overflow', () => {
       /**
@@ -113,6 +175,36 @@ describe('JsonSocket', () => {
       }).toThrow(MaxPacketLengthExceededException);
     });
 
+    it('rejects a packet declaring more than maxBufferSize before buffering any of it', () => {
+      const errors: string[] = [];
+      socketStub.on('error', (message: string) => errors.push(message));
+      const tiny = new JsonSocket(socketStub, { maxBufferSize: 10 });
+      (tiny as any).handleData('11#{"a"');
+
+      expect(errors).toEqual([
+        new MaxPacketLengthExceededException(11).message,
+      ]);
+      expect(socketStub.destroy).toHaveBeenCalledOnce();
+      expect((tiny as any).buffer).toBe('');
+      expect((tiny as any).contentLength).toBeNull();
+    });
+
+    it('accepts a packet declaring exactly maxBufferSize', () => {
+      const json = JSON.stringify({ a: 'xxxx' });
+      const tiny = new JsonSocket(socketStub, { maxBufferSize: json.length });
+      (tiny as any).handleData(`${json.length}#`);
+      (tiny as any).handleData(json);
+
+      expect(received).toEqual([{ a: 'xxxx' }]);
+    });
+
+    it('throws CorruptedPacketLengthException for a negative length prefix', () => {
+      expect(() => (jsonSocket as any).handleData('-1#{}')).toThrow(
+        CorruptedPacketLengthException,
+      );
+      expect((jsonSocket as any).contentLength).toBeNull();
+    });
+
     it('does not keep data without a delimiter beyond the size of a content length', () => {
       // Every read scans the buffered data for the delimiter, so data that
       // never contains one must not pile up and be scanned again and again.
@@ -129,7 +221,9 @@ describe('JsonSocket', () => {
 
       expect(Math.max(...bufferLengths)).toBe(32);
       expect(bufferLengths[32]).toBe(0);
-      expect(errors).toHaveLength(3);
+      // Nothing is read after the error
+      expect(bufferLengths.slice(32).every(length => length === 0)).toBe(true);
+      expect(errors).toHaveLength(1);
       expect(errors[0]).toBeInstanceOf(CorruptedPacketLengthException);
     });
 
@@ -140,14 +234,16 @@ describe('JsonSocket', () => {
       expect(received).toEqual([{ x: 1234 }]);
     });
 
-    it('resets state after a corrupted length so subsequent valid frames are processed', () => {
+    it('ignores what the peer sends after a corrupted length', () => {
       expect(() => (jsonSocket as any).handleData('bad#')).toThrow(
         CorruptedPacketLengthException,
       );
-      // After the error the socket state must be clean
+      // The connection is being closed, and where the next packet starts can
+      // no longer be told
       (jsonSocket as any).handleData(frame({ ok: true }));
-      expect(received).toHaveLength(1);
-      expect(received[0]).toEqual({ ok: true });
+      expect(received).toHaveLength(0);
+      expect((jsonSocket as any).buffer).toBe('');
+      expect((jsonSocket as any).contentLength).toBeNull();
     });
   });
 
@@ -219,6 +315,107 @@ describe('JsonSocket', () => {
 
       (jsonSocket as any).handleData('999999#partial');
       vi.advanceTimersByTime(10_000);
+
+      expect(socket.destroy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('message receive timeout', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('drops a peer that keeps a packet incomplete by sending a little now and then', () => {
+      const socket = makeSocketStub();
+      const errors: string[] = [];
+      socket.on('error', (message: string) => errors.push(message));
+      const jsonSocket = new JsonSocket(socket, {
+        incompleteMessageTimeout: 1000,
+        messageReceiveTimeout: 3000,
+      });
+
+      (jsonSocket as any).handleData('100#');
+      for (let i = 0; i < 3; i++) {
+        vi.advanceTimersByTime(900);
+        (jsonSocket as any).handleData('a');
+      }
+      vi.advanceTimersByTime(299);
+      expect(socket.destroy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+
+      expect(socket.destroy).toHaveBeenCalledOnce();
+      expect(errors).toEqual([
+        new MessageReceiveTimeoutException(3, 3000).message,
+      ]);
+      expect((jsonSocket as any).buffer).toBe('');
+    });
+
+    it('gives every packet its own time', () => {
+      const socket = makeSocketStub();
+      const received: unknown[] = [];
+      socket.on('message', (msg: unknown) => received.push(msg));
+      const jsonSocket = new JsonSocket(socket, {
+        incompleteMessageTimeout: 0,
+        messageReceiveTimeout: 1000,
+      });
+      const first = frame({ n: 1 });
+      const second = frame({ n: 2 });
+
+      (jsonSocket as any).handleData(first.slice(0, 4));
+      vi.advanceTimersByTime(900);
+      // Completes the first packet and starts the second one
+      (jsonSocket as any).handleData(first.slice(4) + second.slice(0, 4));
+      vi.advanceTimersByTime(900);
+      (jsonSocket as any).handleData(second.slice(4));
+      vi.advanceTimersByTime(10_000);
+
+      expect(received).toEqual([{ n: 1 }, { n: 2 }]);
+      expect(socket.destroy).not.toHaveBeenCalled();
+    });
+
+    it('does not count the time reading is suspended due to backpressure', () => {
+      const socket = makeSocketStub();
+      const errors: string[] = [];
+      socket.on('error', (message: string) => errors.push(message));
+      const jsonSocket = new JsonSocket(socket, {
+        incompleteMessageTimeout: 0,
+        messageReceiveTimeout: 1000,
+      });
+
+      socket.emit('data', Buffer.from('100#partial'));
+      vi.advanceTimersByTime(500);
+      socket.write.mockReturnValue(false);
+      jsonSocket.sendMessage({ response: 'ok' });
+      vi.advanceTimersByTime(5000);
+      expect(socket.destroy).not.toHaveBeenCalled();
+
+      socket.emit('drain');
+      vi.advanceTimersByTime(499);
+      expect(socket.destroy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+
+      expect(socket.destroy).toHaveBeenCalledOnce();
+      expect(errors).toEqual([
+        new MessageReceiveTimeoutException(7, 1000).message,
+      ]);
+    });
+
+    it('can be disabled with 0', () => {
+      const socket = makeSocketStub();
+      const jsonSocket = new JsonSocket(socket, {
+        incompleteMessageTimeout: 1000,
+        messageReceiveTimeout: 0,
+      });
+
+      (jsonSocket as any).handleData('100#');
+      for (let i = 0; i < 20; i++) {
+        vi.advanceTimersByTime(900);
+        (jsonSocket as any).handleData('a');
+      }
 
       expect(socket.destroy).not.toHaveBeenCalled();
     });
@@ -352,6 +549,200 @@ describe('JsonSocket', () => {
 
       expect(received).toHaveLength(3);
       expect(socket.pause).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('pauseMessages', () => {
+    it('emits no further frame of a read until messages are resumed', () => {
+      socketStub.on('message', () => {
+        if (received.length === 2) {
+          jsonSocket.pauseMessages();
+        }
+      });
+
+      (jsonSocket as any).handleData(
+        frame({ n: 1 }) + frame({ n: 2 }) + frame({ n: 3 }) + frame({ n: 4 }),
+      );
+      expect(received).toEqual([{ n: 1 }, { n: 2 }]);
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
+    });
+
+    it('keeps reading until more than maxBufferSize characters wait', () => {
+      const socket = makeSocketStub();
+      const jsonSocket = new JsonSocket(socket, { maxBufferSize: 100 });
+      const messages: unknown[] = [];
+      socket.on('message', (msg: unknown) => messages.push(msg));
+      const packet = frame({ text: 'x'.repeat(30) }); // 46 characters
+
+      jsonSocket.pauseMessages();
+      (jsonSocket as any).handleData(packet + packet);
+      // A peer that leaves is still noticed
+      expect(socket.pause).not.toHaveBeenCalled();
+
+      (jsonSocket as any).handleData(packet);
+      expect(socket.pause).toHaveBeenCalledOnce();
+      expect(messages).toEqual([]);
+
+      jsonSocket.resumeMessages();
+      expect(socket.resume).toHaveBeenCalledOnce();
+      expect(messages).toHaveLength(3);
+    });
+
+    it('does not time out complete frames that wait to be emitted', () => {
+      vi.useFakeTimers();
+      try {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket);
+        jsonSocket.pauseMessages();
+        socket.emit('data', Buffer.from(frame({ n: 1 })));
+
+        // The peer waits for its replies meanwhile
+        vi.advanceTimersByTime(600_000);
+        expect(socket.destroy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not count the time messages are paused against the peer', () => {
+      vi.useFakeTimers();
+      try {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, {
+          incompleteMessageTimeout: 1000,
+          messageReceiveTimeout: 3000,
+        });
+        socket.emit('data', Buffer.from('100#partial'));
+        vi.advanceTimersByTime(500);
+
+        jsonSocket.pauseMessages();
+        vi.advanceTimersByTime(10_000);
+        expect(socket.destroy).not.toHaveBeenCalled();
+
+        jsonSocket.resumeMessages();
+        vi.advanceTimersByTime(999);
+        expect(socket.destroy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(socket.destroy).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    describe('while reading is suspended', () => {
+      const packet = frame({ text: 'x'.repeat(100) });
+
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('drops a peer none of whose messages settles for drainTimeout', () => {
+        const socket = makeSocketStub();
+        const errors: string[] = [];
+        socket.on('error', (message: string) => errors.push(message));
+        const jsonSocket = new JsonSocket(socket, {
+          maxBufferSize: 100,
+          drainTimeout: 1000,
+        });
+        jsonSocket.pauseMessages();
+        (jsonSocket as any).handleData(packet);
+        expect(socket.pause).toHaveBeenCalledOnce();
+
+        // With reading suspended, a peer that left would not be noticed
+        vi.advanceTimersByTime(999);
+        expect(socket.destroy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+
+        expect(socket.destroy).toHaveBeenCalledOnce();
+        expect(errors).toEqual([
+          new PendingMessagesTimeoutException(packet.length, 1000).message,
+        ]);
+      });
+
+      it('keeps a peer whose messages are resumed in time', () => {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, {
+          maxBufferSize: 100,
+          drainTimeout: 1000,
+        });
+        jsonSocket.pauseMessages();
+        (jsonSocket as any).handleData(packet);
+        vi.advanceTimersByTime(500);
+        jsonSocket.resumeMessages();
+
+        vi.advanceTimersByTime(10_000);
+        expect(socket.destroy).not.toHaveBeenCalled();
+      });
+
+      it('keeps the peer when drainTimeout is 0', () => {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, {
+          maxBufferSize: 100,
+          drainTimeout: 0,
+        });
+        jsonSocket.pauseMessages();
+        (jsonSocket as any).handleData(packet);
+
+        vi.advanceTimersByTime(600_000);
+        expect(socket.destroy).not.toHaveBeenCalled();
+      });
+    });
+
+    it('drops the frames waiting once the connection is torn down', () => {
+      jsonSocket.pauseMessages();
+      (jsonSocket as any).handleData(frame({ n: 1 }));
+      socketStub.destroyed = true;
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([]);
+    });
+
+    it('still emits the frames of a peer that ended the connection after them', () => {
+      jsonSocket.pauseMessages();
+      (jsonSocket as any).handleData(frame({ n: 1 }) + frame({ n: 2 }));
+      socketStub.readableEnded = true;
+      socketStub.destroyed = true;
+      socketStub.emit('close');
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }]);
+    });
+
+    it('emits nothing while the outgoing buffer is still backed up', () => {
+      (jsonSocket as any).handleData(frame({ n: 1 }));
+      jsonSocket.pauseMessages();
+      (jsonSocket as any).handleData(frame({ n: 2 }));
+      socketStub.write.mockReturnValue(false);
+      jsonSocket.sendMessage({ some: 'payload' });
+      expect(socketStub.pause).toHaveBeenCalledOnce();
+
+      jsonSocket.resumeMessages();
+      expect(socketStub.resume).not.toHaveBeenCalled();
+      expect(received).toEqual([{ n: 1 }]);
+
+      socketStub.emit('drain');
+      expect(socketStub.resume).toHaveBeenCalledOnce();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }]);
+    });
+
+    it('emits nothing after a drain while messages are paused', () => {
+      socketStub.write.mockReturnValue(false);
+      jsonSocket.sendMessage({ some: 'payload' });
+      jsonSocket.pauseMessages();
+      socketStub.emit('drain');
+      // Reading goes on while fewer than maxBufferSize characters wait
+      expect(socketStub.resume).toHaveBeenCalledOnce();
+
+      (jsonSocket as any).handleData(frame({ n: 1 }));
+      expect(received).toEqual([]);
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }]);
     });
   });
 

@@ -145,6 +145,83 @@ describe('InstanceWrapper', () => {
 
         expect(wrapper.isDependencyTreeStatic()).toBe(false);
       });
+      it('should recompute when a deep transitive dependency changes after static introspection', () => {
+        const wrapper = new InstanceWrapper({});
+        const dependency = new InstanceWrapper({});
+        const nestedDependency = new InstanceWrapper({});
+        wrapper.addCtorMetadata(0, dependency);
+        dependency.addCtorMetadata(0, nestedDependency);
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+
+        nestedDependency.addCtorMetadata(
+          0,
+          new InstanceWrapper({
+            scope: Scope.REQUEST,
+          }),
+        );
+
+        expect(dependency.isDependencyTreeStatic()).toBe(false);
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+      });
+      it('should recompute when a transitive dependency changes after a non-static introspection skipped it', () => {
+        const wrapper = new InstanceWrapper({});
+        const requestScoped = new InstanceWrapper({ scope: Scope.REQUEST });
+        const dependency = new InstanceWrapper({});
+        wrapper.addCtorMetadata(0, requestScoped);
+        wrapper.addCtorMetadata(1, dependency);
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+
+        dependency.addCtorMetadata(0, new InstanceWrapper({}));
+
+        expect(dependency.isDependencyTreeStatic()).toBe(true);
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+
+        dependency.addCtorMetadata(
+          1,
+          new InstanceWrapper({
+            scope: Scope.REQUEST,
+          }),
+        );
+
+        expect(dependency.isDependencyTreeStatic()).toBe(false);
+      });
+      it('should not reset ancestors when the same dependency is added again at the same index', () => {
+        const wrapper = new InstanceWrapper({});
+        const dependency = new InstanceWrapper({});
+        wrapper.addCtorMetadata(0, dependency);
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+
+        const resetSpy = vi.spyOn(
+          InstanceWrapper.prototype as any,
+          'resetDependencyTreeState',
+        );
+        try {
+          wrapper.addCtorMetadata(0, dependency);
+          expect(resetSpy).not.toHaveBeenCalled();
+        } finally {
+          resetSpy.mockRestore();
+        }
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+      });
+      it('should stop the ancestor walk at wrappers that were never introspected', () => {
+        const root = new InstanceWrapper({});
+        const middle = new InstanceWrapper({});
+        const leaf = new InstanceWrapper({});
+        root.addCtorMetadata(0, middle);
+        middle.addCtorMetadata(0, leaf);
+
+        const resetSpy = vi.spyOn(
+          InstanceWrapper.prototype as any,
+          'resetDependencyTreeState',
+        );
+        try {
+          leaf.addCtorMetadata(0, new InstanceWrapper({}));
+          expect(resetSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          resetSpy.mockRestore();
+        }
+        expect(root.isDependencyTreeStatic()).toBe(true);
+      });
     });
     describe('when statically scoped', () => {
       describe('dependencies, properties, enhancers', () => {
@@ -251,6 +328,49 @@ describe('InstanceWrapper', () => {
   });
 
   describe('isDependencyTreeDurable', () => {
+    it('should recompute when transitive dependencies change after durable introspection', () => {
+      const wrapper = new InstanceWrapper({});
+      const dependency = new InstanceWrapper({});
+      wrapper.addCtorMetadata(0, dependency);
+      dependency.addCtorMetadata(
+        0,
+        new InstanceWrapper({ scope: Scope.REQUEST, durable: true }),
+      );
+      expect(wrapper.isDependencyTreeDurable()).toBe(true);
+
+      dependency.addCtorMetadata(
+        1,
+        new InstanceWrapper({ scope: Scope.REQUEST }),
+      );
+
+      expect(wrapper.isDependencyTreeDurable()).toBe(false);
+    });
+    it('should recompute when a dependency whose static flag was invalidated changes', () => {
+      const wrapper = new InstanceWrapper({});
+      const dependency = new InstanceWrapper({});
+      const replaced = new InstanceWrapper({});
+      const nested = new InstanceWrapper({});
+      dependency.addCtorMetadata(0, replaced);
+      dependency.addCtorMetadata(0, nested);
+      wrapper.addCtorMetadata(0, dependency);
+      wrapper.addCtorMetadata(
+        1,
+        new InstanceWrapper({ scope: Scope.REQUEST, durable: true }),
+      );
+      expect(wrapper.isDependencyTreeDurable()).toBe(true);
+
+      // "dependency" is still registered as a parent of "replaced", so this
+      // invalidates its (static) flag
+      replaced.addCtorMetadata(
+        0,
+        new InstanceWrapper({ scope: Scope.REQUEST }),
+      );
+      expect(replaced.isDependencyTreeStatic()).toBe(false);
+
+      nested.addCtorMetadata(0, new InstanceWrapper({ scope: Scope.REQUEST }));
+
+      expect(wrapper.isDependencyTreeDurable()).toBe(false);
+    });
     describe('when circular reference and default scope', () => {
       it('should return false', () => {
         const wrapper = new InstanceWrapper();
@@ -1082,6 +1202,13 @@ describe('InstanceWrapper', () => {
   });
 
   describe('mergeWith', () => {
+    it('should no longer be an alias once merged with a provider', () => {
+      const wrapper = new InstanceWrapper({ isAlias: true });
+      wrapper.mergeWith({ useClass: TestClass, provide: 'token' });
+
+      expect(wrapper.isAlias).toBe(false);
+    });
+
     describe('when provider is a ValueProvider', () => {
       it('should provide the given value in the STATIC_CONTEXT', () => {
         const wrapper = new InstanceWrapper();
@@ -1093,6 +1220,19 @@ describe('InstanceWrapper', () => {
         expect(wrapper.getInstanceByContextId(STATIC_CONTEXT).instance).toBe(
           'value',
         );
+      });
+
+      it('should provide undefined when the value is undefined', () => {
+        const wrapper = new InstanceWrapper({ metatype: TestClass });
+        wrapper.mergeWith({
+          useValue: undefined,
+          provide: 'token',
+        });
+
+        const host = wrapper.getInstanceByContextId(STATIC_CONTEXT);
+        expect(host.instance).toBeUndefined();
+        expect(host.isResolved).toBe(true);
+        expect(wrapper.metatype).toBeNull();
       });
     });
 
@@ -1196,6 +1336,50 @@ describe('InstanceWrapper', () => {
         expect(instance).toBeNull();
         expect(isResolved).toBe(false);
         expect(isPending).toBeFalsy();
+      });
+
+      it('should drop the previous scope when the given factory has none', () => {
+        const wrapper = new InstanceWrapper({
+          scope: Scope.REQUEST,
+          durable: true,
+        });
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+
+        wrapper.mergeWith({ provide: 'token', useFactory: () => 'value' });
+
+        expect(wrapper.scope).toBe(Scope.DEFAULT);
+        expect(wrapper.durable).toBeUndefined();
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+      });
+
+      it('should take the scope and durability of the given factory', () => {
+        const wrapper = new InstanceWrapper();
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+
+        wrapper.mergeWith({
+          provide: 'token',
+          useFactory: () => 'value',
+          scope: Scope.REQUEST,
+          durable: true,
+        });
+
+        expect(wrapper.scope).toBe(Scope.REQUEST);
+        expect(wrapper.durable).toBe(true);
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+        expect(wrapper.isDependencyTreeDurable()).toBe(true);
+      });
+
+      it('should support transient instances after taking a transient scope', () => {
+        const wrapper = new InstanceWrapper();
+        wrapper.mergeWith({
+          provide: 'token',
+          useFactory: () => 'value',
+          scope: Scope.TRANSIENT,
+        });
+
+        expect(() =>
+          wrapper.getInstanceByContextId(STATIC_CONTEXT, 'inquirer'),
+        ).not.toThrow();
       });
 
       describe('and it has injected dependencies', () => {

@@ -117,15 +117,72 @@ class FilesController {
   }
 }
 
+@Controller('reports')
+class ReportsController {
+  @Get('*')
+  read() {
+    return 'read';
+  }
+
+  @Get()
+  about() {
+    return RETURN_VALUE;
+  }
+}
+
+@Controller('thumbnails')
+class ThumbnailsController {
+  @Get(':id.png')
+  thumbnail() {
+    return RETURN_VALUE;
+  }
+
+  @Get(':id')
+  findOne() {
+    return RETURN_VALUE;
+  }
+}
+
+@Controller('docs')
+class DocsController {
+  @Get(':page')
+  findOne() {
+    return RETURN_VALUE;
+  }
+
+  @Get('*')
+  findAll() {
+    return RETURN_VALUE;
+  }
+}
+
 @Module({
-  controllers: [UsersController, FilesController],
+  controllers: [
+    UsersController,
+    FilesController,
+    ReportsController,
+    DocsController,
+    ThumbnailsController,
+  ],
 })
 class RouteMatchingModule {
   configure(consumer: MiddlewareConsumer) {
     consumer
       .apply((req, res, next) => res.end(MIDDLEWARE_VALUE))
-      .exclude('users/login', 'files/public')
-      .forRoutes(UsersController, FilesController);
+      .exclude(
+        'users/login',
+        'files/public',
+        'reports',
+        'docs/:page',
+        'thumbnails/:id.png',
+      )
+      .forRoutes(
+        UsersController,
+        FilesController,
+        ReportsController,
+        DocsController,
+        ThumbnailsController,
+      );
   }
 }
 
@@ -208,6 +265,45 @@ describe('Exclude middleware (fastify) - request targets', () => {
   });
 });
 
+describe.each([
+  ['"routerOptions"', { routerOptions: { useSemicolonDelimiter: true } }],
+  ['the top-level option', { useSemicolonDelimiter: true }],
+])(
+  'Exclude middleware (fastify) - path ending at a semicolon (%s)',
+  (_, options) => {
+    let app: INestApplication;
+
+    beforeEach(async () => {
+      app = (
+        await Test.createTestingModule({
+          imports: [RequestTargetModule],
+        }).compile()
+      ).createNestApplication<NestFastifyApplication>(
+        new FastifyAdapter(options),
+      );
+
+      await listenOnLoopback(app);
+      await app.getHttpAdapter().getInstance().ready();
+    });
+
+    afterEach(async () => {
+      await app.close();
+    });
+
+    it(`should not exclude "/profiles/1;/avatar", which the router serves with "/profiles/:id"`, () => {
+      return request(app.getHttpServer())
+        .get('/profiles/1;/avatar')
+        .expect(200, MIDDLEWARE_VALUE);
+    });
+
+    it(`should exclude "/profiles/1/avatar;size=1", which the router serves with "/profiles/:id/avatar"`, () => {
+      return request(app.getHttpServer())
+        .get('/profiles/1/avatar;size=1')
+        .expect(200, RETURN_VALUE);
+    });
+  },
+);
+
 describe('Exclude middleware (fastify) - route matching', () => {
   let app: INestApplication;
 
@@ -241,6 +337,27 @@ describe('Exclude middleware (fastify) - route matching', () => {
         .expect(200, MIDDLEWARE_VALUE);
     });
 
+    it(`should not exclude "/reports/", which the router serves with "/reports/*"`, () => {
+      return request(app.getHttpServer())
+        .get('/reports/')
+        .expect(200, MIDDLEWARE_VALUE);
+    });
+
+    it(`should exclude "/docs/:page" endpoint for a parameter of 100 characters`, () => {
+      return request(app.getHttpServer())
+        .get(`/docs/${'a'.repeat(100)}`)
+        .expect(200, RETURN_VALUE);
+    });
+
+    it(`should not exclude a longer "/docs/:page" parameter, which the router serves with "/docs/*"`, async () => {
+      await request(app.getHttpServer())
+        .get(`/docs/${'a'.repeat(101)}`)
+        .expect(200, MIDDLEWARE_VALUE);
+      await request(app.getHttpServer())
+        .get(`/docs/internal${'%2F.'.repeat(50)}`)
+        .expect(200, MIDDLEWARE_VALUE);
+    });
+
     it(`should not exclude "/files/public/", which the router serves with "/files/*"`, () => {
       return request(app.getHttpServer())
         .get('/files/public/')
@@ -260,6 +377,36 @@ describe('Exclude middleware (fastify) - route matching', () => {
         .get('/users/LOGIN')
         .expect(200, RETURN_VALUE);
     });
+
+    it(`should exclude "/thumbnails/7.png" endpoint`, () => {
+      return request(app.getHttpServer())
+        .get('/thumbnails/7.png')
+        .expect(200, RETURN_VALUE);
+    });
+
+    it(`should not exclude "/thumbnails/7.PNG", which the router serves with "/thumbnails/:id"`, () => {
+      return request(app.getHttpServer())
+        .get('/thumbnails/7.PNG')
+        .expect(200, MIDDLEWARE_VALUE);
+    });
+  });
+
+  describe('when the router matches longer parameters', () => {
+    beforeEach(() =>
+      createApp(new FastifyAdapter({ routerOptions: { maxParamLength: 200 } })),
+    );
+
+    it(`should exclude "/docs/:page" endpoint for a parameter of 200 characters`, () => {
+      return request(app.getHttpServer())
+        .get(`/docs/${'a'.repeat(200)}`)
+        .expect(200, RETURN_VALUE);
+    });
+
+    it(`should not exclude a longer "/docs/:page" parameter, which the router serves with "/docs/*"`, () => {
+      return request(app.getHttpServer())
+        .get(`/docs/${'a'.repeat(201)}`)
+        .expect(200, MIDDLEWARE_VALUE);
+    });
   });
 
   describe('when the router ignores a trailing slash', () => {
@@ -272,6 +419,12 @@ describe('Exclude middleware (fastify) - route matching', () => {
     it(`should exclude "/files/public/", which the router serves with "/files/public"`, () => {
       return request(app.getHttpServer())
         .get('/files/public/')
+        .expect(200, RETURN_VALUE);
+    });
+
+    it(`should exclude "/reports/", which the router serves with "/reports" rather than "/reports/*"`, () => {
+      return request(app.getHttpServer())
+        .get('/reports/')
         .expect(200, RETURN_VALUE);
     });
   });

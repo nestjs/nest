@@ -46,6 +46,7 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   public transportId: TransportId = Transport.MQTT;
   protected readonly url: string;
   protected mqttClient: MqttClient;
+  private closeCount = 0;
   protected connectionAttempts = 0;
   protected hasConnected = false;
   protected pendingEventListeners: Array<{
@@ -64,13 +65,20 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   public async listen(
     callback: (err?: unknown, ...optionalParams: unknown[]) => void,
   ) {
+    const closeCount = this.closeCount;
     try {
       // Re-arm the attempts limit so that a restarted server gets a fresh
       // startup window.
       this.connectionAttempts = 0;
       this.hasConnected = false;
 
-      this.mqttClient = await this.createMqttClient();
+      const mqttClient = await this.createMqttClient();
+      if (this.closeCount !== closeCount) {
+        await mqttClient.endAsync().catch(() => {});
+        callback(new Error('Connection closed'));
+        return;
+      }
+      this.mqttClient = mqttClient;
       this.start(callback);
     } catch (err) {
       callback(err);
@@ -112,7 +120,7 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     const registeredPatterns = [...this.messageHandlers.keys()];
     registeredPatterns.forEach(pattern => {
       const handler = this.messageHandlers.get(pattern)!;
-      const { isEventHandler, extras } = handler;
+      const { extras } = handler;
 
       const globalSubscribeOptions = this.getOptionsProp(
         this.options,
@@ -124,15 +132,56 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
           : globalSubscribeOptions;
 
       mqttClient.subscribe(
-        isEventHandler ? pattern : this.getRequestPattern(pattern),
+        this.getSubscriptionTopic(pattern, handler),
         subscribeOptions,
       );
     });
   }
 
-  public close() {
-    this.mqttClient && this.mqttClient.end();
+  public async close() {
+    this.closeCount++;
+    // Reset first, so that the status update of the client being closed is not
+    // taken for the connection that gave up, and a listener registered right
+    // after close() waits for the next listen() instead of attaching to it
+    const mqttClient = this.mqttClient;
+    this.mqttClient = null;
     this.pendingEventListeners = [];
+    if (mqttClient && this.getOptionsProp(this.options, 'gracefulShutdown')) {
+      await this.stopReceivingMessages(mqttClient);
+      await this.waitForHandlersInFlight(
+        this.getOptionsProp(this.options, 'gracePeriod'),
+      );
+    }
+    // Awaited, so that a close() the caller awaits really has the connection
+    // closed, as with the other transports: mqtt closes it on a later tick and
+    // the broker still delivers to it until then. mqtt stops reconnecting,
+    // then waits for the broker to acknowledge the packets in flight (e.g. a
+    // QoS 1 reply). Without a connection that never happens.
+    await mqttClient?.endAsync(!mqttClient.connected);
+  }
+
+  private async stopReceivingMessages(mqttClient: MqttClient) {
+    // On a reconnect, mqtt subscribes again to every topic it has not
+    // unsubscribed from. Turned off, as the client is discarded after close().
+    mqttClient.options.resubscribe = false;
+    const topics = [...this.messageHandlers].map(([pattern, handler]) =>
+      this.getSubscriptionTopic(pattern, handler),
+    );
+    // While disconnected, mqtt would keep the packet for the next connection,
+    // which end() would then wait for. That connection does not resubscribe.
+    if (topics.length === 0 || !mqttClient.connected) {
+      return;
+    }
+    try {
+      await mqttClient.unsubscribeAsync(topics);
+    } catch {
+      // The connection was lost before the broker answered. The next one does
+      // not resubscribe either.
+    }
+  }
+
+  private getSubscriptionTopic(pattern: string, handler: MessageHandler) {
+    return handler.isEventHandler ? pattern : this.getRequestPattern(pattern);
   }
 
   public async createMqttClient(): Promise<MqttClient> {
@@ -168,6 +217,9 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     originalPacket?: Record<string, any>,
   ): Promise<any> {
     const rawPacket = this.parseMessage(buffer.toString());
+    if (this.isOwnReply(channel, rawPacket)) {
+      return;
+    }
     const packet = await this.deserializer.deserialize(rawPacket, { channel });
     const mqttContext = new MqttContext([channel, originalPacket!]);
     if (isUndefined((packet as IncomingRequest).id)) {
@@ -196,6 +248,26 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
       async () =>
         this.transformToObservable(await handler(packet.data, mqttContext)),
       publish,
+    );
+  }
+
+  /**
+   * A filter that ends in "#" also matches the topic this server replies on
+   * ("orders/1/reply"), so the broker hands the server its own replies. Those
+   * are skipped unless a handler's filter targets reply topics.
+   */
+  private isOwnReply(topic: string, packet: Record<string, any>) {
+    const replySuffix = this.getReplyPattern('');
+    return (
+      topic.endsWith(replySuffix) &&
+      !isUndefined(packet?.id) &&
+      isUndefined(packet?.pattern) &&
+      ![...this.messageHandlers.keys()].some(key => {
+        const filter = this.removeHandlerKeySharedPrefix(key);
+        return (
+          filter.endsWith(replySuffix) && this.matchMqttPattern(filter, topic)
+        );
+      })
     );
   }
 
@@ -282,9 +354,12 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
       return this.messageHandlers.get(route) || null;
     }
 
+    // Wildcard filters are matched against the topic itself: decoding moves
+    // its levels around ('/' inside a JSON string is a level separator), so
+    // the decoded topic can match a filter that the topic does not.
     for (const [key, value] of this.messageHandlers) {
       const keyWithoutSharedPrefix = this.removeHandlerKeySharedPrefix(key);
-      if (this.matchMqttPattern(keyWithoutSharedPrefix, route)) {
+      if (this.matchMqttPattern(keyWithoutSharedPrefix, pattern)) {
         return value;
       }
     }
@@ -343,7 +418,8 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
         return;
       }
       if (++this.connectionAttempts === maxConnectionAttempts) {
-        this.close();
+        // The failure that is reported is the connection one, not a close one
+        this.close().catch(closeErr => this.logger.error(closeErr));
         callback?.(err ?? new Error(CONNECTION_FAILED_MESSAGE));
       }
     });

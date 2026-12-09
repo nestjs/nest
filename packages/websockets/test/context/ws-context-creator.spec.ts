@@ -210,6 +210,26 @@ describe('WsContextCreator', () => {
         );
         await expect(proxy(null, 'data')).rejects.toBeInstanceOf(WsException);
       });
+      it('should apply the pipes bound to the parameters of its own handlers', async () => {
+        class Mixin {}
+        class MixedIn {
+          handle(@MessageBody({ transform: () => 'piped' }) data: string) {
+            return data;
+          }
+        }
+        // What mixin helpers copying every property of the prototype do
+        MixedIn.prototype.constructor = Mixin;
+        new InstanceWrapper({ metatype: MixedIn });
+
+        const gateway = new MixedIn();
+        const proxy = contextCreator.create(
+          gateway,
+          gateway.handle,
+          module,
+          'handle',
+        );
+        expect(await proxy(null, 'data')).toBe('piped');
+      });
     });
   });
 
@@ -279,6 +299,178 @@ describe('WsContextCreator', () => {
       expect(consumerApplySpy).toHaveBeenCalled();
     });
   });
+  describe('createPipesFn without pipes', () => {
+    const param = (
+      index: number,
+      extractValue: (...args: any[]) => unknown,
+      type: number | string = 'test',
+    ) => ({ index, type, data: undefined as any, pipes: [], extractValue });
+
+    it('fills the args without returning a promise', () => {
+      const pipesFn = contextCreator.createPipesFn(
+        [],
+        [
+          param(1, (first: unknown) => first),
+          param(0, (_first: unknown, second: unknown) => second),
+        ],
+      )!;
+      const args: unknown[] = [undefined, undefined];
+
+      expect(pipesFn(args, 'a', 'b')).toBeUndefined();
+      expect(args).toEqual(['b', 'a']);
+    });
+    it('settles a thenable value, calling "then()" once', async () => {
+      const thenable = { then: vi.fn(resolve => resolve('settled')) };
+      const pipesFn = contextCreator.createPipesFn(
+        [],
+        [param(0, () => thenable)],
+      )!;
+      const args: unknown[] = [undefined];
+
+      await pipesFn(args);
+
+      expect(args).toEqual(['settled']);
+      expect(thenable.then).toHaveBeenCalledOnce();
+    });
+    it('runs every extractor and rejects with the first error', async () => {
+      const first = new Error('first');
+      const last = vi.fn(() => 'last');
+      const pipesFn = contextCreator.createPipesFn(
+        [],
+        [
+          param(0, () => {
+            throw first;
+          }),
+          param(1, () => {
+            throw new Error('second');
+          }),
+          param(2, last),
+        ],
+      )!;
+
+      await expect(pipesFn([])).rejects.toBe(first);
+      expect(last).toHaveBeenCalledOnce();
+    });
+    it('rejects with an extractor error before an earlier thenable rejects', async () => {
+      const error = new Error('extractor');
+      const thenable = {
+        then: vi.fn((_resolve, reject) => reject(new Error('thenable'))),
+      };
+      const pipesFn = contextCreator.createPipesFn(
+        [],
+        [
+          param(0, () => thenable),
+          param(1, () => {
+            throw error;
+          }),
+        ],
+      )!;
+
+      await expect(pipesFn([])).rejects.toBe(error);
+      expect(thenable.then).toHaveBeenCalledOnce();
+    });
+  });
+  describe('createPipesFn with pipes', () => {
+    it('runs the global pipes, then the param pipes, with the metadata of the param on every call', async () => {
+      const globalPipe = { transform: vi.fn(async value => `${value}-g`) };
+      const paramPipe = { transform: vi.fn(value => `${value}-p`) };
+      const pipesFn = contextCreator.createPipesFn(
+        [globalPipe],
+        [
+          {
+            index: 0,
+            type: 'test',
+            data: 'id',
+            pipes: [paramPipe],
+            extractValue: () => '42',
+          },
+          {
+            index: 1,
+            type: 'test',
+            data: undefined as any,
+            pipes: [],
+            extractValue: () => '7',
+          },
+        ],
+      )!;
+      const args: unknown[] = [undefined, undefined];
+
+      await pipesFn(args);
+      await pipesFn(args);
+
+      expect(args).toEqual(['42-g-p', '7-g']);
+      expect(globalPipe.transform).toHaveBeenCalledTimes(4);
+      expect(globalPipe.transform).toHaveBeenCalledWith('42', {
+        metatype: undefined,
+        type: 'custom',
+        data: 'id',
+        schema: undefined,
+      });
+      expect(paramPipe.transform).toHaveBeenCalledTimes(2);
+    });
+    it('keeps a pipeless param synchronous next to a piped one', async () => {
+      const pipe = { transform: vi.fn(async value => `${value}-p`) };
+      const pipesFn = contextCreator.createPipesFn(
+        [],
+        [
+          {
+            index: 0,
+            type: 'test',
+            data: undefined as any,
+            pipes: [pipe],
+            extractValue: () => 'a',
+          },
+          {
+            index: 1,
+            type: 'test',
+            data: undefined as any,
+            pipes: [],
+            extractValue: () => 'b',
+          },
+        ],
+      )!;
+      const args: unknown[] = [undefined, undefined];
+
+      const result = pipesFn(args);
+
+      expect(result).toBeInstanceOf(Promise);
+      expect(args[1]).toBe('b');
+      await result;
+      expect(args).toEqual(['a-p', 'b']);
+    });
+    it("starts each param's pipes right after extracting it", async () => {
+      const order: string[] = [];
+      const pipe = {
+        transform: (value: string) => {
+          order.push(`transform ${value}`);
+          return value;
+        },
+      };
+      const query = (index: number) => ({
+        index,
+        type: 'test',
+        data: undefined as any,
+        pipes: [],
+        extractValue: () => {
+          order.push(`extract ${index}`);
+          return `${index}`;
+        },
+      });
+      const pipesFn = contextCreator.createPipesFn(
+        [pipe],
+        [query(0), query(1)],
+      )!;
+
+      await pipesFn([]);
+
+      expect(order).toEqual([
+        'extract 0',
+        'transform 0',
+        'extract 1',
+        'transform 1',
+      ]);
+    });
+  });
   describe('createPipesFn', () => {
     describe('when "paramsOptions" is empty', () => {
       it('returns null', async () => {
@@ -302,6 +494,67 @@ describe('WsContextCreator', () => {
         )!;
         await pipesFn([]);
         expect(pipesFn).toBeTypeOf('function');
+      });
+    });
+    describe('when the pipe of a parameter fails', () => {
+      it('should fail once the pipes of the other parameters have settled', async () => {
+        const error = new WsException('Validation failed');
+        let finishLookup!: () => void;
+        const lookup = new Promise<string>(resolve => {
+          finishLookup = () => resolve('entity');
+        });
+        const param = (index: number, transform: () => unknown) => ({
+          index,
+          type: 'test',
+          data: null!,
+          pipes: [{ transform }],
+          extractValue: () => null,
+        });
+        const pipesFn = contextCreator.createPipesFn(
+          [],
+          [param(1, () => Promise.reject(error)), param(2, () => lookup)],
+        )!;
+
+        let settled = false;
+        const result = pipesFn([]).finally(() => (settled = true));
+        result.catch(() => undefined);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(settled).toBe(false);
+
+        finishLookup();
+        await expect(result).rejects.toBe(error);
+      });
+
+      it('should fail with the error that came first', async () => {
+        const first = new Error('first');
+        const pipesFn = contextCreator.createPipesFn(
+          [],
+          [
+            {
+              index: 1,
+              type: 'test',
+              data: null!,
+              pipes: [
+                {
+                  transform: () =>
+                    new Promise((_, reject) =>
+                      setImmediate(() => reject(new Error('second'))),
+                    ),
+                },
+              ],
+              extractValue: () => null,
+            },
+            {
+              index: 2,
+              type: 'test',
+              data: null!,
+              pipes: [{ transform: () => Promise.reject(first) }],
+              extractValue: () => null,
+            },
+          ],
+        )!;
+
+        await expect(pipesFn([])).rejects.toBe(first);
       });
     });
   });

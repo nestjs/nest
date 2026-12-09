@@ -893,7 +893,12 @@ describe('Middleware (FastifyAdapter)', () => {
     class TestModule {
       configure(consumer: MiddlewareConsumer) {
         consumer
-          .apply((req, res, next) => res.end(MIDDLEWARE_RETURN_VALUE))
+          .apply((req, res, next) => {
+            // A response to HEAD has no body, so the header tells that the
+            // middleware sent it
+            res.setHeader('x-middleware', 'called');
+            res.end(MIDDLEWARE_RETURN_VALUE);
+          })
           .forRoutes({ path: 'abc/def', method: RequestMethod.GET });
       }
     }
@@ -1052,6 +1057,47 @@ describe('Middleware (FastifyAdapter)', () => {
         expect(payload).toEqual(MIDDLEWARE_RETURN_VALUE);
       });
 
+      // The router lower-cases the paths of its routes with "toLowerCase()",
+      // which the "i" flag of a RegExp does not follow for every letter:
+      // "\u0130" lower-cases to "i\u0307" and "\u1E9E" to "\u00DF"
+      it.each([
+        ['\u0130adeler', '/%C4%B0adeler'],
+        ['\u0130adeler', '/i%CC%87adeler'],
+        ['stra\u1E9Ee', '/stra%E1%BA%9Ee'],
+        ['stra\u1E9Ee', '/stra%C3%9Fe'],
+      ])('GET forRoutes(%j) (%s)', async (path, url) => {
+        @Controller(path)
+        class LocalizedController {
+          @Get()
+          findAll() {
+            return 'localized';
+          }
+        }
+
+        @Module({
+          controllers: [LocalizedController],
+        })
+        class LocalizedModule {
+          configure(consumer: MiddlewareConsumer) {
+            consumer
+              .apply((req, res, next) => res.end(MIDDLEWARE_RETURN_VALUE))
+              .forRoutes(LocalizedController);
+          }
+        }
+
+        app = (
+          await Test.createTestingModule({
+            imports: [LocalizedModule],
+          }).compile()
+        ).createNestApplication<NestFastifyApplication>(
+          new FastifyAdapter({ routerOptions: { caseSensitive: false } }),
+        );
+        await listenOnLoopback(app);
+
+        const { payload } = await app.inject({ method: 'GET', url });
+        expect(payload).toEqual(MIDDLEWARE_RETURN_VALUE);
+      });
+
       afterEach(async () => {
         await app.close();
       });
@@ -1105,9 +1151,10 @@ describe('Middleware (FastifyAdapter)', () => {
             method: 'HEAD',
             url: '/abc/def',
           })
-          .then(({ payload }) =>
-            expect(payload).toEqual(MIDDLEWARE_RETURN_VALUE),
-          );
+          .then(({ headers, payload }) => {
+            expect(headers['x-middleware']).toBe('called');
+            expect(payload).toBe('');
+          });
       });
 
       afterEach(async () => {
@@ -1229,8 +1276,16 @@ describe('Middleware (FastifyAdapter)', () => {
       }
     }
 
+    @Controller()
+    class RootController {
+      @Get()
+      root() {
+        return HANDLER_RETURN_VALUE;
+      }
+    }
+
     @Module({
-      controllers: [UsersController],
+      controllers: [UsersController, RootController],
     })
     class AbsoluteFormModule implements NestModule {
       configure(consumer: MiddlewareConsumer) {
@@ -1310,15 +1365,26 @@ describe('Middleware (FastifyAdapter)', () => {
       expect(response.body).toBe(MIDDLEWARE_RETURN_VALUE);
     });
 
+    it('answers an absolute-form request target whose query precedes a "/" with the not-found handler', async () => {
+      await createApp(new FastifyAdapter());
+
+      const response = await sendRawRequest(`http://127.0.0.1:${port}?a/users`);
+      expect(response.statusCode).toBe(404);
+      expect(JSON.parse(response.body)).toEqual({
+        message: `Cannot GET http://127.0.0.1:${port}?a/users`,
+        error: 'Not Found',
+        statusCode: 404,
+      });
+    });
+
     it('does not run the route without its middleware for a request target starting with "*"', async () => {
       await createApp(new FastifyAdapter());
 
       const response = await sendRawRequest('*users');
-      expect(response.statusCode).toBe(404);
-      expect(JSON.parse(response.body)).toEqual({
-        message: 'Cannot GET *users',
-        error: 'Not Found',
-        statusCode: 404,
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.body)).toMatchObject({
+        code: 'FST_ERR_BAD_URL',
+        statusCode: 400,
       });
     });
 
@@ -1397,6 +1463,26 @@ describe('Middleware (FastifyAdapter)', () => {
       }
     }
 
+    // The router reads ":lat,:lng" as one parameter
+    @Controller('geo')
+    class GeoController {
+      @Get(':lat,:lng')
+      find() {
+        handlerCalls.push('geo');
+        return 'geo';
+      }
+    }
+
+    // Both parameters have the same name: the handler gets the last value
+    @Controller('projects/:id/tasks')
+    class TasksController {
+      @Get(':id')
+      findOne(@Param('id') id: string) {
+        handlerCalls.push(`task:${id}`);
+        return `task:${id}`;
+      }
+    }
+
     @Module({
       controllers: [
         UsersController,
@@ -1404,6 +1490,8 @@ describe('Middleware (FastifyAdapter)', () => {
         ActionsController,
         VersionedController,
         FilesController,
+        TasksController,
+        GeoController,
       ],
     })
     class EmptyRouteParamsModule implements NestModule {
@@ -1415,16 +1503,24 @@ describe('Middleware (FastifyAdapter)', () => {
             RangesController,
             ActionsController,
             VersionedController,
+            TasksController,
+            GeoController,
           );
       }
     }
 
-    const createApp = async (adapter = new FastifyAdapter()) => {
+    const createApp = async (
+      adapter = new FastifyAdapter(),
+      globalPrefix?: string,
+    ) => {
       app = (
         await Test.createTestingModule({
           imports: [EmptyRouteParamsModule],
         }).compile()
       ).createNestApplication<NestFastifyApplication>(adapter);
+      if (globalPrefix) {
+        app.setGlobalPrefix(globalPrefix);
+      }
       app.enableVersioning({
         type: VersioningType.HEADER,
         header: 'X-API-Version',
@@ -1493,6 +1589,41 @@ describe('Middleware (FastifyAdapter)', () => {
 
       await expectNotFound('GET', '/ranges/-b');
       await expectNotFound('GET', '/ranges/a-');
+    });
+
+    it('responds with 404 to an empty value of a repeated route parameter name', async () => {
+      await createApp();
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/projects/1/tasks/5',
+      });
+      expect(response.payload).toBe(MIDDLEWARE_RETURN_VALUE);
+
+      await expectNotFound('GET', '/projects//tasks/5');
+      await expectNotFound('HEAD', '/projects//tasks/5');
+      await expectNotFound('GET', '/projects/1/tasks/');
+    });
+
+    it('responds with 404 to an empty value of a parameter name repeated by the global prefix', async () => {
+      await createApp(new FastifyAdapter(), 'tenants/:id');
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/tenants/1/users/5',
+      });
+      expect(response.payload).toBe(MIDDLEWARE_RETURN_VALUE);
+
+      await expectNotFound('GET', '/tenants//users/5');
+    });
+
+    it('responds with 404 to a request a route path read otherwise by the router does not match', async () => {
+      await createApp();
+
+      const response = await app.inject({ method: 'GET', url: '/geo/1,2' });
+      expect(response.payload).toBe(MIDDLEWARE_RETURN_VALUE);
+
+      await expectNotFound('GET', '/geo/12');
     });
 
     it('responds with 404 to an empty route parameter of an @All() route', async () => {

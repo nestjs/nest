@@ -1,6 +1,5 @@
 /* eslint-disable @typescript-eslint/no-redundant-type-constituents */
 import { randomUUID } from 'crypto';
-import { createRequire } from 'module';
 import { EventEmitter } from 'events';
 import {
   EmptyError,
@@ -13,8 +12,10 @@ import {
 import { first, map, retryWhen, scan, skip, switchMap } from 'rxjs/operators';
 import {
   BLOCKED_RMQ_MESSAGE,
+  CONSUMER_CANCELLED_RMQ_MESSAGE,
   DISCONNECTED_RMQ_MESSAGE,
   RMQ_DEFAULT_IS_GLOBAL_PREFETCH_COUNT,
+  RMQ_DEFAULT_MAX_MESSAGE_SIZE,
   RMQ_DEFAULT_NO_ASSERT,
   RMQ_DEFAULT_NOACK,
   RMQ_DEFAULT_PERSISTENT,
@@ -22,20 +23,33 @@ import {
   RMQ_DEFAULT_QUEUE,
   RMQ_DEFAULT_QUEUE_OPTIONS,
   RMQ_DEFAULT_URL,
+  RMQ_MAX_SHORT_STRING_LENGTH,
   UNBLOCKED_RMQ_MESSAGE,
 } from '../constants.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
+import { MaxRmqShortStringLengthExceededException } from '../errors/max-rmq-short-string-length-exceeded.exception.js';
 import { RmqEvents, RmqEventsMap, RmqStatus } from '../events/rmq.events.js';
 import {
   IncomingResponse,
+  PacketMetadata,
   ReadPacket,
   RmqOptions,
   WritePacket,
 } from '../interfaces/index.js';
 import { RmqRecord } from '../record-builders/index.js';
 import { RmqRecordSerializer } from '../serializers/rmq-record.serializer.js';
+import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
-import { loadPackageSync, isFunction, isString } from '@nestjs/common/internal';
+import {
+  loadPackage,
+  loadPackageSync,
+  isFunction,
+  isNil,
+  isObject,
+  isString,
+} from '@nestjs/common/internal';
+import { createRequire } from 'module';
 
 // To enable type safety for RMQ. This cant be uncommented by default
 // because it would require the user to install the amqplib package even if they dont use RabbitMQ
@@ -52,9 +66,21 @@ type ChannelWrapper = any;
 type ConsumeMessage = any;
 type AmqpConnectionManager = any;
 
-let rmqPackage = {} as any; // typeof import('amqp-connection-manager');
+let rmqPackage: any = null; // typeof import('amqp-connection-manager');
 
 const REPLY_QUEUE = 'amq.rabbitmq.reply-to';
+// The message properties that AMQP encodes as short strings
+const SHORT_STRING_PROPERTIES = [
+  'contentType',
+  'contentEncoding',
+  'correlationId',
+  'replyTo',
+  'expiration',
+  'messageId',
+  'type',
+  'userId',
+  'appId',
+];
 
 /**
  * @publicApi
@@ -64,6 +90,7 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
   protected connection$: ReplaySubject<any>;
   protected connectionPromise: Promise<void> | null;
   protected client: AmqpConnectionManager | null = null;
+  private closeCount = 0;
   protected channel: ChannelWrapper | null = null;
   protected pendingEventListeners: Array<{
     event: keyof RmqEvents;
@@ -75,6 +102,7 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
   protected queueOptions: Record<string, any>;
   protected replyQueue: string;
   protected noAssert: boolean;
+  protected maxMessageSize: number;
 
   constructor(protected readonly options: Required<RmqOptions>['options']) {
     super();
@@ -93,46 +121,48 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       this.getOptionsProp(this.options, 'noAssert') ??
       this.queueOptions.noAssert ??
       RMQ_DEFAULT_NO_ASSERT;
-
-    loadPackageSync('amqplib', ClientRMQ.name, () =>
-      createRequire(import.meta.url)('amqplib'),
-    );
-    rmqPackage = loadPackageSync(
-      'amqp-connection-manager',
-      ClientRMQ.name,
-      () => createRequire(import.meta.url)('amqp-connection-manager'),
-    );
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? RMQ_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
   }
 
   public async close(): Promise<void> {
+    this.closeCount++;
     this.handleClose();
-    try {
-      // The channel goes first, as amqplib settles its close on the broker's
-      // reply, which never arrives once the connection is closed. The
-      // connection is still closed when the channel close fails, otherwise it
-      // stays open after close() reported the error.
-      const results = [
-        ...(await Promise.allSettled([this.channel?.close()])),
-        ...(await Promise.allSettled([this.client?.close()])),
-      ];
-      const [failure, ...otherFailures] = results.filter(
-        (result): result is PromiseRejectedResult =>
-          result.status === 'rejected',
-      );
-      otherFailures.forEach(({ reason }) => this.logger.error(reason));
-      if (failure) {
-        throw failure.reason;
-      }
-    } finally {
-      // The state must be reset even when a close fails, otherwise a later
-      // connect() reuses the stale channel and connection.
-      this.channel = null;
-      this.client = null;
-      this.isInitialConnect = true;
-      this.pendingEventListeners = [];
+
+    // Reset first, so that an in-flight `connect()` stops at its next step,
+    // and a `connect()` issued while the channel and connection close starts
+    // a new attempt that this close leaves alone. It also keeps a later
+    // `connect()` from reusing stale channel or connection references.
+    const channel = this.channel;
+    const client = this.client;
+    this.channel = null;
+    this.client = null;
+    this.connectionPromise = null;
+    this.isInitialConnect = true;
+    this.pendingEventListeners = [];
+
+    // The channel goes first, as amqplib settles its close on the broker's
+    // reply, which never arrives once the connection is closed. The
+    // connection is still closed when the channel close fails, otherwise it
+    // stays open after close() reported the error.
+    const results = [
+      ...(await Promise.allSettled([channel?.close()])),
+      ...(await Promise.allSettled([client?.close()])),
+    ];
+    const [failure, ...otherFailures] = results.filter(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    otherFailures.forEach(({ reason }) => this.logger.error(reason));
+    if (failure) {
+      throw failure.reason;
     }
   }
 
@@ -160,43 +190,67 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
     if (this.client) {
       return this.connectionPromise;
     }
+    const closeCount = this.closeCount;
+    if (!rmqPackage) {
+      // Only the first connection waits for the packages. Another connect()
+      // or a close() call may run in the meantime, so the state is checked
+      // again once they are loaded.
+      await this.loadRmqPackage();
+      if (this.client) {
+        return this.connectionPromise;
+      }
+      if (this.closeCount !== closeCount) {
+        throw new Error('Connection closed');
+      }
+    }
     this.client = this.createClient();
+    const client = this.client;
 
-    this.registerErrorListener(this.client);
-    this.registerDisconnectListener(this.client);
-    this.registerConnectListener(this.client);
-    this.registerBlockedListener(this.client);
-    this.registerUnblockedListener(this.client);
+    this.registerErrorListener(client);
+    this.registerDisconnectListener(client);
+    this.registerConnectListener(client);
+    this.registerBlockedListener(client);
+    this.registerUnblockedListener(client);
     this.pendingEventListeners.forEach(({ event, callback }) =>
-      this.client!.on(event, callback),
+      client.on(event, callback),
     );
 
     this.responseEmitter = new EventEmitter();
     this.responseEmitter.setMaxListeners(0);
 
-    const connect$ = this.connect$(this.client);
-    const withDisconnect$ = this.mergeDisconnectEvent(
-      this.client,
-      connect$,
-    ).pipe(switchMap(() => this.createChannel()));
+    const connect$ = this.connect$(client);
+    const withDisconnect$ = this.mergeDisconnectEvent(client, connect$).pipe(
+      switchMap(() => {
+        // A manager closed during its handshake still emits "connect": by
+        // then the client may be a newer attempt's manager, not this one.
+        if (this.client !== client) {
+          throw new Error('Connection closed');
+        }
+        return this.createChannel();
+      }),
+    );
 
-    const withReconnect$ = fromEvent(this.client, RmqEventsMap.CONNECT).pipe(
+    const withReconnect$ = fromEvent(client, RmqEventsMap.CONNECT).pipe(
       skip(1),
     );
     const source$ = merge(withDisconnect$, withReconnect$);
 
     this.connection$ = new ReplaySubject(1);
     source$.subscribe(this.connection$);
-    const client = this.client;
-    const connectionPromise = this.convertConnectionToPromise().catch(
-      async err => {
+    const connectionPromise = this.convertConnectionToPromise()
+      .then(result => {
+        if (this.closeCount !== closeCount) {
+          throw new Error('Connection closed');
+        }
+        return result;
+      })
+      .catch(async err => {
         // A rejected attempt must not be cached: the next `connect()` call
         // has to try again once the broker is reachable, instead of failing
         // forever with the error of the first attempt.
         await this.discardPartialConnection(client);
         throw err;
-      },
-    );
+      });
     this.connectionPromise = connectionPromise;
 
     return connectionPromise;
@@ -229,7 +283,10 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
 
   public createChannel(): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.channel = this.client!.createChannel({
+      if (!this.client) {
+        return reject(new Error('Connection closed'));
+      }
+      this.channel = this.client.createChannel({
         json: false,
         setup: (channel: Channel) => this.setupChannel(channel, resolve),
       });
@@ -243,9 +300,26 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
     });
   }
 
+  private async loadRmqPackage() {
+    // amqp-connection-manager imports amqplib, so amqplib is checked first to
+    // name the package that is actually missing.
+    await loadPackage('amqplib', ClientRMQ.name, () => import('amqplib'));
+    rmqPackage = await loadPackage(
+      'amqp-connection-manager',
+      ClientRMQ.name,
+      () => import('amqp-connection-manager'),
+    );
+  }
+
   public createClient(): AmqpConnectionManager {
     const socketOptions = this.getOptionsProp(this.options, 'socketOptions');
     const urls = this.getOptionsProp(this.options, 'urls') || [RMQ_DEFAULT_URL];
+    // connect() loads the package first; this keeps a direct call working
+    rmqPackage ??= loadPackageSync(
+      'amqp-connection-manager',
+      ClientRMQ.name,
+      () => createRequire(import.meta.url)('amqp-connection-manager'),
+    );
     return rmqPackage.connect(urls, socketOptions);
   }
 
@@ -338,11 +412,24 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
     await channel.consume(
       this.replyQueue,
       (msg: ConsumeMessage | null) => {
+        if (isNil(msg)) {
+          // amqplib calls the consumer with "null" once the broker has
+          // cancelled it (e.g., its queue was deleted). Reading from it would
+          // throw inside amqplib's dispatch and close the connection.
+          this.logger.error(CONSUMER_CANCELLED_RMQ_MESSAGE);
+          if (this.replyQueue === REPLY_QUEUE) {
+            // Direct reply-to consumers cannot recover in-flight replies from
+            // the cancelled consumer tag, so fail pending callers immediately.
+            this.handleClose();
+          }
+          this.consumeChannel(channel).catch(err => this.logger.error(err));
+          return;
+        }
         // Whoever publishes to the reply queue chooses the correlation id, so
         // only the ids of pending requests become event names: an "error"
         // event nobody listens to throws inside amqplib's dispatch, which
         // closes the channel and the connection.
-        const correlationId = msg!.properties.correlationId;
+        const correlationId = msg.properties.correlationId;
         if (this.responseEmitter.listenerCount(correlationId) > 0) {
           this.responseEmitter.emit(correlationId, msg);
         }
@@ -361,6 +448,11 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
 
   public registerDisconnectListener(client: AmqpConnectionManager): void {
     client.addListener(RmqEventsMap.DISCONNECT, (err: any) => {
+      // The state belongs to the current client: a manager that `close()` or
+      // a newer attempt has replaced must not touch it.
+      if (client !== this.client) {
+        return;
+      }
       this._status$.next(RmqStatus.DISCONNECTED);
 
       if (!this.isInitialConnect) {
@@ -372,6 +464,13 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
         this.connectionPromise.catch(() => {});
       }
 
+      // A reply to the direct reply-to queue goes only to the channel that
+      // sent the request, and that channel is gone with the connection: the
+      // pending requests would wait forever.
+      if (this.replyQueue === REPLY_QUEUE) {
+        this.handleClose();
+      }
+
       this.logger.error(DISCONNECTED_RMQ_MESSAGE);
       this.logger.error(err);
     });
@@ -379,6 +478,11 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
 
   private registerConnectListener(client: AmqpConnectionManager): void {
     client.addListener(RmqEventsMap.CONNECT, () => {
+      // A manager closed during its handshake still emits "connect", which
+      // would turn the first "connect" of the next attempt into a reconnect.
+      if (client !== this.client) {
+        return;
+      }
       this._status$.next(RmqStatus.CONNECTED);
       this.logger.log('Successfully connected to RMQ broker');
 
@@ -483,16 +587,26 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       }: {
         content: Buffer;
         options: Record<string, unknown>;
-      }) =>
-        this.handleMessage(
+      }) => {
+        if (content.length > this.maxMessageSize) {
+          // Decoding it could exhaust the heap, which ends the process
+          return callback({
+            err: new MaxPacketLengthExceededException(content.length),
+            isDisposed: true,
+          });
+        }
+        return this.handleMessage(
           this.parseMessageContent(content),
           options,
           callback,
         );
+      };
 
       Object.assign(message, { id: correlationId });
+      // The metadata travels as headers, not in the payload
+      const { metadata, ...outgoingMessage } = message;
       const serializedPacket: ReadPacket & Partial<RmqRecord> =
-        this.serializer.serialize(message);
+        this.serializer.serialize(outgoingMessage);
 
       const options = serializedPacket.options;
       delete serializedPacket.options;
@@ -513,14 +627,12 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
           RMQ_DEFAULT_PERSISTENT,
         ),
         ...options,
-        headers: this.mergeHeaders(options?.headers),
+        headers: this.mergeHeaders(options?.headers, metadata),
         correlationId,
       };
 
       if (this.options.wildcards || this.options.exchangeType === 'fanout') {
-        const stringifiedPattern = isString(message.pattern)
-          ? message.pattern
-          : JSON.stringify(message.pattern);
+        const stringifiedPattern = this.normalizePattern(message.pattern);
 
         // The exchange is the same as the queue when wildcards are enabled
         // and the exchange is not explicitly set
@@ -529,6 +641,7 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
           'exchange',
           this.queue,
         );
+        this.assertShortStrings(sendOptions, stringifiedPattern);
 
         this.channel!.publish(
           exchange,
@@ -537,6 +650,7 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
           sendOptions,
         ).catch(err => callback({ err }));
       } else {
+        this.assertShortStrings(sendOptions);
         this.channel!.sendToQueue(this.queue, content, sendOptions).catch(err =>
           callback({ err }),
         );
@@ -550,8 +664,9 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
   }
 
   protected dispatchEvent(packet: ReadPacket): Promise<any> {
+    const { metadata, ...outgoingPacket } = packet;
     const serializedPacket: ReadPacket & Partial<RmqRecord> =
-      this.serializer.serialize(packet);
+      this.serializer.serialize(outgoingPacket);
 
     const options = serializedPacket.options;
     delete serializedPacket.options;
@@ -565,30 +680,66 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
           RMQ_DEFAULT_PERSISTENT,
         ),
         ...options,
-        headers: this.mergeHeaders(options?.headers),
+        headers: this.mergeHeaders(options?.headers, metadata),
       };
       const errorCallback = (err: unknown) =>
         err ? reject(err as Error) : resolve();
 
-      return this.options.wildcards || this.options.exchangeType === 'fanout'
-        ? this.channel!.publish(
-            // The exchange is the same as the queue when wildcards are enabled
-            // and the exchange is not explicitly set
-            this.getOptionsProp(this.options, 'exchange', this.queue),
-            isString(packet.pattern)
-              ? packet.pattern
-              : JSON.stringify(packet.pattern),
-            content,
-            sendOptions,
-            errorCallback,
-          )
-        : this.channel!.sendToQueue(
-            this.queue,
-            content,
-            sendOptions,
-            errorCallback,
-          );
+      if (this.options.wildcards || this.options.exchangeType === 'fanout') {
+        const routingKey = this.normalizePattern(packet.pattern);
+        this.assertShortStrings(sendOptions, routingKey);
+        return this.channel!.publish(
+          // The exchange is the same as the queue when wildcards are enabled
+          // and the exchange is not explicitly set
+          this.getOptionsProp(this.options, 'exchange', this.queue),
+          routingKey,
+          content,
+          sendOptions,
+          errorCallback,
+        );
+      }
+      this.assertShortStrings(sendOptions);
+      return this.channel!.sendToQueue(
+        this.queue,
+        content,
+        sendOptions,
+        errorCallback,
+      );
     });
+  }
+
+  /**
+   * The routing key, the names of the headers and some of the message
+   * properties are AMQP short strings. amqplib only throws on a longer one
+   * once the channel wrapper has queued the message as unconfirmed, and the
+   * wrapper then neither settles the publish nor releases the message.
+   */
+  protected assertShortStrings(
+    sendOptions: Record<string, any>,
+    routingKey?: string,
+  ) {
+    const assertLength = (field: string, value: unknown) => {
+      const length = isString(value) ? Buffer.byteLength(value) : 0;
+      if (length > RMQ_MAX_SHORT_STRING_LENGTH) {
+        throw new MaxRmqShortStringLengthExceededException(
+          field,
+          length,
+          RMQ_MAX_SHORT_STRING_LENGTH,
+        );
+      }
+    };
+    assertLength('routing key', routingKey);
+    for (const property of SHORT_STRING_PROPERTIES) {
+      assertLength(`"${property}"`, sendOptions[property]);
+    }
+    if (isObject(sendOptions.headers)) {
+      for (const name in sendOptions.headers) {
+        // amqplib leaves out the headers whose value is undefined
+        if (sendOptions.headers[name] !== undefined) {
+          assertLength('header name', name);
+        }
+      }
+    }
   }
 
   protected initializeSerializer(options: RmqOptions['options']) {
@@ -597,12 +748,20 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
 
   protected mergeHeaders(
     requestHeaders?: Record<string, string>,
+    metadata?: PacketMetadata,
   ): Record<string, string> | undefined {
-    if (!requestHeaders && !this.options?.headers) {
+    if (
+      !requestHeaders &&
+      !this.options?.headers &&
+      !hasPacketMetadata(metadata)
+    ) {
       return undefined;
     }
 
+    // The packet metadata only fills in what neither the record nor the
+    // client options set
     return {
+      ...metadata,
       ...this.options?.headers,
       ...requestHeaders,
     };

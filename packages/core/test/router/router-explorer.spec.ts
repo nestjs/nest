@@ -270,6 +270,121 @@ describe('RouterExplorer', () => {
       );
       expect(routeHandler).toHaveBeenCalledWith('req', 'res');
     });
+
+    it('should apply non-URI version filter only once across multi-path routes', () => {
+      const get = vi.fn();
+      const extractor = vi.fn(() => '1');
+      const applyVersionFilter = vi.fn(
+        (handler: Function, version: unknown, options: any) =>
+          (req: any, res: any, next: any) => {
+            if (options.extractor(req) === version) {
+              return handler(req, res, next);
+            }
+          },
+      );
+      const router = { get, applyVersionFilter };
+      const instance = new TestRoute();
+      const proxy = vi.fn();
+      container.setHttpAdapter({});
+      vi.spyOn(routerBuilder as any, 'createCallbackProxy').mockReturnValue(
+        proxy,
+      );
+
+      (routerBuilder as any).applyCallbackToRouter(
+        router,
+        {
+          path: ['first', 'second'],
+          requestMethod: RequestMethod.GET,
+          targetCallback: instance.getTestUsingArray,
+          methodName: 'getTestUsingArray',
+          version: '1',
+        },
+        {
+          id: 'test-route',
+          instance,
+          name: TestRoute.name,
+          isDependencyTreeStatic: () => true,
+        } as any,
+        '',
+        {
+          ctrlPath: 'global',
+          methodVersion: '1',
+          versioningOptions: {
+            type: VersioningType.CUSTOM,
+            extractor,
+          },
+        },
+        '',
+      );
+
+      expect(applyVersionFilter).toHaveBeenCalledOnce();
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(get.mock.calls[0][1]).toBe(get.mock.calls[1][1]);
+
+      const secondPathHandler = get.mock.calls[1][1];
+      secondPathHandler({ headers: {} }, 'res', vi.fn());
+      expect(extractor).toHaveBeenCalledOnce();
+      expect(proxy).toHaveBeenCalledOnce();
+    });
+
+    it('should skip applyVersionFilter for URI versioning and empty path lists', () => {
+      const get = vi.fn();
+      const applyVersionFilter = vi.fn((handler: Function) => handler);
+      const instance = new TestRoute();
+      container.setHttpAdapter({});
+      vi.spyOn(routerBuilder as any, 'createCallbackProxy').mockReturnValue(
+        vi.fn(),
+      );
+      const instanceWrapper = {
+        id: 'test-route',
+        instance,
+        name: TestRoute.name,
+        isDependencyTreeStatic: () => true,
+      } as any;
+
+      (routerBuilder as any).applyCallbackToRouter(
+        { get, applyVersionFilter },
+        {
+          path: ['first', 'second'],
+          requestMethod: RequestMethod.GET,
+          targetCallback: instance.getTestUsingArray,
+          methodName: 'getTestUsingArray',
+          version: '1',
+        },
+        instanceWrapper,
+        '',
+        {
+          ctrlPath: 'global',
+          methodVersion: '1',
+          versioningOptions: { type: VersioningType.URI },
+        },
+        '',
+      );
+      expect(applyVersionFilter).not.toHaveBeenCalled();
+
+      (routerBuilder as any).applyCallbackToRouter(
+        { get, applyVersionFilter },
+        {
+          path: [],
+          requestMethod: RequestMethod.GET,
+          targetCallback: instance.getTestUsingArray,
+          methodName: 'getTestUsingArray',
+          version: '1',
+        },
+        instanceWrapper,
+        '',
+        {
+          ctrlPath: 'global',
+          methodVersion: '1',
+          versioningOptions: {
+            type: VersioningType.HEADER,
+            header: 'X-API-Version',
+          },
+        },
+        '',
+      );
+      expect(applyVersionFilter).not.toHaveBeenCalled();
+    });
   });
 
   describe('registerResolvedRoute', () => {
@@ -280,6 +395,7 @@ describe('RouterExplorer', () => {
         handler,
         targetCallback: instance.getTest,
         methodName: 'getTest',
+        instanceWrapper: { name: TestRoute.name },
       }) as any;
 
     it('should register a route-triggered wrapper with the route metadata and version', async () => {
@@ -305,6 +421,55 @@ describe('RouterExplorer', () => {
         '/global/test',
       );
       expect(routeHandler).toHaveBeenCalledWith('req', 'res');
+    });
+
+    it('should name the route-triggered wrapper and report the raw path', async () => {
+      const get = vi.fn();
+      const onRouteTriggered = vi.fn();
+      const instance = new TestRoute();
+      const routeHandler = Object.assign(vi.fn(), { version: '1' });
+      container.setHttpAdapter({ getOnRouteTriggered: () => onRouteTriggered });
+
+      routerBuilder.registerResolvedRoute(
+        { get } as any,
+        {
+          ...createResolvedRoute(instance, routeHandler),
+          path: '/global/normalized',
+          rawPath: '/global/raw',
+        } as any,
+      );
+
+      expect(get).toHaveBeenCalledWith(
+        '/global/normalized',
+        expect.any(Function),
+      );
+      const handler = get.mock.calls[0][1];
+      expect(handler.name).toBe('TestRoute.getTest');
+      expect(handler.version).toBe('1');
+      expect(Reflect.getMetadata(PATH_METADATA, handler)).toBe('test');
+
+      await handler('req', 'res');
+      expect(onRouteTriggered).toHaveBeenCalledWith(
+        RequestMethod.GET,
+        '/global/raw',
+      );
+    });
+
+    it('should name the handler when no route triggered hook is set', () => {
+      const get = vi.fn();
+      const instance = new TestRoute();
+      const routeHandler = vi.fn();
+      container.setHttpAdapter({});
+
+      routerBuilder.registerResolvedRoute(
+        { get } as any,
+        createResolvedRoute(instance, routeHandler),
+      );
+
+      const handler = get.mock.calls[0][1];
+      expect(handler).toBe(routeHandler);
+      expect(handler.name).toBe('TestRoute.getTest');
+      expect(Reflect.getMetadata(PATH_METADATA, handler)).toBe('test');
     });
   });
 
@@ -450,6 +615,44 @@ describe('RouterExplorer', () => {
       expect(handler).not.toHaveBeenCalled();
     });
 
+    describe('when the host has an optional group', () => {
+      it.each([
+        ['www.acme.example.com', { tenant: 'acme' }],
+        ['acme.example.com', { tenant: 'acme' }],
+      ])(
+        'should keep the matched params of "%s"',
+        (hostname, expectedHosts) => {
+          const filter = (routerBuilder as any).applyHostFilter(
+            '{www.}:tenant.example.com',
+            handler,
+          );
+          const req: Record<string, any> = { hostname };
+          filter(req, 'res');
+
+          expect(handler).toHaveBeenCalledWith(req, 'res', undefined);
+          expect(req.hosts).toEqual(expectedHosts);
+        },
+      );
+
+      it('should leave out an optional param that is absent', () => {
+        const filter = (routerBuilder as any).applyHostFilter(
+          '{:region.}:tenant.example.com',
+          handler,
+        );
+        const withRegion: Record<string, any> = {
+          hostname: 'eu.acme.example.com',
+        };
+        const withoutRegion: Record<string, any> = {
+          hostname: 'acme.example.com',
+        };
+        filter(withRegion, 'res');
+        filter(withoutRegion, 'res');
+
+        expect(withRegion.hosts).toEqual({ region: 'eu', tenant: 'acme' });
+        expect(withoutRegion.hosts).toEqual({ tenant: 'acme' });
+      });
+    });
+
     describe('when the adapter cannot pass the request on', () => {
       const req = { hostname: 'example.org', method: 'GET', url: '/host?a=1' };
 
@@ -470,6 +673,9 @@ describe('RouterExplorer', () => {
           error: 'Not Found',
           statusCode: 404,
         });
+        expect((error as NotFoundException).stack).toBe(
+          'NotFoundException: Cannot GET /host?a=1',
+        );
         expect(handler).not.toHaveBeenCalled();
       });
 

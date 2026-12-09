@@ -9,6 +9,7 @@ import {
   Put,
   RequestMethod,
   Version,
+  VERSION_NEUTRAL,
   VersioningType,
 } from '../../../common/index.js';
 import { MiddlewareConfigProxy } from '../../../common/interfaces/index.js';
@@ -199,6 +200,61 @@ describe('MiddlewareBuilder', () => {
           expect(builder.build()[0].forRoutes).toEqual(routes);
         });
 
+        @Controller('invoices')
+        class InvoicesController {
+          @Get()
+          findAll() {}
+        }
+
+        it.each(['{*page}', '*', '{:page}'])(
+          'should not remove the root route of a controller next to ":tenant/%s"',
+          tail => {
+            // The root route is mounted on "/invoices/" and served at
+            // "/invoices", which the parameterized route only matches with
+            // the trailing slash
+            @Controller(':tenant')
+            class TenantPagesController {
+              @Get(tail)
+              findPage() {}
+            }
+            configProxy.forRoutes(InvoicesController, TenantPagesController);
+
+            expect(
+              builder.build()[0].forRoutes.map(({ path }: any) => path),
+            ).toEqual(['/invoices/', `/:tenant/${tail}`]);
+          },
+        );
+
+        it('should not remove the root route of a controller next to an optional parameter of its own', () => {
+          @Controller('a')
+          class AController {
+            @Get()
+            findAll() {}
+
+            @Get('{:id}')
+            findOne() {}
+          }
+          configProxy.forRoutes(AController);
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/a/', method: RequestMethod.GET },
+            { path: '/a/{:id}', method: RequestMethod.GET },
+          ]);
+        });
+
+        it('should remove the root route of a controller covered by the root route of a parameterized one', () => {
+          @Controller(':tenant')
+          class TenantController {
+            @Get()
+            findOne() {}
+          }
+          configProxy.forRoutes(InvoicesController, TenantController);
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/:tenant/', method: RequestMethod.GET },
+          ]);
+        });
+
         it('should not remove a route of another version than the parameterized one', () => {
           const routes = [
             { path: '/accounts/:id', method: RequestMethod.GET, version: '1' },
@@ -234,6 +290,72 @@ describe('MiddlewareBuilder', () => {
           expect(builder.build()[0].forRoutes).toEqual(routes);
         });
 
+        it('should remove a route of a specific method covered by an all-methods parameterized one', () => {
+          // A route passed to forRoutes() as a plain string is mounted for
+          // every method, so it serves "cats/me" declared for GET too:
+          // keeping both mounts would run the middleware twice for it
+          configProxy.forRoutes('cats/:id', {
+            path: 'cats/me',
+            method: RequestMethod.GET,
+          });
+
+          expect(builder.build()).toEqual([
+            {
+              middleware: [],
+              forRoutes: [
+                {
+                  method: -1,
+                  path: '/cats/:id',
+                },
+              ],
+            },
+          ]);
+        });
+
+        it('should not remove a plain string covered only by a parameterized RequestMethod.ALL route', () => {
+          // RequestMethod.ALL matches "cats/me" but not "cats/me/settings",
+          // while a plain string is mounted with use() and matches both
+          const routes = [
+            { path: '/cats/:id', method: RequestMethod.ALL },
+            { path: '/cats/me', method: -1 as any },
+          ];
+          configProxy.forRoutes(...routes);
+
+          expect(builder.build()[0].forRoutes).toEqual(routes);
+        });
+
+        it('should remove a plain string covered by a parameterized plain string', () => {
+          configProxy.forRoutes('cats/:id', 'cats/me');
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/cats/:id', method: -1 },
+          ]);
+        });
+
+        it('should remove a route of a specific method covered by a parameterized RequestMethod.ALL route', () => {
+          configProxy.forRoutes(
+            { path: 'cats/:id', method: RequestMethod.ALL },
+            { path: 'cats/me', method: RequestMethod.GET },
+          );
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/cats/:id', method: RequestMethod.ALL },
+          ]);
+        });
+
+        it('should not remove an all-methods route covered by a parameterized one of a specific method', () => {
+          // The parameterized route only serves GET requests, while the
+          // concrete route is mounted for every method: dropping it would
+          // leave its other methods (e.g. POST "cats/me") without middleware
+          const routes = [
+            { path: '/cats/:id', method: RequestMethod.GET },
+            { path: '/cats/me', method: -1 as any },
+          ];
+          configProxy.forRoutes(...routes);
+
+          expect(builder.build()[0].forRoutes).toEqual(routes);
+        });
+
         it('should remove every route overlapping the same parameterized one', () => {
           // The parameterized route's regex is reused for each candidate, so a
           // stateful (global) regex would leave `lastIndex` past the end of the
@@ -257,6 +379,70 @@ describe('MiddlewareBuilder', () => {
             },
           ]);
         });
+
+        it.each(['*', '{*path}'])(
+          'should remove a route covered by a wildcard route "%s" of the same method',
+          wildcard => {
+            @Controller('media')
+            class MediaController {
+              @Get('favicon.ico')
+              favicon() {}
+
+              @Get(wildcard)
+              everything() {}
+            }
+            configProxy.forRoutes(MediaController);
+
+            expect(builder.build()[0].forRoutes).toEqual([
+              { path: `/media/${wildcard}`, method: RequestMethod.GET },
+            ]);
+          },
+        );
+
+        it('should remove a route of a specific method covered by an all-methods wildcard route', () => {
+          configProxy.forRoutes(
+            { path: 'media/*', method: RequestMethod.ALL },
+            { path: 'media/favicon.ico', method: RequestMethod.GET },
+          );
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/media/*', method: RequestMethod.ALL },
+          ]);
+        });
+
+        it('should not remove a route covered by a wildcard route of another method', () => {
+          // The wildcard route only serves POST requests, so it does not run
+          // the middleware for "media/favicon.ico"
+          const routes = [
+            { path: '/media/*', method: RequestMethod.POST },
+            { path: '/media/favicon.ico', method: RequestMethod.GET },
+          ];
+          configProxy.forRoutes(...routes);
+
+          expect(builder.build()[0].forRoutes).toEqual(routes);
+        });
+
+        it.each(['*', '{*path}'])(
+          'should not remove the root route of a controller next to a wildcard "%s" of its own',
+          wildcard => {
+            // The root route is mounted on "/media/" and served at "/media",
+            // which the wildcard route only matches with the trailing slash
+            @Controller('media')
+            class MediaController {
+              @Get()
+              findAll() {}
+
+              @Get(wildcard)
+              everything() {}
+            }
+            configProxy.forRoutes(MediaController);
+
+            expect(builder.build()[0].forRoutes).toEqual([
+              { path: '/media/', method: RequestMethod.GET },
+              { path: `/media/${wildcard}`, method: RequestMethod.GET },
+            ]);
+          },
+        );
       });
     });
   });
@@ -291,6 +477,54 @@ describe('MiddlewareBuilder', () => {
         { path: '/api/health/{*path}', method: -1 },
         { path: '/health/ready', method: -1 },
         { path: '/health', method: -1 },
+      ]);
+    });
+
+    it('should also exclude the route of the default version for a route without a version', () => {
+      const appConfig = new ApplicationConfig();
+      appConfig.enableVersioning({
+        type: VersioningType.URI,
+        defaultVersion: '1',
+      });
+      builder = new MiddlewareBuilder(
+        new RoutesMapper(new NestContainer(), appConfig),
+        new NoopHttpAdapter({}),
+        new RouteInfoPathExtractor(appConfig),
+      );
+      const proxy: any = builder.apply().exclude(
+        'cats',
+        { path: 'dogs', method: RequestMethod.GET },
+        {
+          path: 'birds',
+          method: RequestMethod.GET,
+          version: VERSION_NEUTRAL,
+        },
+      );
+
+      expect(proxy.getExcludedRoutes()).toEqual([
+        { path: '/cats', method: -1 },
+        { path: '/v1/cats', method: -1 },
+        { path: '/dogs', method: RequestMethod.GET },
+        { path: '/v1/dogs', method: RequestMethod.GET },
+        { path: '/birds', method: RequestMethod.GET, version: VERSION_NEUTRAL },
+      ]);
+    });
+
+    it('should not exclude the parent route of a wildcard, excluded from the global prefix with a trailing slash', () => {
+      const appConfig = new ApplicationConfig();
+      appConfig.setGlobalPrefix('api');
+      appConfig.setGlobalPrefixOptions({
+        exclude: mapToExcludeRoute(['webhooks/']),
+      });
+      builder = new MiddlewareBuilder(
+        new RoutesMapper(new NestContainer(), appConfig),
+        new NoopHttpAdapter({}),
+        new RouteInfoPathExtractor(appConfig),
+      );
+      const proxy: any = builder.apply().exclude('webhooks/{*path}');
+
+      expect(proxy.getExcludedRoutes()).toEqual([
+        { path: '/api/webhooks/{*path}', method: -1 },
       ]);
     });
 

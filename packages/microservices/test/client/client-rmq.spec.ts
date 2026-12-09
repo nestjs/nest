@@ -1,6 +1,9 @@
 import { EventEmitter } from 'events';
 import { EMPTY, firstValueFrom } from 'rxjs';
 import { ClientRMQ } from '../../client/client-rmq.js';
+import { RMQ_DEFAULT_MAX_MESSAGE_SIZE } from '../../constants.js';
+import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
+import { MaxRmqShortStringLengthExceededException } from '../../errors/max-rmq-short-string-length-exceeded.exception.js';
 import { ReadPacket, WritePacket } from '../../interfaces/index.js';
 import { RmqRecord } from '../../record-builders/index.js';
 
@@ -176,6 +179,82 @@ describe('ClientRMQ', function () {
         // The stale attempt still closes the manager it created.
         expect(firstClose).toHaveBeenCalledOnce();
       });
+
+      it('should stop the attempt when close() runs while connecting', async () => {
+        let resolveAttempt!: () => void;
+        vi.spyOn(client, 'convertConnectionToPromise').mockImplementation(
+          () => new Promise<void>(resolve => (resolveAttempt = resolve)),
+        );
+
+        const connecting = client.connect();
+        await client.close();
+        close.mockClear();
+        resolveAttempt();
+
+        await expect(connecting).rejects.toThrow('Connection closed');
+        expect(untypedClient.client).toBeNull();
+        expect(untypedClient.connectionPromise).toBeNull();
+        expect(untypedClient.channel).toBeNull();
+        // The stopped attempt still closes the manager it created.
+        expect(close).toHaveBeenCalledOnce();
+      });
+
+      it('should keep an attempt started while close() disconnects the client', async () => {
+        let releaseCloseDisconnect!: () => void;
+        let releaseSecondConnect!: () => void;
+        const firstClose = vi
+          .fn()
+          .mockImplementation(
+            () =>
+              new Promise<void>(resolve => (releaseCloseDisconnect = resolve)),
+          );
+        const secondClose = vi.fn().mockResolvedValue(undefined);
+        createClientStub
+          .mockImplementationOnce(() => ({
+            addListener: () => ({}),
+            removeListener: () => ({}),
+            close: firstClose,
+          }))
+          .mockImplementationOnce(() => ({
+            addListener: () => ({}),
+            removeListener: () => ({}),
+            close: secondClose,
+          }));
+
+        vi.spyOn(client, 'convertConnectionToPromise')
+          .mockResolvedValueOnce(undefined)
+          .mockImplementationOnce(
+            () =>
+              new Promise<void>(resolve => (releaseSecondConnect = resolve)),
+          );
+
+        await client.connect();
+        const closing = client.close();
+        await new Promise(process.nextTick);
+        const connecting = client.connect();
+        const secondClient = untypedClient.client;
+        const secondConnectionPromise = untypedClient.connectionPromise;
+
+        releaseCloseDisconnect();
+        await closing;
+
+        expect(untypedClient.client).toBe(secondClient);
+        expect(untypedClient.connectionPromise).toBe(secondConnectionPromise);
+
+        releaseSecondConnect();
+        await connecting;
+
+        expect(untypedClient.client).toBe(secondClient);
+        expect(untypedClient.connectionPromise).toBe(secondConnectionPromise);
+        expect(secondClose).not.toHaveBeenCalled();
+      });
+
+      it('should reject createChannel when client is already closed', async () => {
+        untypedClient.client = null;
+        await expect(client.createChannel()).rejects.toThrow(
+          'Connection closed',
+        );
+      });
     });
   });
 
@@ -207,6 +286,110 @@ describe('ClientRMQ', function () {
       expect(rmqClient['channel']).toBe(
         manager.createChannel.mock.results[0].value,
       );
+    });
+
+    it('should ignore a "disconnect" of the manager that the next attempt replaced', async () => {
+      let finishChannelClose!: () => void;
+      const previousChannel = Object.assign(new EventEmitter(), {
+        close: vi.fn(
+          () => new Promise<void>(resolve => (finishChannelClose = resolve)),
+        ),
+      });
+      const previousManager = Object.assign(new EventEmitter(), {
+        createChannel: vi.fn(({ setup }) => {
+          void setup();
+          return previousChannel;
+        }),
+        close: vi.fn().mockResolvedValue(undefined),
+      });
+      vi.mocked(rmqClient.createClient)
+        .mockReturnValueOnce(previousManager as any)
+        .mockReturnValueOnce(manager);
+      const previousConnection = rmqClient.connect();
+      previousManager.emit('connect');
+      await previousConnection;
+
+      const closing = rmqClient.close();
+      // e.g., the lazy `connect()` of a `send()` issued while closing
+      const connection = rmqClient.connect();
+      manager.emit('connect');
+      await connection;
+      const connectionPromise = rmqClient['connectionPromise'];
+
+      // The broker drops the connection while its channel still closes.
+      previousManager.emit('disconnect', { err: new Error('broker shutdown') });
+      finishChannelClose();
+      await closing;
+
+      expect(rmqClient['connectionPromise']).toBe(connectionPromise);
+    });
+
+    describe('when "close()" runs during the handshake', () => {
+      let closedManager: EventEmitter & {
+        createChannel: ReturnType<typeof vi.fn>;
+        close: ReturnType<typeof vi.fn>;
+      };
+      let finishHandshake: () => void;
+
+      // Starts the next attempt while `close()` waits for the handshake, e.g.,
+      // the lazy `connect()` of a `send()` issued while closing.
+      const closeAndConnect = async () => {
+        const closedAttempt = rmqClient.connect();
+        const closedAttemptStopped =
+          expect(closedAttempt).rejects.toThrow('Connection closed');
+        const closing = rmqClient.close();
+        const connection = rmqClient.connect();
+        const connectionPromise = rmqClient['connectionPromise'];
+
+        finishHandshake();
+        await closing;
+        await closedAttemptStopped;
+
+        return { connection, connectionPromise };
+      };
+
+      beforeEach(() => {
+        const handshake = new Promise<void>(
+          resolve => (finishHandshake = resolve),
+        );
+        closedManager = Object.assign(new EventEmitter(), {
+          createChannel: vi.fn(() => new EventEmitter()),
+          close: vi.fn().mockResolvedValue(undefined),
+        });
+        // Like amqp-connection-manager, close() waits for the handshake in
+        // progress, which still emits "connect" once it succeeds.
+        closedManager.close.mockImplementationOnce(async () => {
+          await handshake;
+          closedManager.emit('connect');
+        });
+        vi.mocked(rmqClient.createClient)
+          .mockReturnValueOnce(closedManager as any)
+          .mockReturnValueOnce(manager);
+      });
+
+      it('should not take the first "connect" of the next attempt for a reconnect', async () => {
+        const { connection, connectionPromise } = await closeAndConnect();
+
+        expect(rmqClient['isInitialConnect']).toBe(true);
+
+        manager.emit('connect');
+
+        // Must keep waiting for the channel setup instead of resolving early.
+        expect(rmqClient['connectionPromise']).toBe(connectionPromise);
+        await connection;
+      });
+
+      it('should not create a channel on the manager of the next attempt', async () => {
+        const { connection } = await closeAndConnect();
+        manager.emit('connect');
+        await connection;
+
+        expect(closedManager.createChannel).not.toHaveBeenCalled();
+        expect(manager.createChannel).toHaveBeenCalledTimes(1);
+        expect(rmqClient['channel']).toBe(
+          manager.createChannel.mock.results[0].value,
+        );
+      });
     });
   });
 
@@ -402,13 +585,14 @@ describe('ClientRMQ', function () {
     let responseEmitter: EventEmitter;
     let emitSpy: ReturnType<typeof vi.spyOn>;
     let onMessage: (msg: unknown) => void;
+    let consumingChannel: { consume: ReturnType<typeof vi.fn> };
 
     beforeEach(async () => {
       rmqClient = new ClientRMQ({});
       responseEmitter = new EventEmitter();
       emitSpy = vi.spyOn(responseEmitter, 'emit');
       Object.assign(rmqClient, { responseEmitter });
-      const consumingChannel = {
+      consumingChannel = {
         consume: vi.fn().mockImplementation((_, callback) => {
           onMessage = callback;
         }),
@@ -427,6 +611,56 @@ describe('ClientRMQ', function () {
       expect(emitSpy).toHaveBeenCalledTimes(1);
       expect(emitSpy).toHaveBeenCalledWith(msg.properties.correlationId, msg);
       expect(listener).toHaveBeenCalledWith(msg);
+    });
+
+    it('should not throw when the broker cancels the consumer', () => {
+      expect(() => onMessage(null)).not.toThrow();
+      expect(emitSpy).not.toHaveBeenCalled();
+    });
+
+    it('should consume the reply queue again after a cancel', () => {
+      expect(consumingChannel.consume).toHaveBeenCalledTimes(1);
+
+      onMessage(null);
+
+      expect(consumingChannel.consume).toHaveBeenCalledTimes(2);
+    });
+
+    it('should fail pending requests on direct reply-to consumer cancel', () => {
+      const pendingCallback = vi.fn();
+      rmqClient['routingMap'].set('req-1', pendingCallback);
+      const handleCloseSpy = vi.spyOn(rmqClient, 'handleClose');
+
+      onMessage(null);
+
+      expect(handleCloseSpy).toHaveBeenCalledTimes(1);
+      expect(pendingCallback).toHaveBeenCalledWith({
+        err: expect.objectContaining({ message: 'Connection closed' }),
+      });
+      expect(rmqClient['routingMap'].size).toBe(0);
+    });
+
+    it('should keep pending requests when cancelling a custom reply queue consumer', async () => {
+      const customClient = new ClientRMQ({ replyQueue: 'custom.reply.queue' });
+      vi.spyOn(customClient['logger'], 'error').mockImplementation(() => {});
+      let customOnMessage!: (msg: any) => void;
+      const customChannel = {
+        consume: vi.fn((_queue, fn) => {
+          customOnMessage = fn;
+          return Promise.resolve({});
+        }),
+      };
+      await customClient.consumeChannel(customChannel as any);
+
+      const pendingCallback = vi.fn();
+      customClient['routingMap'].set('req-1', pendingCallback);
+      const handleCloseSpy = vi.spyOn(customClient, 'handleClose');
+
+      customOnMessage(null);
+
+      expect(handleCloseSpy).not.toHaveBeenCalled();
+      expect(pendingCallback).not.toHaveBeenCalled();
+      expect(customClient['routingMap'].size).toBe(1);
     });
 
     it('should ignore a message no request waits for', () => {
@@ -592,6 +826,18 @@ describe('ClientRMQ', function () {
         expect(publishStub.mock.calls[0][0]).toEqual(exchange);
       });
     });
+    it('should publish with the routing key the server binds when wildcards is true', () => {
+      untypedClient['options']['wildcards'] = true;
+      // The server binds its queue with the normalized pattern (sorted keys)
+      client['publish'](
+        { pattern: { role: 'user', cmd: 'create' }, data: 'data' },
+        () => {},
+      );
+
+      expect(publishStub.mock.calls[0][1]).toEqual(
+        '{"cmd":"create","role":"user"}',
+      );
+    });
 
     it('should send buffer from stringified message', () => {
       client['publish'](msg, () => {
@@ -612,6 +858,132 @@ describe('ClientRMQ', function () {
 
       expect(second.startsWith(first.slice(1))).toBe(false);
       expect(third.startsWith(second.slice(1))).toBe(false);
+    });
+
+    describe('when a short string is longer than AMQP allows', () => {
+      // An AMQP short string has at most 255 bytes
+      const longest = 'a'.repeat(255);
+
+      const expectFailedWithoutPublishing = (
+        callback: ReturnType<typeof vi.fn>,
+      ) => {
+        expect(callback).toHaveBeenCalledExactlyOnceWith({
+          err: expect.any(MaxRmqShortStringLengthExceededException),
+        });
+        expect(publishStub).not.toHaveBeenCalled();
+        expect(sendToQueueStub).not.toHaveBeenCalled();
+        expect(client['routingMap'].size).toBe(0);
+      };
+
+      it.each([
+        ['wildcards', { wildcards: true }],
+        ['a fanout exchange', { exchangeType: 'fanout' }],
+      ])(
+        'should fail the request without publishing when the routing key is too long, with %s',
+        (_, options) => {
+          Object.assign(untypedClient['options'], options);
+          const callback = vi.fn();
+
+          client['publish']({ pattern: `${longest}a`, data: 'data' }, callback);
+
+          expectFailedWithoutPublishing(callback);
+        },
+      );
+
+      it('should count the length of the routing key in bytes', () => {
+        untypedClient['options']['wildcards'] = true;
+        const callback = vi.fn();
+
+        // "é" takes two bytes
+        client['publish'](
+          { pattern: `${longest.slice(1)}é`, data: 'data' },
+          callback,
+        );
+
+        expectFailedWithoutPublishing(callback);
+      });
+
+      it('should check the normalized form of an object pattern', () => {
+        untypedClient['options']['wildcards'] = true;
+        const callback = vi.fn();
+
+        client['publish'](
+          { pattern: { cmd: longest }, data: 'data' },
+          callback,
+        );
+
+        expectFailedWithoutPublishing(callback);
+      });
+
+      it('should publish a request whose routing key has 255 bytes', () => {
+        untypedClient['options']['wildcards'] = true;
+        const callback = vi.fn();
+
+        client['publish']({ pattern: longest, data: 'data' }, callback);
+
+        expect(callback).not.toHaveBeenCalled();
+        expect(publishStub.mock.calls[0][1]).toBe(longest);
+      });
+
+      it('should send a longer pattern to the queue, in the body', () => {
+        const callback = vi.fn();
+
+        client['publish']({ pattern: `${longest}a`, data: 'data' }, callback);
+
+        expect(callback).not.toHaveBeenCalled();
+        expect(sendToQueueStub).toHaveBeenCalledOnce();
+      });
+
+      it.each(['messageId', 'type', 'appId', 'expiration'])(
+        'should fail the request without publishing when "%s" is too long',
+        property => {
+          const callback = vi.fn();
+
+          client['publish'](
+            {
+              pattern,
+              data: new RmqRecord('data', { [property]: `${longest}a` }),
+            },
+            callback,
+          );
+
+          expectFailedWithoutPublishing(callback);
+        },
+      );
+
+      it('should fail the request without publishing when a header name is too long', () => {
+        const callback = vi.fn();
+
+        client['publish'](
+          {
+            pattern,
+            data: new RmqRecord('data', {
+              headers: { [`${longest}a`]: 'value' },
+            }),
+          },
+          callback,
+        );
+
+        expectFailedWithoutPublishing(callback);
+      });
+
+      it('should publish properties and header names of 255 bytes', () => {
+        const callback = vi.fn();
+
+        client['publish'](
+          {
+            pattern,
+            data: new RmqRecord('data', {
+              messageId: longest,
+              headers: { [longest]: 'a'.repeat(1000) },
+            }),
+          },
+          callback,
+        );
+
+        expect(callback).not.toHaveBeenCalled();
+        expect(sendToQueueStub.mock.calls[0][2].messageId).toBe(longest);
+      });
     });
 
     describe('dispose callback', () => {
@@ -677,6 +1049,48 @@ describe('ClientRMQ', function () {
             requestHeaders,
           );
         });
+      });
+
+      it('should send the packet metadata as headers, and not in the content', () => {
+        msg.metadata = { 'x-request-id': 'trace-1' };
+
+        client['publish'](msg, () => {});
+
+        const [, content, options] = sendToQueueStub.mock.calls[0];
+        expect(options.headers).toEqual({ 'x-request-id': 'trace-1' });
+        expect(JSON.parse(content.toString())).toEqual({
+          pattern,
+          data: 'data',
+          id: options.correlationId,
+        });
+      });
+
+      it('should let the record headers and the static headers win over the packet metadata', () => {
+        untypedClient.options.headers = { tenant: 'from-options' };
+        msg.data = new RmqRecord('data', {
+          headers: { 'x-request-id': 'from-record' },
+        });
+        msg.metadata = {
+          'x-request-id': 'trace-1',
+          tenant: 'acme',
+          locale: 'pl',
+        };
+
+        client['publish'](msg, () => {});
+
+        expect(sendToQueueStub.mock.calls[0][2].headers).toEqual({
+          'x-request-id': 'from-record',
+          tenant: 'from-options',
+          locale: 'pl',
+        });
+      });
+
+      it('should not generate headers for empty packet metadata', () => {
+        msg.metadata = {};
+
+        client['publish'](msg, () => {});
+
+        expect(sendToQueueStub.mock.calls[0][2].headers).toBeUndefined();
       });
     });
   });
@@ -826,6 +1240,76 @@ describe('ClientRMQ', function () {
         await expect(response).rejects.toBe(error);
         expect(routingMap.size).toBe(0);
         expect(responseEmitter.listenerCount(correlationId)).toBe(0);
+      });
+    });
+
+    describe('when the reply exceeds "maxMessageSize"', () => {
+      const maxMessageSize = 16;
+      const sendRequest = async (rmqClient: ClientRMQ) => {
+        const routingMap: Map<string, unknown> = Reflect.get(
+          rmqClient,
+          'routingMap',
+        );
+        const responseEmitter = new EventEmitter();
+        Object.assign(rmqClient, {
+          responseEmitter,
+          channel: { sendToQueue: vi.fn(() => ({ catch: vi.fn() })) },
+        });
+        vi.spyOn(rmqClient, 'connect').mockResolvedValue(undefined);
+
+        const response = firstValueFrom(rmqClient.send('test', 'data'));
+        await vi.waitFor(() => expect(routingMap.size).toBe(1));
+        const [correlationId] = routingMap.keys() as Iterable<string>;
+        const reply = (content: Buffer) =>
+          responseEmitter.emit(correlationId, { content, options: {} });
+        return { response, reply, routingMap, responseEmitter, correlationId };
+      };
+
+      it('should fail the request without decoding the reply', async () => {
+        const rmqClient = new ClientRMQ({ maxMessageSize });
+        const { response, reply, routingMap, responseEmitter, correlationId } =
+          await sendRequest(rmqClient);
+        const content = Buffer.from('{"response":"12"}');
+        expect(content.length).toBe(maxMessageSize + 1);
+        const toStringSpy = vi.spyOn(content, 'toString');
+
+        reply(content);
+
+        await expect(response).rejects.toBeInstanceOf(
+          MaxPacketLengthExceededException,
+        );
+        expect(toStringSpy).not.toHaveBeenCalled();
+        expect(routingMap.size).toBe(0);
+        expect(responseEmitter.listenerCount(correlationId)).toBe(0);
+      });
+
+      it('should pass on a reply of exactly "maxMessageSize" bytes', async () => {
+        const rmqClient = new ClientRMQ({ maxMessageSize });
+        const { response, reply } = await sendRequest(rmqClient);
+        const content = Buffer.from('{"response":"1"}');
+        expect(content.length).toBe(maxMessageSize);
+
+        reply(content);
+
+        await expect(response).resolves.toBe('1');
+      });
+
+      it('should default to 16 MiB', () => {
+        expect(RMQ_DEFAULT_MAX_MESSAGE_SIZE).toBe(16 * 1024 * 1024);
+        expect(new ClientRMQ({})['maxMessageSize']).toBe(
+          RMQ_DEFAULT_MAX_MESSAGE_SIZE,
+        );
+      });
+
+      it.each([
+        ['NaN', NaN],
+        ['a string', '16mb'],
+      ])('should use the default for %s', (_, maxMessageSize) => {
+        expect(
+          new ClientRMQ({ maxMessageSize: maxMessageSize as number })[
+            'maxMessageSize'
+          ],
+        ).toBe(RMQ_DEFAULT_MAX_MESSAGE_SIZE);
       });
     });
   });
@@ -1023,11 +1507,49 @@ describe('ClientRMQ', function () {
       expect(publishStub).toHaveBeenCalled();
       expect(publishStub.mock.calls[0][0]).toEqual(exchange);
     });
+    it('should publish with the routing key the server binds when wildcards is true', async () => {
+      untypedClient['options']['wildcards'] = true;
+      publishStub.mockImplementation((a, b, c, d, f) => f());
+      // The server binds its queue with the normalized pattern (sorted keys)
+      await client['dispatchEvent']({
+        pattern: { role: 'user', cmd: 'create' },
+        data: 'data',
+      });
+
+      expect(publishStub.mock.calls[0][1]).toEqual(
+        '{"cmd":"create","role":"user"}',
+      );
+    });
     it('should throw error', async () => {
       sendToQueueStub.mockImplementation((a, b, c, d) => d(new Error()));
       client['dispatchEvent'](msg).catch(err =>
         expect(err).toBeInstanceOf(Error),
       );
+    });
+    it('should not publish an event whose routing key is longer than AMQP allows', async () => {
+      untypedClient['options']['wildcards'] = true;
+
+      await expect(
+        client['dispatchEvent']({ pattern: 'a'.repeat(256), data: 'data' }),
+      ).rejects.toBeInstanceOf(MaxRmqShortStringLengthExceededException);
+      expect(publishStub).not.toHaveBeenCalled();
+    });
+    it('should not publish an event with a property longer than AMQP allows', async () => {
+      await expect(
+        client['dispatchEvent']({
+          pattern: 'pattern',
+          data: new RmqRecord('data', { type: 'a'.repeat(256) }),
+        }),
+      ).rejects.toBeInstanceOf(MaxRmqShortStringLengthExceededException);
+      expect(sendToQueueStub).not.toHaveBeenCalled();
+    });
+    it('should publish an event whose routing key has 255 bytes', async () => {
+      untypedClient['options']['wildcards'] = true;
+      publishStub.mockImplementation((a, b, c, d, f) => f());
+
+      await client['dispatchEvent']({ pattern: 'a'.repeat(255), data: 'data' });
+
+      expect(publishStub.mock.calls[0][1]).toBe('a'.repeat(255));
     });
 
     describe('headers', () => {
@@ -1075,6 +1597,26 @@ describe('ClientRMQ', function () {
         expect(sendToQueueStub.mock.calls[0][2].headers).toEqual(
           requestHeaders,
         );
+      });
+
+      it('should send the packet metadata as headers, and not in the content', async () => {
+        sendToQueueStub.mockImplementation((a, b, c, d) => d());
+        msg.data = new RmqRecord('data', {
+          headers: { 'x-request-id': 'from-record' },
+        });
+        msg.metadata = { 'x-request-id': 'trace-1', tenant: 'acme' };
+
+        await client['dispatchEvent'](msg);
+
+        const [, content, options] = sendToQueueStub.mock.calls[0];
+        expect(options.headers).toEqual({
+          'x-request-id': 'from-record',
+          tenant: 'acme',
+        });
+        expect(JSON.parse(content.toString())).toEqual({
+          pattern: 'pattern',
+          data: 'data',
+        });
       });
     });
   });
@@ -1183,6 +1725,60 @@ describe('ClientRMQ', function () {
       secondManager.emit('disconnect');
 
       expect(callback).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('when the connection is lost', () => {
+    let manager: EventEmitter & { close: ReturnType<typeof vi.fn> };
+
+    const connectClient = async (options = {}) => {
+      client = new ClientRMQ(options);
+      manager = Object.assign(new EventEmitter(), {
+        close: vi.fn().mockResolvedValue(undefined),
+      });
+      vi.spyOn(client, 'createClient').mockReturnValue(manager as any);
+      vi.spyOn(client, 'createChannel').mockResolvedValue(undefined);
+      vi.spyOn(client['logger'], 'log').mockImplementation(() => {});
+      vi.spyOn(client['logger'], 'error').mockImplementation(() => {});
+      const connectPromise = client.connect();
+      manager.emit('connect');
+      await connectPromise;
+    };
+
+    it('should fail the pending requests waiting on the direct reply-to queue', async () => {
+      await connectClient();
+      const callback = vi.fn();
+      client['routingMap'].set('id', callback);
+
+      manager.emit('disconnect', { err: new Error('broker shutdown') });
+
+      expect(callback).toHaveBeenCalledWith({
+        err: new Error('Connection closed'),
+      });
+      expect(client['routingMap'].size).toBe(0);
+    });
+
+    it('should keep the pending requests waiting on a named reply queue', async () => {
+      await connectClient({ replyQueue: 'replies' });
+      const callback = vi.fn();
+      client['routingMap'].set('id', callback);
+
+      manager.emit('disconnect', { err: new Error('broker shutdown') });
+
+      expect(callback).not.toHaveBeenCalled();
+      expect(client['routingMap'].size).toBe(1);
+    });
+
+    it('should fail "connect()" until the manager reconnects', async () => {
+      await connectClient();
+
+      manager.emit('disconnect', { err: new Error('broker shutdown') });
+      await expect(client.connect()).rejects.toBe(
+        'Error: Connection lost. Trying to reconnect...',
+      );
+
+      manager.emit('connect');
+      await expect(client.connect()).resolves.toBeUndefined();
     });
   });
 });

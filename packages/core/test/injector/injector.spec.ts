@@ -1,4 +1,12 @@
-import { Optional, Scope, SetMetadata, type Type } from '@nestjs/common';
+import {
+  Logger,
+  mixin,
+  Optional,
+  Scope,
+  SetMetadata,
+  type Type,
+} from '@nestjs/common';
+import type { MockInstance } from 'vitest';
 import {
   ENTRY_PROVIDER_WATERMARK,
   PARAMTYPES_METADATA,
@@ -17,6 +25,8 @@ import {
 } from '../../injector/instance-wrapper.js';
 import { Module } from '../../injector/module.js';
 import { SettlementSignal } from '../../injector/settlement-signal.js';
+import { REQUEST } from '../../router/request/request-constants.js';
+import { requestProvider } from '../../router/request/request-providers.js';
 
 describe('Injector', () => {
   let injector: Injector;
@@ -94,6 +104,26 @@ describe('Injector', () => {
         moduleDeps.providers.get('MainTest') as InstanceWrapper<MainTest>
       ).getInstanceByContextId(STATIC_CONTEXT);
       expect(isResolved).toBe(true);
+    });
+
+    it('should set the hierarchy level above the property dependencies', async () => {
+      @Injectable()
+      class PropertyHost {
+        @Inject(DependencyOne) property: DependencyOne;
+      }
+      const host = new InstanceWrapper({
+        name: 'PropertyHost',
+        token: 'PropertyHost',
+        metatype: PropertyHost,
+        instance: Object.create(PropertyHost.prototype),
+        isResolved: false,
+      });
+      moduleDeps.providers.set('PropertyHost', host);
+
+      await injector.loadInstance(host, moduleDeps.providers, moduleDeps);
+
+      expect(depOne.hierarchyLevel).toBe(1);
+      expect(host.hierarchyLevel).toBe(2);
     });
 
     it('should throw RuntimeException when type is not stored in collection', async () => {
@@ -189,6 +219,114 @@ describe('Injector', () => {
             inquirer,
           }),
         ).rejects.toBeInstanceOf(CircularDependencyException);
+      });
+    });
+
+    describe('when the context id strategy keeps the instance in a durable context', () => {
+      type TenantPayload = { tenantId: string };
+      type TenantRequest = TenantPayload & { user: string };
+
+      @Injectable({ scope: Scope.TRANSIENT })
+      class TenantLogger {
+        constructor(@Inject(REQUEST) public tenant: TenantPayload) {}
+      }
+
+      @Injectable({ scope: Scope.REQUEST, durable: true })
+      class TenantStats {
+        @Inject(REQUEST) tenantProperty: TenantPayload;
+
+        constructor(
+          @Inject(REQUEST) public tenant: TenantPayload,
+          public logger: TenantLogger,
+        ) {}
+      }
+
+      @Injectable({ scope: Scope.REQUEST })
+      class CurrentUser {
+        @Inject(REQUEST) requestProperty: TenantRequest;
+
+        constructor(@Inject(REQUEST) public request: TenantRequest) {}
+      }
+
+      let moduleRef: Module;
+      let tenants: Map<string, ContextId>;
+
+      // the context of an entry point that is not durable: it registers the request
+      const createContextId = (request: TenantRequest, payload?: unknown) => {
+        if (!tenants.has(request.tenantId)) {
+          tenants.set(request.tenantId, { id: Math.random() });
+        }
+        const contextId: ContextId = {
+          id: Math.random(),
+          payload,
+          getParent: ({ isTreeDurable }) =>
+            isTreeDurable ? tenants.get(request.tenantId)! : contextId,
+        };
+        moduleRef.providers.get(REQUEST)!.setInstanceByContextId(contextId, {
+          instance: request,
+          isResolved: true,
+        });
+        return contextId;
+      };
+
+      const load = async <T>(type: Type<T>, contextId: ContextId) => {
+        const wrapper = moduleRef.providers.get(type)!;
+        await injector.loadInstance(wrapper, moduleRef.providers, moduleRef, {
+          contextId,
+        });
+        const hostContextId = contextId.getParent!({
+          token: type,
+          isTreeDurable: wrapper.isDependencyTreeDurable(),
+        });
+        return wrapper.getInstanceByContextId(hostContextId).instance as T;
+      };
+
+      beforeEach(() => {
+        tenants = new Map();
+        moduleRef = new Module(class TestModule {}, new NestContainer());
+        moduleRef.addProvider(requestProvider);
+        moduleRef.addProvider(TenantLogger);
+        moduleRef.addProvider(TenantStats);
+        moduleRef.addProvider(CurrentUser);
+      });
+
+      it('should inject the payload of the strategy as "REQUEST", not the request', async () => {
+        // the dependencies of the second tenant are loaded from the cached metadata
+        for (const tenantId of ['acme', 'globex']) {
+          const payload = { tenantId };
+          const contextId = createContextId(
+            { tenantId, user: 'alice' },
+            payload,
+          );
+          const stats = await load(TenantStats, contextId);
+
+          expect(stats.tenant).toBe(payload);
+          expect(stats.tenantProperty).toBe(payload);
+          expect(stats.logger.tenant).toBe(payload);
+        }
+      });
+
+      it('should inject what is registered as "REQUEST" when the strategy has no payload', async () => {
+        for (const tenantId of ['acme', 'globex']) {
+          const request = { tenantId, user: 'alice' };
+          const contextId = createContextId(request);
+          const stats = await load(TenantStats, contextId);
+
+          expect(stats.tenant).toBe(request);
+          expect(stats.tenantProperty).toBe(request);
+          expect(stats.logger.tenant).toBe(request);
+        }
+      });
+
+      it('should keep injecting the request into the instances of its own context', async () => {
+        for (const user of ['alice', 'bob']) {
+          const request = { tenantId: 'acme', user };
+          const contextId = createContextId(request, { tenantId: 'acme' });
+          const currentUser = await load(CurrentUser, contextId);
+
+          expect(currentUser.request).toBe(request);
+          expect(currentUser.requestProperty).toBe(request);
+        }
       });
     });
   });
@@ -319,6 +457,198 @@ describe('Injector', () => {
         ).rejects.toThrow(UndefinedDependencyException);
       },
     );
+  });
+
+  describe('getClassDependencies', () => {
+    class Dependency {}
+
+    let warn: MockInstance;
+
+    beforeEach(() => {
+      warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      warn.mockRestore();
+    });
+
+    const dependenciesOf = (metatype: Type<any>) =>
+      injector.getClassDependencies(
+        new InstanceWrapper({ name: metatype.name, metatype }),
+      );
+
+    // Applied by hand, as a compiler that doesn't emit decorator metadata would
+    // leave these classes: the specs themselves are compiled with it.
+    const withoutMetadata = (
+      metatype: Type<any>,
+      ...parameterDecorators: ParameterDecorator[]
+    ) => {
+      parameterDecorators.forEach((decorator, index) =>
+        decorator(metatype, undefined, index),
+      );
+      Injectable()(metatype);
+      return metatype;
+    };
+
+    describe('when a decorated class has no decorator metadata', () => {
+      it('should warn about a dependency nothing names', () => {
+        class Target {
+          constructor(public dependency: Dependency) {}
+        }
+        withoutMetadata(Target);
+
+        expect(dependenciesOf(Target)[0]).toEqual([]);
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          expect.stringMatching(/The Target .* argument at index \[0\]/),
+        );
+      });
+
+      it('should warn once per class', () => {
+        class Target {
+          constructor(public dependency: Dependency) {}
+        }
+        withoutMetadata(Target);
+
+        dependenciesOf(Target);
+        dependenciesOf(Target);
+
+        expect(warn).toHaveBeenCalledOnce();
+      });
+
+      it('should name the first parameter that @Inject() does not cover', () => {
+        class Target {
+          constructor(
+            public first: Dependency,
+            public second: Dependency,
+          ) {}
+        }
+        withoutMetadata(Target, Inject(Dependency));
+
+        dependenciesOf(Target);
+
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining('index [1]'),
+        );
+      });
+
+      it('should not warn when @Inject() covers every parameter', () => {
+        class Target {
+          constructor(public dependency: Dependency) {}
+        }
+        withoutMetadata(Target, Inject(Dependency));
+
+        expect(dependenciesOf(Target)[0]).toEqual([Dependency]);
+        expect(warn).not.toHaveBeenCalled();
+      });
+
+      it('should not warn about an @Optional() parameter', () => {
+        class Target {
+          constructor(public dependency?: Dependency) {}
+        }
+        withoutMetadata(Target, Optional());
+
+        dependenciesOf(Target);
+
+        expect(warn).not.toHaveBeenCalled();
+      });
+
+      it('should not warn about a parameter with a default value', () => {
+        class Target {
+          constructor(public dependency = new Dependency()) {}
+        }
+        withoutMetadata(Target);
+
+        dependenciesOf(Target);
+
+        expect(warn).not.toHaveBeenCalled();
+      });
+
+      it('should warn about a parameter the metadata of its parent class does not cover', () => {
+        // The parent keeps the metadata its compiler emitted, like a class
+        // from a library built with tsc
+        @Injectable()
+        class Parent {
+          constructor(public dependency: Dependency) {}
+        }
+        class Target extends Parent {
+          constructor(
+            dependency: Dependency,
+            public other: Dependency,
+          ) {
+            super(dependency);
+          }
+        }
+        withoutMetadata(Target);
+
+        expect(dependenciesOf(Target)[0]).toEqual([Dependency]);
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          expect.stringMatching(/The Target .* argument at index \[1\]/),
+        );
+      });
+    });
+
+    it('should not warn about an undecorated class', () => {
+      class Target {
+        constructor(public dependency: Dependency) {}
+      }
+
+      dependenciesOf(Target);
+
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('should not warn about an undecorated class whose parent is decorated', () => {
+      @Injectable()
+      class Parent {}
+      class Target extends Parent {
+        constructor(public dependency: Dependency) {
+          super();
+        }
+      }
+
+      dependenciesOf(Target);
+
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('should not warn about an undecorated class passed to mixin()', () => {
+      class Target {
+        constructor(public options?: unknown) {}
+      }
+
+      dependenciesOf(mixin(Target));
+
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('should read the parameter types of a class with decorator metadata', () => {
+      @Injectable()
+      class Target {
+        constructor(public dependency: Dependency) {}
+      }
+
+      expect(dependenciesOf(Target)[0]).toEqual([Dependency]);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('should not warn about a subclass with decorator metadata of its own', () => {
+      @Injectable()
+      class Parent {
+        constructor(public dependency: Dependency) {}
+      }
+      @Injectable()
+      class Target extends Parent {
+        constructor(
+          dependency: Dependency,
+          public other: Dependency,
+        ) {
+          super(dependency);
+        }
+      }
+
+      expect(dependenciesOf(Target)[0]).toEqual([Dependency, Dependency]);
+      expect(warn).not.toHaveBeenCalled();
+    });
   });
 
   describe('loadMiddleware', () => {
@@ -797,6 +1127,75 @@ describe('Injector', () => {
 
       expect(result).to.eq(featureModule.providers.get(token));
     });
+
+    describe('when the provider is exported by a nested import', () => {
+      const token = 'NestedToken';
+      class ReExportingModule {}
+      class ProvidingModule {}
+      let provider: InstanceWrapper;
+      let providingModule: any;
+      let reExportingModule: any;
+
+      beforeEach(() => {
+        provider = new InstanceWrapper({
+          name: token,
+          instance: {},
+          isResolved: true,
+        });
+        providingModule = {
+          id: 'providing',
+          metatype: ProvidingModule,
+          imports: new Set(),
+          providers: new Map([[token, provider]]),
+          exports: new Set([token]),
+        };
+        reExportingModule = {
+          id: 're-exporting',
+          metatype: ReExportingModule,
+          imports: new Set([undefined, providingModule]),
+          providers: new Map(),
+          exports: new Set([ProvidingModule]),
+        };
+      });
+
+      it('should resolve it through the re-exporting module and record it as a constructor dependency', async () => {
+        const host = new InstanceWrapper({ name: 'Host' });
+        const addCtorMetadata = vi.spyOn(host, 'addCtorMetadata');
+        const moduleRef = { imports: new Set([reExportingModule]) };
+
+        const result = await injector.lookupComponentInImports(
+          moduleRef as any,
+          token,
+          host,
+          new Set(),
+          undefined,
+          0,
+        );
+
+        expect(result).toBe(provider);
+        expect(host.getCtorMetadata()[0]).toBe(provider);
+        expect(addCtorMetadata).toHaveBeenCalled();
+        for (const call of addCtorMetadata.mock.calls) {
+          expect(call).toEqual([0, provider]);
+        }
+      });
+
+      it('should not traverse an import that the module does not export', async () => {
+        reExportingModule.exports = new Set();
+        const moduleRef = { imports: new Set([reExportingModule]) };
+
+        const result = await injector.lookupComponentInImports(
+          moduleRef as any,
+          token,
+          new InstanceWrapper({ name: 'Host' }),
+          new Set(),
+          undefined,
+          0,
+        );
+
+        expect(result).toBe(null);
+      });
+    });
   });
 
   describe('resolveParamToken', () => {
@@ -833,6 +1232,146 @@ describe('Injector', () => {
       it('return param', () => {
         expect(injector.resolveParamToken(wrapper, param)).toEqual(param);
       });
+    });
+  });
+
+  describe('resolveComponentWrapper', () => {
+    class Target {}
+    class Host {}
+
+    const dependencyContext = { index: 0, dependencies: [] };
+    let moduleRef: Module;
+    let targetWrapper: InstanceWrapper;
+    let hostWrapper: InstanceWrapper;
+
+    beforeEach(() => {
+      moduleRef = new Module(class TestModule {}, new NestContainer());
+      moduleRef.addProvider(Target);
+      moduleRef.addProvider(Host);
+      moduleRef.addProvider({ provide: 'ALIAS', useExisting: Target });
+      moduleRef.addProvider({
+        provide: 'ALIAS_OF_ALIAS',
+        useExisting: 'ALIAS',
+      });
+
+      targetWrapper = moduleRef.providers.get(Target)!;
+      hostWrapper = moduleRef.providers.get(Host)!;
+    });
+
+    it('should return the provider registered under the token', async () => {
+      const result = await injector.resolveComponentWrapper(
+        moduleRef,
+        Target,
+        dependencyContext,
+        hostWrapper,
+        undefined,
+        0,
+      );
+
+      expect(result).toBe(targetWrapper);
+      expect(hostWrapper.getCtorMetadata()).toEqual([targetWrapper]);
+    });
+
+    it('should return the provider that an alias stands for', async () => {
+      const result = await injector.resolveComponentWrapper(
+        moduleRef,
+        'ALIAS',
+        dependencyContext,
+        hostWrapper,
+        undefined,
+        0,
+      );
+
+      expect(result).toBe(targetWrapper);
+      expect(hostWrapper.getCtorMetadata()).toEqual([targetWrapper]);
+    });
+
+    it('should return the provider that an alias of an alias stands for', async () => {
+      const result = await injector.resolveComponentWrapper(
+        moduleRef,
+        'ALIAS_OF_ALIAS',
+        dependencyContext,
+        hostWrapper,
+        undefined,
+        'property',
+      );
+
+      expect(result).toBe(targetWrapper);
+      expect(hostWrapper.getPropertiesMetadata()).toEqual([
+        { key: 'property', wrapper: targetWrapper },
+      ]);
+    });
+
+    it('should return the provider that an alias exported by an imported module stands for', async () => {
+      const consumerModuleRef = new Module(
+        class ConsumerModule {},
+        new NestContainer(),
+      );
+      consumerModuleRef.addProvider(Host);
+      consumerModuleRef.addImport(moduleRef);
+      moduleRef.addExportedProviderOrModule('ALIAS');
+      hostWrapper = consumerModuleRef.providers.get(Host)!;
+
+      const result = await injector.resolveComponentWrapper(
+        consumerModuleRef,
+        'ALIAS',
+        dependencyContext,
+        hostWrapper,
+        undefined,
+        0,
+      );
+
+      expect(result).toBe(targetWrapper);
+      expect(hostWrapper.getCtorMetadata()).toEqual([targetWrapper]);
+    });
+
+    it('should return the alias that another alias points to as its own dependency', async () => {
+      const aliasWrapper = moduleRef.providers.get('ALIAS')!;
+      const aliasOfAliasWrapper = moduleRef.providers.get('ALIAS_OF_ALIAS')!;
+
+      const result = await injector.resolveComponentWrapper(
+        moduleRef,
+        'ALIAS',
+        dependencyContext,
+        aliasOfAliasWrapper,
+        undefined,
+        0,
+      );
+
+      expect(result).toBe(aliasWrapper);
+      expect(aliasOfAliasWrapper.getCtorMetadata()).toEqual([aliasWrapper]);
+    });
+
+    it('should return an alias that was overridden as it is', async () => {
+      const aliasWrapper = moduleRef.providers.get('ALIAS')!;
+      moduleRef.replace('ALIAS', { isProvider: true, useValue: {} });
+
+      const result = await injector.resolveComponentWrapper(
+        moduleRef,
+        'ALIAS',
+        dependencyContext,
+        hostWrapper,
+        undefined,
+        0,
+      );
+
+      expect(result).toBe(aliasWrapper);
+    });
+
+    it('should return an alias that points to another one in a cycle as it is', async () => {
+      moduleRef.addProvider({ provide: 'FIRST', useExisting: 'SECOND' });
+      moduleRef.addProvider({ provide: 'SECOND', useExisting: 'FIRST' });
+
+      const result = await injector.resolveComponentWrapper(
+        moduleRef,
+        'FIRST',
+        dependencyContext,
+        hostWrapper,
+        undefined,
+        0,
+      );
+
+      expect(result).toBe(moduleRef.providers.get('FIRST'));
     });
   });
 
@@ -1190,6 +1729,97 @@ describe('Injector', () => {
             injector.waitForDeferredLoads(nextContextId),
           ).resolves.toBeUndefined();
         });
+
+        it('should make the loads deferred for a dependent of the provider reject instead of loading it again when loadProvider throws', async () => {
+          const error = new Error('Test error');
+          const loadStub = vi
+            .spyOn(injector, 'loadProvider')
+            .mockImplementationOnce(() => Promise.reject(error))
+            .mockImplementation(() => Promise.resolve());
+          const settlementSignal = new SettlementSignal();
+          // still being built for the tenant, and not awaited by its dependents
+          dependent.forwardRef = true;
+          dependent.setInstanceByContextId(tenant, {
+            instance: {},
+            isResolved: false,
+            isPending: true,
+            donePromise: settlementSignal.asPromise(),
+          });
+
+          const contextId = createContextId();
+          await injector.resolveComponentHost(module, wrapper, {
+            contextId,
+            inquirer: dependent,
+          });
+          await expect(injector.waitForDeferredLoads(contextId)).rejects.toBe(
+            error,
+          );
+          // defers the load of the dependent until it is built
+          const waitingContextId = createContextId();
+          await injector.resolveComponentHost(module, dependent, {
+            contextId: waitingContextId,
+          });
+          dependent.getInstanceByContextId(tenant).isResolved = true;
+          settlementSignal.complete();
+
+          await expect(
+            injector.waitForDeferredLoads(waitingContextId),
+          ).rejects.toBe(error);
+          expect(loadStub).toHaveBeenCalledOnce();
+        });
+
+        describe('and a dependent of the provider is used through another injector', () => {
+          // e.g., the one of a `ModuleRef`, a gateway or a microservice
+          let anotherInjector: Injector;
+
+          beforeEach(() => {
+            anotherInjector = new Injector();
+          });
+
+          it('should load the dependent again for the next context when loadProvider throws', async () => {
+            const error = new Error('Test error');
+            vi.spyOn(injector, 'loadProvider').mockImplementation(() =>
+              Promise.reject(error),
+            );
+            const loadStub = vi
+              .spyOn(anotherInjector, 'loadProvider')
+              .mockImplementation(() => Promise.resolve());
+
+            const contextId = createContextId();
+            await injector.resolveComponentHost(module, wrapper, {
+              contextId,
+              inquirer: dependent,
+            });
+            await expect(injector.waitForDeferredLoads(contextId)).rejects.toBe(
+              error,
+            );
+
+            const nextContextId = createContextId();
+            await anotherInjector.resolveComponentHost(module, dependent, {
+              contextId: nextContextId,
+            });
+
+            expect(loadStub).toHaveBeenLastCalledWith(dependent, module, {
+              contextId: nextContextId,
+            });
+          });
+
+          it('should not make its "waitForDeferredLoads" wait for the loads deferred by the other injector for the same context', async () => {
+            vi.spyOn(injector, 'loadProvider').mockImplementation(
+              () => new Promise(() => {}),
+            );
+
+            const contextId = createContextId();
+            await injector.resolveComponentHost(module, wrapper, {
+              contextId,
+              inquirer: dependent,
+            });
+
+            await expect(
+              anotherInjector.waitForDeferredLoads(contextId),
+            ).resolves.toBeUndefined();
+          });
+        });
       });
     });
   });
@@ -1340,6 +1970,86 @@ describe('Injector', () => {
       expect(instance).toBeInstanceOf(TestClass);
       expect(instance).toBe(wrapper.instance);
     });
+
+    describe('when a transient provider depends on a durable one', () => {
+      @Injectable({ scope: Scope.REQUEST, durable: true })
+      class TenantDatabase {}
+
+      @Injectable({ scope: Scope.TRANSIENT })
+      class ProfileLoader {
+        constructor(
+          @Inject(TenantDatabase) public readonly database: TenantDatabase,
+        ) {}
+      }
+
+      @Injectable({ scope: Scope.REQUEST })
+      class CurrentUser {
+        constructor(
+          @Inject(ProfileLoader) public readonly loader: ProfileLoader,
+        ) {}
+      }
+
+      @Injectable()
+      class TenantSettings {
+        constructor(
+          @Inject(ProfileLoader) public readonly loader: ProfileLoader,
+        ) {}
+      }
+
+      const tenant: ContextId = { id: 1 };
+      const createContextId = () => {
+        const contextId: ContextId = {
+          id: Math.random(),
+          getParent: ({ isTreeDurable }) =>
+            isTreeDurable ? tenant : contextId,
+        };
+        return contextId;
+      };
+
+      let moduleRef: Module;
+      const load = <T>(type: Type<T>): Promise<T> =>
+        injector.loadPerContext(
+          Object.create(type.prototype),
+          moduleRef,
+          moduleRef.providers,
+          createContextId(),
+        );
+
+      beforeEach(async () => {
+        const container = new NestContainer();
+        ({ moduleRef } = (await container.addModule(class TestModule {}, []))!);
+        [TenantDatabase, ProfileLoader, CurrentUser, TenantSettings].forEach(
+          provider => moduleRef.addProvider(provider),
+        );
+      });
+
+      it('should create it for every instance of a consumer that is not durable', async () => {
+        const first = await load(CurrentUser);
+        const second = await load(CurrentUser);
+
+        expect(second).not.toBe(first);
+        expect(second.loader).toBeInstanceOf(ProfileLoader);
+        expect(second.loader).not.toBe(first.loader);
+        expect(second.loader.database).toBe(first.loader.database);
+      });
+
+      it('should create it once for a durable consumer', async () => {
+        const first = await load(TenantSettings);
+        const second = await load(TenantSettings);
+
+        expect(second).toBe(first);
+        expect(second.loader).toBeInstanceOf(ProfileLoader);
+        expect(second.loader.database).toBeInstanceOf(TenantDatabase);
+      });
+
+      it('should create it for every context that it is resolved in', async () => {
+        const first = await load(ProfileLoader);
+        const second = await load(ProfileLoader);
+
+        expect(second).not.toBe(first);
+        expect(second.database).toBe(first.database);
+      });
+    });
   });
 
   describe('loadEnhancersPerContext', () => {
@@ -1481,6 +2191,58 @@ describe('Injector', () => {
         { id: 2 },
       );
     });
+
+    describe('when a dependency is optional', () => {
+      const error = new Error('Test error');
+      const inject = [{ token: 'Dependency', optional: true }];
+
+      let moduleRef: Module;
+      let wrapper: InstanceWrapper;
+      let callback: MockInstance;
+
+      beforeEach(async () => {
+        const container = new NestContainer();
+        ({ moduleRef } = (await container.addModule(class TestModule {}, []))!);
+        wrapper = new InstanceWrapper({ name: 'Host', inject });
+        callback = vi.fn();
+      });
+
+      // e.g., a request-scoped provider whose constructor throws for the request
+      const addFailingDependency = () =>
+        moduleRef.addProvider({
+          provide: 'Dependency',
+          scope: Scope.REQUEST,
+          useFactory: () => {
+            throw error;
+          },
+        });
+
+      it('should pass "undefined" when it is missing', async () => {
+        await injector.resolveConstructorParams(
+          wrapper,
+          moduleRef,
+          inject,
+          callback as any,
+          { contextId: { id: 2 } },
+        );
+        expect(callback).toHaveBeenCalledWith([undefined], 0);
+      });
+
+      it('should rethrow when it is found but fails to load for a context', async () => {
+        addFailingDependency();
+
+        await expect(
+          injector.resolveConstructorParams(
+            wrapper,
+            moduleRef,
+            inject,
+            callback as any,
+            { contextId: { id: 2 } },
+          ),
+        ).rejects.toBe(error);
+        expect(callback).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe('resolveProperties', () => {
@@ -1524,6 +2286,53 @@ describe('Injector', () => {
 
       expect(loadPropertiesMetadataSpy).not.toHaveBeenCalled();
       expect(resolveSingleParamSpy).toHaveBeenCalledTimes(2);
+    });
+
+    describe('when a property is optional', () => {
+      const error = new Error('Test error');
+
+      class Host {
+        @Optional() @Inject('Dependency') key: unknown;
+      }
+
+      let moduleRef: Module;
+      let wrapper: InstanceWrapper;
+
+      beforeEach(async () => {
+        const container = new NestContainer();
+        ({ moduleRef } = (await container.addModule(class TestModule {}, []))!);
+        wrapper = new InstanceWrapper({ name: 'Host', metatype: Host });
+      });
+
+      // e.g., a request-scoped provider whose constructor throws for the request
+      const addFailingDependency = () =>
+        moduleRef.addProvider({
+          provide: 'Dependency',
+          scope: Scope.REQUEST,
+          useFactory: () => {
+            throw error;
+          },
+        });
+
+      it('should leave it "undefined" when it is missing', async () => {
+        const [property] = await injector.resolveProperties(
+          wrapper,
+          moduleRef,
+          undefined,
+          { contextId: { id: 2 } },
+        );
+        expect(property.instance).toBeUndefined();
+      });
+
+      it('should rethrow when it is found but fails to load for a context', async () => {
+        addFailingDependency();
+
+        await expect(
+          injector.resolveProperties(wrapper, moduleRef, undefined, {
+            contextId: { id: 2 },
+          }),
+        ).rejects.toBe(error);
+      });
     });
   });
 

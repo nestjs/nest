@@ -28,8 +28,10 @@ import { CircularDependencyException } from '../errors/exceptions/index.js';
 import { RuntimeException } from '../errors/exceptions/runtime.exception.js';
 import { UndefinedDependencyException } from '../errors/exceptions/undefined-dependency.exception.js';
 import { UnknownDependenciesException } from '../errors/exceptions/unknown-dependencies.exception.js';
+import { MISSING_DECORATOR_METADATA_MESSAGE } from '../errors/messages.js';
 import { Barrier } from '../helpers/barrier.js';
 import { makeSafeInstanceDecorator } from '../helpers/safe-instance-decorator.js';
+import { REQUEST } from '../router/request/request-constants.js';
 import { STATIC_CONTEXT } from './constants.js';
 import { isDebugMode } from './helpers/is-debug-mode.util.js';
 import { INQUIRER } from './inquirer/index.js';
@@ -108,8 +110,20 @@ class HostSettlementRef {
   }
 }
 
+/**
+ * Durable instances that may reference the placeholder of a provider whose
+ * deferred load failed, with the error (see `trackDurableDeferredLoad`).
+ * These instances live in instance wrappers that every injector of an
+ * application shares (the one of the application, the one of each
+ * `ModuleRef`, and those of microservices and gateways), so this is shared
+ * by all injectors too: an instance one of them knows to be built with a
+ * failed placeholder must not be handed out by another.
+ */
+const failedInstances = new WeakMap<InstancePerContext<unknown>, unknown>();
+
 export class Injector {
   private logger: LoggerService = new Logger('InjectorLogger');
+  private readonly classesWithoutMetadata = new WeakSet<object>();
   private readonly instanceDecorator: (target: unknown) => unknown = (
     target: unknown,
   ) => target;
@@ -124,20 +138,16 @@ export class Injector {
   /**
    * Deferred loads that are still running, per durable dependent of the
    * provider being loaded and per context of that dependent (see
-   * `trackDurableDeferredLoad`).
+   * `trackDurableDeferredLoad`). Like `deferredLoads`, these are kept per
+   * injector: a durable provider that resolves another one through its own
+   * `ModuleRef` while such a load runs must not wait for it, as the load may
+   * be waiting for that provider.
    */
   private readonly durableDeferredLoads = new WeakMap<
     InstanceWrapper,
     WeakMap<ContextId, Set<Promise<unknown>>>
   >();
-  /**
-   * Durable instances that may reference the placeholder of a provider whose
-   * deferred load failed, with the error (see `trackDurableDeferredLoad`).
-   */
-  private readonly failedInstances = new WeakMap<
-    InstancePerContext<unknown>,
-    unknown
-  >();
+  private readonly failedInstances = failedInstances;
 
   constructor(
     private readonly options?: {
@@ -255,7 +265,14 @@ export class Injector {
         );
         this.applyProperties(instance, properties);
 
-        wrapper.hierarchyLevel = depth + 1;
+        // Count property dependencies too, so their hooks run first
+        const propertiesDepth = Math.max(
+          0,
+          ...(wrapper.getPropertiesMetadata() ?? []).map(
+            property => property.wrapper.hierarchyLevel,
+          ),
+        );
+        wrapper.hierarchyLevel = Math.max(depth, propertiesDepth) + 1;
         wrapper.initTime = this.getNowTimestamp() - t0;
         settlementSignal.complete();
       };
@@ -429,6 +446,7 @@ export class Injector {
     let isResolved = true;
     let depth = 0;
     const resolveParam = async (param: unknown, index: number) => {
+      let isFound = false;
       try {
         if (this.isInquirer(param, parentInquirer)) {
           /*
@@ -457,6 +475,7 @@ export class Injector {
           nestedResolutionContext,
           index,
         );
+        isFound = true;
 
         /*
          * Ensure that all instance wrappers are resolved at this point before we continue.
@@ -490,6 +509,16 @@ export class Injector {
         if (!instanceHost.isResolved && !paramWrapperWithInstance.forwardRef) {
           isResolved = false;
         }
+        if (
+          this.shouldInjectDurablePayload(
+            paramWrapperWithInstance,
+            wrapper,
+            parentInquirer,
+            resolutionContext.contextId,
+          )
+        ) {
+          return resolutionContext.contextId.payload;
+        }
         return instanceHost?.instance;
       } catch (err) {
         /*
@@ -500,13 +529,24 @@ export class Injector {
         paramBarrier.signal();
 
         const isOptional = optionalDependenciesIds.includes(index);
-        if (!isOptional) {
+        if (
+          !isOptional ||
+          this.isLoadOfFoundDependency(isFound, resolutionContext)
+        ) {
           throw err;
         }
         return undefined;
       }
     };
-    const instances = await Promise.all(dependencies.map(resolveParam));
+    const loads = dependencies.map(resolveParam);
+    let instances: unknown[];
+    try {
+      instances = await Promise.all(loads);
+    } catch (err) {
+      this.releaseDetachedWrappersOnSettle(loads, wrapper, parentInquirer);
+      throw err;
+    }
+    this.releaseDetachedWrappers(wrapper, parentInquirer);
     isResolved && (await callback(instances, depth));
   }
 
@@ -514,10 +554,50 @@ export class Injector {
     wrapper: InstanceWrapper<T>,
   ): [InjectorDependency[], number[]] {
     const ctorRef = wrapper.metatype as Type<any>;
-    return [
-      this.reflectConstructorParams(ctorRef),
-      this.reflectOptionalParams(ctorRef),
-    ];
+    const dependencies = this.reflectConstructorParams(ctorRef);
+    const optionalDependenciesIds = this.reflectOptionalParams(ctorRef);
+    this.warnOnMissingDecoratorMetadata(
+      ctorRef,
+      dependencies,
+      optionalDependenciesIds,
+    );
+
+    return [dependencies, optionalDependenciesIds];
+  }
+
+  /**
+   * A decorated class that takes constructor parameters has parameter types
+   * only if its compiler emits decorator metadata, and tsx and esbuild don't.
+   * Without them, a dependency nothing names is `undefined` until the first
+   * request that uses it, so this says so while the application starts. It
+   * doesn't throw, as a class may tolerate that. An undecorated class has no
+   * metadata either way, so it isn't checked. Only a class's own parameter
+   * types describe the constructor it declares: those it inherits, say from
+   * a library built with tsc, leave the parameters it adds undefined.
+   */
+  private warnOnMissingDecoratorMetadata(
+    type: Type<unknown>,
+    dependencies: InjectorDependency[],
+    optionalDependenciesIds: number[],
+  ) {
+    if (
+      type.length === 0 ||
+      this.classesWithoutMetadata.has(type) ||
+      Reflect.hasOwnMetadata(PARAMTYPES_METADATA, type) ||
+      Reflect.getOwnMetadataKeys(type).length === 0
+    ) {
+      return;
+    }
+    for (let index = 0; index < type.length; index++) {
+      if (
+        dependencies[index] === undefined &&
+        !optionalDependenciesIds.includes(index)
+      ) {
+        this.classesWithoutMetadata.add(type);
+        this.logger.warn(MISSING_DECORATOR_METADATA_MESSAGE(type.name, index));
+        return;
+      }
+    }
   }
 
   public getFactoryProviderDependencies<T>(
@@ -716,9 +796,16 @@ export class Injector {
        */
       if (instanceHost.donePromise) {
         const deferredLoad = instanceHost.donePromise.then((err?: unknown) => {
-          // The placeholder handed out belongs to the load that failed
+          // The placeholder handed out belongs to the load that failed...
           if (err) {
             throw err;
+          }
+          // ...or to an instance built with a provider whose deferred load
+          // failed (see `trackDurableDeferredLoad`). Loading the provider
+          // would build it again (see `getInstanceHost`), which may defer
+          // this load again and fail the same way, without end
+          if (this.failedInstances.has(instanceHost)) {
+            throw this.failedInstances.get(instanceHost);
           }
           return this.loadProvider(
             instanceWrapper,
@@ -796,7 +883,10 @@ export class Injector {
       );
     }
     if (name && providers.has(name)) {
-      const instanceWrapper = providers.get(name)!;
+      const instanceWrapper = this.getDependencyWrapper(
+        providers.get(name)!,
+        wrapper,
+      );
       this.printFoundInModuleLog(name, moduleRef);
       this.addDependencyMetadata(keyOrIndex!, wrapper, instanceWrapper);
       return instanceWrapper;
@@ -845,18 +935,41 @@ export class Injector {
     keyOrIndex?: symbol | string | number,
     isTraversing?: boolean,
   ): Promise<any> {
+    return this.lookupComponentInImportsSync(
+      moduleRef,
+      name,
+      wrapper,
+      moduleRegistry,
+      resolutionContext,
+      keyOrIndex,
+      isTraversing,
+    );
+  }
+
+  /**
+   * Recursive part of `lookupComponentInImports`. Kept synchronous so a lookup
+   * walks the import graph in one go instead of yielding to other in-flight
+   * resolutions at every import level.
+   */
+  private lookupComponentInImportsSync(
+    moduleRef: Module,
+    name: InjectionToken,
+    wrapper: InstanceWrapper,
+    moduleRegistry: Set<string>,
+    resolutionContext: ResolutionContext,
+    keyOrIndex?: symbol | string | number,
+    isTraversing?: boolean,
+  ): InstanceWrapper | null {
     let instanceWrapperRef: InstanceWrapper | null = null;
     const imports = moduleRef.imports || new Set<Module>();
-    const identity = (item: any) => item;
 
-    let children = [...imports.values()].filter(identity);
-    if (isTraversing) {
-      const contextModuleExports = moduleRef.exports;
-      children = children.filter(child =>
-        contextModuleExports.has(child.metatype),
-      );
-    }
-    for (const relatedModule of children) {
+    for (const relatedModule of imports) {
+      if (!relatedModule) {
+        continue;
+      }
+      if (isTraversing && !moduleRef.exports.has(relatedModule.metatype)) {
+        continue;
+      }
       if (moduleRegistry.has(relatedModule.id)) {
         continue;
       }
@@ -865,7 +978,7 @@ export class Injector {
 
       const { providers, exports } = relatedModule;
       if (!exports.has(name) || !providers.has(name)) {
-        const instanceRef = await this.lookupComponentInImports(
+        const instanceRef = this.lookupComponentInImportsSync(
           relatedModule,
           name,
           wrapper,
@@ -881,7 +994,10 @@ export class Injector {
         continue;
       }
       this.printFoundInModuleLog(name, relatedModule);
-      instanceWrapperRef = providers.get(name)!;
+      instanceWrapperRef = this.getDependencyWrapper(
+        providers.get(name)!,
+        wrapper,
+      );
       this.addDependencyMetadata(keyOrIndex!, wrapper, instanceWrapperRef);
 
       /*
@@ -892,6 +1008,69 @@ export class Injector {
       break;
     }
     return instanceWrapperRef;
+  }
+
+  /**
+   * Returns the provider that an alias (`useExisting`) stands for, following
+   * a chain of aliases, each looked up the way the alias looks it up when it
+   * is loaded. An alias is a default-scoped provider of its own, so injecting
+   * it would hand the one instance it got itself to every consumer, which
+   * breaks a transient provider behind it. Returns the alias as it is when
+   * the provider it stands for is not found, or when the aliases point to
+   * each other, so that loading the alias reports it.
+   *
+   * Synchronous, so that a lookup settles after as many microtask hops
+   * whether it finds an alias or not.
+   */
+  public getAliasedWrapper(alias: InstanceWrapper): InstanceWrapper {
+    const aliases = new Set<InstanceWrapper>();
+    let instanceWrapper = alias;
+    while (instanceWrapper.isAlias && instanceWrapper.host) {
+      if (aliases.has(instanceWrapper)) {
+        return alias;
+      }
+      aliases.add(instanceWrapper);
+
+      // `{ inject: [useExisting] }` (see `Module#addCustomUseExisting`)
+      const dependency = instanceWrapper.inject?.[0];
+      const token =
+        isObject(dependency) && 'forwardRef' in dependency
+          ? (dependency as ForwardReference).forwardRef()
+          : dependency;
+      if (isNil(token)) {
+        return alias;
+      }
+      const { host } = instanceWrapper;
+      const aliasedWrapper =
+        host.providers.get(token) ??
+        this.lookupComponentInImportsSync(
+          host,
+          token,
+          instanceWrapper,
+          new Set<string>(),
+          { contextId: STATIC_CONTEXT },
+          0,
+        );
+      if (!aliasedWrapper) {
+        return alias;
+      }
+      instanceWrapper = aliasedWrapper;
+    }
+    return instanceWrapper;
+  }
+
+  /**
+   * The wrapper to inject for the one found for a dependency of the given
+   * wrapper: the provider an alias stands for (see `getAliasedWrapper`),
+   * except to another alias, which loads it itself.
+   */
+  private getDependencyWrapper(
+    instanceWrapper: InstanceWrapper,
+    wrapper: InstanceWrapper,
+  ): InstanceWrapper {
+    return instanceWrapper.isAlias && !wrapper.isAlias
+      ? this.getAliasedWrapper(instanceWrapper)
+      : instanceWrapper;
   }
 
   public async resolveProperties<T>(
@@ -918,79 +1097,100 @@ export class Injector {
     }
     const properties = this.reflectProperties(wrapper.metatype as Type<any>);
     const propertyBarrier = new Barrier(properties.length);
-    const instances = await Promise.all(
-      properties.map(async (item: PropertyDependency) => {
-        try {
-          const dependencyContext = {
-            key: item.key,
-            name: item.name as Function | string | symbol,
-          };
-          if (this.isInquirer(item.name, parentInquirer)) {
-            /*
-             * Signal the barrier to make sure other dependencies do not get stuck waiting forever.
-             */
-            propertyBarrier.signal();
-
-            return parentInquirer && parentInquirer.instance;
-          }
-          const nestedResolutionContext =
-            this.getStaticTransientResolutionContext(
-              resolutionContext,
-              parentInquirer,
-            );
-          const paramWrapper = await this.resolveSingleParam<T>(
-            wrapper,
-            item.name as string,
-            dependencyContext,
-            moduleRef,
-            nestedResolutionContext,
-            item.key,
-          );
-
+    const loads = properties.map(async (item: PropertyDependency) => {
+      let isFound = false;
+      try {
+        const dependencyContext = {
+          key: item.key,
+          name: item.name as Function | string | symbol,
+        };
+        if (this.isInquirer(item.name, parentInquirer)) {
           /*
-           * Ensure that all instance wrappers are resolved at this point before we continue.
-           * Otherwise the staticity of `wrapper`'s dependency tree may be evaluated incorrectly
-           * and result in undefined / null injection.
-           */
-          await propertyBarrier.signalAndWait();
-
-          const effectivePropertyResolutionContext =
-            this.getEffectiveResolutionContext(
-              paramWrapper,
-              resolutionContext,
-              parentInquirer,
-            );
-          const paramWrapperWithInstance = await this.resolveComponentHost(
-            moduleRef,
-            paramWrapper,
-            effectivePropertyResolutionContext,
-          );
-          if (!paramWrapperWithInstance) {
-            return undefined;
-          }
-          const instanceHost = paramWrapperWithInstance.getInstanceByContextId(
-            this.getContextId(
-              effectivePropertyResolutionContext.contextId,
-              paramWrapperWithInstance,
-            ),
-            effectivePropertyResolutionContext.effectiveInquirerId,
-          );
-          return instanceHost.instance;
-        } catch (err) {
-          /*
-           * Signal the barrier to make sure other dependencies do not get stuck waiting forever. We
-           * do not care if this occurs after `Barrier.signalAndWait()` is called in the `try` block
-           * because the barrier will always have been resolved by then.
+           * Signal the barrier to make sure other dependencies do not get stuck waiting forever.
            */
           propertyBarrier.signal();
 
-          if (!item.isOptional) {
-            throw err;
-          }
+          return parentInquirer && parentInquirer.instance;
+        }
+        const nestedResolutionContext =
+          this.getStaticTransientResolutionContext(
+            resolutionContext,
+            parentInquirer,
+          );
+        const paramWrapper = await this.resolveSingleParam<T>(
+          wrapper,
+          item.name as string,
+          dependencyContext,
+          moduleRef,
+          nestedResolutionContext,
+          item.key,
+        );
+        isFound = true;
+
+        /*
+         * Ensure that all instance wrappers are resolved at this point before we continue.
+         * Otherwise the staticity of `wrapper`'s dependency tree may be evaluated incorrectly
+         * and result in undefined / null injection.
+         */
+        await propertyBarrier.signalAndWait();
+
+        const effectivePropertyResolutionContext =
+          this.getEffectiveResolutionContext(
+            paramWrapper,
+            resolutionContext,
+            parentInquirer,
+          );
+        const paramWrapperWithInstance = await this.resolveComponentHost(
+          moduleRef,
+          paramWrapper,
+          effectivePropertyResolutionContext,
+        );
+        if (!paramWrapperWithInstance) {
           return undefined;
         }
-      }),
-    );
+        const instanceHost = paramWrapperWithInstance.getInstanceByContextId(
+          this.getContextId(
+            effectivePropertyResolutionContext.contextId,
+            paramWrapperWithInstance,
+          ),
+          effectivePropertyResolutionContext.effectiveInquirerId,
+        );
+        if (
+          this.shouldInjectDurablePayload(
+            paramWrapperWithInstance,
+            wrapper,
+            parentInquirer,
+            resolutionContext.contextId,
+          )
+        ) {
+          return resolutionContext.contextId.payload;
+        }
+        return instanceHost.instance;
+      } catch (err) {
+        /*
+         * Signal the barrier to make sure other dependencies do not get stuck waiting forever. We
+         * do not care if this occurs after `Barrier.signalAndWait()` is called in the `try` block
+         * because the barrier will always have been resolved by then.
+         */
+        propertyBarrier.signal();
+
+        if (
+          !item.isOptional ||
+          this.isLoadOfFoundDependency(isFound, resolutionContext)
+        ) {
+          throw err;
+        }
+        return undefined;
+      }
+    });
+    let instances: unknown[];
+    try {
+      instances = await Promise.all(loads);
+    } catch (err) {
+      this.releaseDetachedWrappersOnSettle(loads, wrapper, parentInquirer);
+      throw err;
+    }
+    this.releaseDetachedWrappers(wrapper, parentInquirer);
     return properties.map((item: PropertyDependency, index: number) => ({
       ...item,
       instance: instances[index],
@@ -1149,16 +1349,22 @@ export class Injector {
     inquirer?: InstanceWrapper,
     parentInquirer?: InstanceWrapper,
   ): Promise<any[]> {
-    const hosts: Array<InstanceWrapper<any> | undefined> = await Promise.all(
-      metadata.map(async item =>
-        this.resolveScopedComponentHost(
-          item,
-          contextId,
-          inquirer,
-          parentInquirer,
-        ),
+    const loads = metadata.map(async item =>
+      this.resolveScopedComponentHost(
+        item,
+        contextId,
+        inquirer,
+        parentInquirer,
       ),
     );
+    let hosts: Array<InstanceWrapper<any> | undefined>;
+    try {
+      hosts = await Promise.all(loads);
+    } catch (err) {
+      this.releaseDetachedWrappersOnSettle(loads, inquirer, parentInquirer);
+      throw err;
+    }
+    this.releaseDetachedWrappers(inquirer, parentInquirer);
     return hosts.map((item, index) => {
       const dependency = metadata[index];
       const effectiveInquirerId = this.getEffectiveInquirerId(
@@ -1167,6 +1373,16 @@ export class Injector {
         parentInquirer,
       );
 
+      if (
+        this.shouldInjectDurablePayload(
+          item,
+          inquirer,
+          parentInquirer,
+          contextId,
+        )
+      ) {
+        return contextId.payload;
+      }
       return item?.getInstanceByContextId(
         this.getContextId(contextId, item),
         effectiveInquirerId,
@@ -1180,17 +1396,26 @@ export class Injector {
     inquirer?: InstanceWrapper,
     parentInquirer?: InstanceWrapper,
   ): Promise<PropertyDependency[]> {
-    const dependenciesHosts = await Promise.all(
-      metadata.map(async ({ wrapper: item, key }) => ({
-        key,
-        host: await this.resolveScopedComponentHost(
-          item,
-          contextId,
-          inquirer,
-          parentInquirer,
-        ),
-      })),
-    );
+    const loads = metadata.map(async ({ wrapper: item, key }) => ({
+      key,
+      host: await this.resolveScopedComponentHost(
+        item,
+        contextId,
+        inquirer,
+        parentInquirer,
+      ),
+    }));
+    let dependenciesHosts: Array<{
+      key: string | symbol;
+      host: InstanceWrapper | undefined;
+    }>;
+    try {
+      dependenciesHosts = await Promise.all(loads);
+    } catch (err) {
+      this.releaseDetachedWrappersOnSettle(loads, inquirer, parentInquirer);
+      throw err;
+    }
+    this.releaseDetachedWrappers(inquirer, parentInquirer);
     return dependenciesHosts.map(({ key, host }, index) => {
       const effectiveInquirerId = this.getEffectiveInquirerId(
         metadata[index].wrapper,
@@ -1201,10 +1426,17 @@ export class Injector {
       return {
         key,
         name: key,
-        instance: host?.getInstanceByContextId(
-          this.getContextId(contextId, host),
-          effectiveInquirerId,
-        ).instance,
+        instance: this.shouldInjectDurablePayload(
+          host,
+          inquirer,
+          parentInquirer,
+          contextId,
+        )
+          ? contextId.payload
+          : host?.getInstanceByContextId(
+              this.getContextId(contextId, host),
+              effectiveInquirerId,
+            ).instance,
       };
     });
   }
@@ -1320,6 +1552,56 @@ export class Injector {
     }
     wrapper.removeInstanceByContextId(contextId, inquirerId);
     return wrapper.getInstanceByContextId(contextId, inquirerId);
+  }
+
+  /**
+   * Whether an error of an optional dependency comes from loading one that
+   * exists (e.g., its constructor threw), rather than from looking it up.
+   * `@Optional()` only covers a missing provider, so such an error fails the
+   * consumer, as it does when the dependencies come from recorded metadata
+   * (see `loadCtorMetadata`). This is limited to the instances built for a
+   * context, so that an application that starts with a failing optional
+   * transient provider still starts.
+   */
+  private isLoadOfFoundDependency(
+    isFound: boolean,
+    resolutionContext: ResolutionContext,
+  ) {
+    return isFound && resolutionContext.contextId !== STATIC_CONTEXT;
+  }
+
+  /**
+   * A wrapper may be detached while a dependency of it is still loading,
+   * e.g., when `ModuleRef#create()` rejects on the first error of its
+   * dependencies, or when a lazy module fails to load and is removed before
+   * its other providers settle (see `NestContainer#removeModules`). Releases
+   * what the dependencies kept for it since.
+   */
+  private releaseDetachedWrappers(
+    wrapper: InstanceWrapper | undefined,
+    inquirer: InstanceWrapper | undefined,
+  ) {
+    if (wrapper?.isDetached) {
+      wrapper.detachFromDependencies();
+    }
+    if (inquirer?.isDetached) {
+      inquirer.detachFromDependencies();
+    }
+  }
+
+  /**
+   * As `releaseDetachedWrappers`, once the given loads settle: when one of
+   * the dependencies of a wrapper fails, the others keep loading after its
+   * consumers have failed, and may be detached by then.
+   */
+  private releaseDetachedWrappersOnSettle(
+    loads: Promise<unknown>[],
+    wrapper: InstanceWrapper | undefined,
+    inquirer: InstanceWrapper | undefined,
+  ) {
+    void Promise.allSettled(loads).then(() =>
+      this.releaseDetachedWrappers(wrapper, inquirer),
+    );
   }
 
   /**
@@ -1737,9 +2019,36 @@ export class Injector {
     return contextId.getParent
       ? contextId.getParent({
           token: instanceWrapper.token,
-          isTreeDurable: instanceWrapper.isDependencyTreeDurable(),
+          // A transient instance belongs to the consumer it was created for,
+          // which is not necessarily durable, so it is never shared through
+          // a durable sub-tree
+          isTreeDurable:
+            !instanceWrapper.isTransient &&
+            instanceWrapper.isDependencyTreeDurable(),
         })
       : contextId;
+  }
+
+  /**
+   * An instance kept in another context than the one being resolved (a
+   * durable one, see `ContextIdStrategy`) outlives the request it is built
+   * for, and is handed to the next requests mapped to that context. When the
+   * strategy supplies a payload, that is its `REQUEST`, never the request
+   * that the entry point (a controller that is not durable, a middleware, a
+   * message handler, ...) registered as the `REQUEST` of the context.
+   */
+  private shouldInjectDurablePayload(
+    dependency: InstanceWrapper | undefined,
+    dependent: InstanceWrapper | undefined,
+    parentInquirer: InstanceWrapper | undefined,
+    contextId: ContextId,
+  ): boolean {
+    if (dependency?.token !== REQUEST || isUndefined(contextId.payload)) {
+      return false;
+    }
+    // An instance of a transient provider belongs to its consumer
+    const host = dependent?.isTransient ? parentInquirer : dependent;
+    return !!host && this.getContextId(contextId, host) !== contextId;
   }
 
   private getNowTimestamp() {

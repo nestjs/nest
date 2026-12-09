@@ -1,5 +1,5 @@
 import { Producer } from 'kafkajs';
-import { Observable } from 'rxjs';
+import { lastValueFrom, Observable } from 'rxjs';
 import { ClientKafka } from '../../client/client-kafka.js';
 import { NO_MESSAGE_HANDLER } from '../../constants.js';
 import { KafkaHeaders } from '../../enums/index.js';
@@ -227,6 +227,14 @@ describe('ClientKafka', () => {
       .mockImplementation(() => kafkaClient);
   });
 
+  describe('constructor', () => {
+    it('should use the default client and consumer options for options set to undefined', () => {
+      client = new ClientKafka({ client: undefined, consumer: undefined });
+      expect((client as any).clientId).toBe('nestjs-consumer-client');
+      expect((client as any).groupId).toBe('nestjs-group-client');
+    });
+  });
+
   describe('createClient', () => {
     beforeEach(() => {
       client = new ClientKafka({});
@@ -423,6 +431,43 @@ describe('ClientKafka', () => {
       expect(registeredEvents).toContain('consumer.stop');
       expect(registeredEvents).toContain('consumer.crash');
     });
+
+    it('should fail pending requests once the reply consumer stops, but not for a replaced consumer', () => {
+      const listeners = new Map<string, Function>();
+      const fakeConsumer = {
+        events: {
+          CONNECT: 'consumer.connect',
+          DISCONNECT: 'consumer.disconnect',
+          REBALANCING: 'consumer.rebalancing',
+          STOP: 'consumer.stop',
+          CRASH: 'consumer.crash',
+        },
+        on: vi.fn((event: string, fn: Function) => {
+          listeners.set(event, fn);
+        }),
+      };
+
+      untypedClient._consumer = fakeConsumer;
+      untypedClient.registerConsumerEventListeners();
+
+      const pending = vi.fn();
+      untypedClient.routingMap.set('req', pending);
+      // On a crash, kafkajs stops the consumer before it emits CRASH, even
+      // when it restarts it afterwards
+      listeners.get('consumer.stop')!();
+      listeners.get('consumer.crash')!({ payload: { restart: true } });
+      expect(pending).toHaveBeenCalledExactlyOnceWith({
+        err: expect.objectContaining({ message: 'Connection closed' }),
+      });
+      expect(untypedClient.routingMap.size).toBe(0);
+
+      const activeClientCallback = vi.fn();
+      untypedClient._consumer = { ...fakeConsumer };
+      untypedClient.routingMap.set('req-new', activeClientCallback);
+      listeners.get('consumer.stop')!();
+      expect(activeClientCallback).not.toHaveBeenCalled();
+      expect(untypedClient.routingMap.has('req-new')).toBe(true);
+    });
   });
 
   describe('connect', () => {
@@ -538,6 +583,187 @@ describe('ClientKafka', () => {
         // The stale attempt still disconnects the consumer it created.
         expect(firstDisconnect).toHaveBeenCalledOnce();
       });
+
+      it('should stop the attempt when close() runs while the consumer connects', async () => {
+        let releaseConsumerConnect!: () => void;
+        const consumerDisconnect = vi.fn().mockResolvedValue(undefined);
+        const createConsumer = consumerStub.getMockImplementation()!;
+        consumerStub.mockImplementationOnce(() => ({
+          ...createConsumer(),
+          connect: () =>
+            new Promise<void>(resolve => (releaseConsumerConnect = resolve)),
+          disconnect: consumerDisconnect,
+        }));
+
+        const connecting = client.connect();
+        // Let the attempt reach the (pending) consumer connection.
+        await new Promise(process.nextTick);
+        await client.close();
+        releaseConsumerConnect();
+
+        await expect(connecting).rejects.toThrow('Connection closed');
+        expect(producerStub).not.toHaveBeenCalled();
+        expect(consumerDisconnect).toHaveBeenCalled();
+        expect(untypedClient._consumer).toBeNull();
+        expect(untypedClient._producer).toBeNull();
+        expect(untypedClient.client).toBeNull();
+      });
+
+      it('should stop the attempt when close() runs while the Kafka client is created', async () => {
+        let releaseCreateClient!: () => void;
+        createClientStub.mockImplementationOnce(
+          () =>
+            new Promise(resolve => {
+              releaseCreateClient = () => resolve(kafkaClient);
+            }),
+        );
+
+        const connecting = client.connect();
+        await new Promise(process.nextTick);
+        await client.close();
+        releaseCreateClient();
+
+        await expect(connecting).rejects.toThrow('Connection closed');
+        expect(consumerStub).not.toHaveBeenCalled();
+        expect(producerStub).not.toHaveBeenCalled();
+        expect(untypedClient.client).toBeNull();
+      });
+
+      it('should stop the attempt when close() runs while the consumer starts running', async () => {
+        let releaseRun!: () => void;
+        const consumerDisconnect = vi.fn().mockResolvedValue(undefined);
+        const createConsumer = consumerStub.getMockImplementation()!;
+        consumerStub.mockImplementationOnce(() => ({
+          ...createConsumer(),
+          run: () => new Promise<void>(resolve => (releaseRun = resolve)),
+          disconnect: consumerDisconnect,
+        }));
+        // The real `bindTopics()`, which starts the consumer.
+        bindTopicsStub.mockRestore();
+
+        const connecting = client.connect();
+        // Let the attempt reach the (pending) consumer run.
+        await new Promise(process.nextTick);
+        await client.close();
+        releaseRun();
+
+        await expect(connecting).rejects.toThrow('Connection closed');
+        expect(producerStub).not.toHaveBeenCalled();
+        expect(consumerDisconnect).toHaveBeenCalled();
+        expect(untypedClient._consumer).toBeNull();
+        expect(untypedClient._producer).toBeNull();
+        expect(untypedClient.client).toBeNull();
+      });
+
+      it('should stop the attempt when close() runs while the producer connects', async () => {
+        let releaseProducerConnect!: () => void;
+        const producerDisconnect = vi.fn().mockResolvedValue(undefined);
+        const createProducer = producerStub.getMockImplementation()!;
+        producerStub.mockImplementationOnce(() => ({
+          ...createProducer(),
+          connect: () =>
+            new Promise<void>(resolve => (releaseProducerConnect = resolve)),
+          disconnect: producerDisconnect,
+        }));
+
+        const connecting = client.connect();
+        // Let the attempt reach the (pending) producer connection.
+        await new Promise(process.nextTick);
+        await client.close();
+        releaseProducerConnect();
+
+        await expect(connecting).rejects.toThrow('Connection closed');
+        expect(producerDisconnect).toHaveBeenCalled();
+        // The consumer that joined its group is torn down as well.
+        expect(disconnect).toHaveBeenCalled();
+        expect(untypedClient._consumer).toBeNull();
+        expect(untypedClient._producer).toBeNull();
+        expect(untypedClient.client).toBeNull();
+      });
+
+      it('should connect after close() stopped a pending attempt', async () => {
+        let releaseConsumerConnect!: () => void;
+        const createConsumer = consumerStub.getMockImplementation()!;
+        consumerStub.mockImplementationOnce(() => ({
+          ...createConsumer(),
+          connect: () =>
+            new Promise<void>(resolve => (releaseConsumerConnect = resolve)),
+        }));
+
+        const stopped = client.connect();
+        await new Promise(process.nextTick);
+        await client.close();
+        const connection = await client.connect();
+        const consumer = untypedClient._consumer;
+        const producer = untypedClient._producer;
+
+        releaseConsumerConnect();
+        await expect(stopped).rejects.toThrow('Connection closed');
+
+        expect(connection).toEqual(producerStub());
+        expect(untypedClient._consumer).toBe(consumer);
+        expect(untypedClient._producer).toBe(producer);
+        expect(untypedClient.initialized).not.toBeNull();
+        expect(untypedClient.client).not.toBeNull();
+      });
+
+      it('should keep an attempt started while close() disconnects the clients', async () => {
+        let releaseStaleConnect!: () => void;
+        let releaseCloseDisconnect!: () => void;
+        let releaseProducerConnect!: () => void;
+        const createConsumer = consumerStub.getMockImplementation()!;
+        const createProducer = producerStub.getMockImplementation()!;
+        consumerStub.mockImplementationOnce(() => ({
+          ...createConsumer(),
+          connect: () =>
+            new Promise<void>(resolve => (releaseStaleConnect = resolve)),
+          // Only the disconnect issued by close() is held, the stale attempt
+          // tears its consumer down right away.
+          disconnect: vi
+            .fn()
+            .mockImplementationOnce(
+              () =>
+                new Promise<void>(
+                  resolve => (releaseCloseDisconnect = resolve),
+                ),
+            )
+            .mockResolvedValue(undefined),
+        }));
+        producerStub.mockImplementationOnce(() => ({
+          ...createProducer(),
+          connect: () =>
+            new Promise<void>(resolve => (releaseProducerConnect = resolve)),
+        }));
+
+        const stale = client.connect();
+        const stopped = expect(stale).rejects.toThrow('Connection closed');
+        // Let the stale attempt reach the (pending) consumer connection.
+        await new Promise(process.nextTick);
+        const closing = client.close();
+        releaseStaleConnect();
+        await stopped;
+
+        const connecting = client.connect();
+        const initialized = untypedClient.initialized;
+        // Let the new attempt reach the (pending) producer connection.
+        await new Promise(process.nextTick);
+        const consumer = consumerStub.mock.results[1].value;
+        const producer = producerStub.mock.results[0].value;
+        releaseCloseDisconnect();
+        await closing;
+
+        expect(untypedClient._consumer).toBe(consumer);
+        expect(untypedClient._producer).toBe(producer);
+        expect(untypedClient.client).toBe(kafkaClient);
+        expect(untypedClient.initialized).toBe(initialized);
+
+        releaseProducerConnect();
+        expect(await connecting).toBe(producer);
+        expect(untypedClient._consumer).toBe(consumer);
+        expect(untypedClient._producer).toBe(producer);
+        expect(untypedClient.initialized).toBe(initialized);
+        expect(disconnect).not.toHaveBeenCalled();
+      });
     });
 
     describe('producer only mode', () => {
@@ -563,6 +789,31 @@ describe('ClientKafka', () => {
 
         expect(bindTopicsStub).not.toHaveBeenCalled();
         expect(connection).toEqual(producerStub());
+      });
+
+      it('should stop the attempt when close() runs while the producer connects', async () => {
+        let releaseProducerConnect!: () => void;
+        const producerDisconnect = vi.fn().mockResolvedValue(undefined);
+        const createProducer = producerStub.getMockImplementation()!;
+        producerStub.mockImplementationOnce(() => ({
+          ...createProducer(),
+          connect: () =>
+            new Promise<void>(resolve => (releaseProducerConnect = resolve)),
+          disconnect: producerDisconnect,
+        }));
+
+        const connecting = client.connect();
+        // Let the attempt reach the (pending) producer connection.
+        await new Promise(process.nextTick);
+        await client.close();
+        releaseProducerConnect();
+
+        await expect(connecting).rejects.toThrow('Connection closed');
+        expect(consumerStub).not.toHaveBeenCalled();
+        expect(producerDisconnect).toHaveBeenCalled();
+        expect(untypedClient._producer).toBeNull();
+        expect(untypedClient.initialized).toBeNull();
+        expect(untypedClient.client).toBeNull();
       });
 
       it('should expect the connection to be reused', async () => {
@@ -644,6 +895,58 @@ describe('ClientKafka', () => {
         'topic-b': 3,
       });
     });
+
+    it('should fail only pending requests whose reply partition was lost on rebalance', async () => {
+      await client.connect();
+
+      const lostCallback = vi.fn();
+      const droppedTopicCallback = vi.fn();
+      const retainedCallback = vi.fn();
+
+      untypedClient.routingMap.set('lost', lostCallback);
+      untypedClient.pendingRequestPartitions.set('lost', {
+        replyTopic: 'topic-a.reply',
+        replyPartition: 0,
+      });
+      untypedClient.routingMap.set('dropped-topic', droppedTopicCallback);
+      untypedClient.pendingRequestPartitions.set('dropped-topic', {
+        replyTopic: 'topic-gone.reply',
+        replyPartition: 0,
+      });
+      untypedClient.routingMap.set('retained', retainedCallback);
+      untypedClient.pendingRequestPartitions.set('retained', {
+        replyTopic: 'topic-a.reply',
+        replyPartition: 2,
+      });
+
+      client['setConsumerAssignments']({
+        id: 'id',
+        type: 'type',
+        timestamp: 1234567890,
+        payload: {
+          duration: 20,
+          groupId: 'group-id',
+          isLeader: true,
+          leaderId: 'member-1',
+          groupProtocol: 'RoundRobin',
+          memberId: 'member-1',
+          memberAssignment: {
+            'topic-a.reply': [1, 2],
+          },
+        },
+      });
+
+      expect(lostCallback).toHaveBeenCalledWith({
+        err: expect.objectContaining({ message: 'Connection closed' }),
+      });
+      expect(droppedTopicCallback).toHaveBeenCalledWith({
+        err: expect.objectContaining({ message: 'Connection closed' }),
+      });
+      expect(retainedCallback).not.toHaveBeenCalled();
+      expect(untypedClient.routingMap.has('retained')).toBe(true);
+      expect(untypedClient.routingMap.has('lost')).toBe(false);
+      expect(untypedClient.routingMap.has('dropped-topic')).toBe(false);
+    });
   });
 
   describe('bindTopics', () => {
@@ -674,6 +977,25 @@ describe('ClientKafka', () => {
         fromBeginning: true,
       });
       expect(run).toHaveBeenCalledOnce();
+    });
+
+    it('should reject when close() runs while the consumer subscribes', async () => {
+      let releaseSubscribe!: () => void;
+      const consumer = {
+        ...kafkaClient.consumer(),
+        subscribe: () =>
+          new Promise<void>(resolve => (releaseSubscribe = resolve)),
+      };
+      untypedClient.responsePatterns = [replyTopic];
+      untypedClient._consumer = consumer;
+
+      const binding = client.bindTopics();
+      await new Promise(process.nextTick);
+      await client.close();
+      releaseSubscribe();
+
+      await expect(binding).rejects.toThrow('Connection closed');
+      expect(run).not.toHaveBeenCalled();
     });
   });
 
@@ -897,6 +1219,56 @@ describe('ClientKafka', () => {
           expect(dispatchBatchEventSpy).toHaveBeenCalledOnce();
         });
       });
+
+      it('should run the dispatch hook once, and send its metadata with every message', async () => {
+        const send = vi.fn().mockResolvedValue([]);
+        vi.spyOn(client as any, 'producer', 'get').mockReturnValue({ send });
+        const hook = vi.fn(packet => {
+          packet.metadata = { 'x-request-id': 'trace-1' };
+        });
+        client.setOnDispatchHook(hook);
+
+        await lastValueFrom(
+          client.emitBatch(topic, {
+            messages: [
+              { value: 'a' },
+              { value: 'b', headers: { 'x-request-id': 'own-id' } },
+            ],
+          }),
+        );
+
+        expect(hook).toHaveBeenCalledOnce();
+        const [first, second] = send.mock.calls[0][0].messages;
+        expect(first.headers).toEqual({ 'x-request-id': 'trace-1' });
+        expect(second.headers).toEqual({ 'x-request-id': 'own-id' });
+      });
+
+      it('should not send the headers that ask for a reply', async () => {
+        const send = vi.fn().mockResolvedValue([]);
+        vi.spyOn(client as any, 'producer', 'get').mockReturnValue({ send });
+
+        await lastValueFrom(
+          client.emitBatch(topic, {
+            messages: [
+              { value: 'a' },
+              {
+                value: 'b',
+                headers: {
+                  [KafkaHeaders.CORRELATION_ID]: 'chosen-id',
+                  [KafkaHeaders.REPLY_TOPIC]: 'other.topic',
+                  [KafkaHeaders.REPLY_PARTITION]: '0',
+                },
+              },
+            ],
+          }),
+        );
+
+        const [first, second] = send.mock.calls[0][0].messages;
+        expect(first.headers).toEqual({});
+        expect(second.headers).toEqual({
+          [KafkaHeaders.CORRELATION_ID]: 'chosen-id',
+        });
+      });
     });
 
     it('should return Observable with error', () => {
@@ -946,6 +1318,90 @@ describe('ClientKafka', () => {
       client['dispatchEvent'](eventMessage).catch(err =>
         expect(err).toBeInstanceOf(Error),
       );
+    });
+
+    it('should send the packet metadata as headers', async () => {
+      vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
+        send: sendSpy,
+      });
+
+      await client['dispatchEvent']({
+        pattern: topic,
+        data: messageValue,
+        metadata: { 'x-request-id': 'trace-1' },
+      });
+
+      const sentMessage = sendSpy.mock.calls[0][0].messages[0];
+      expect(sentMessage.value).toEqual(messageValue);
+      expect(sentMessage.headers).toEqual({ 'x-request-id': 'trace-1' });
+    });
+
+    it('should let the headers of the message win, and leave them unchanged', async () => {
+      vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
+        send: sendSpy,
+      });
+      const record = {
+        key: 'key',
+        value: messageValue,
+        headers: { 'x-request-id': 'own-id' },
+      };
+
+      await client['dispatchEvent']({
+        pattern: topic,
+        data: record,
+        metadata: { 'x-request-id': 'trace-1', tenant: 'acme' },
+      });
+
+      const sentMessage = sendSpy.mock.calls[0][0].messages[0];
+      expect(sentMessage.headers).toEqual({
+        'x-request-id': 'own-id',
+        tenant: 'acme',
+      });
+      expect(record.headers).toEqual({ 'x-request-id': 'own-id' });
+    });
+
+    it('should not send the headers that ask for a reply', async () => {
+      vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
+        send: sendSpy,
+      });
+      // As a gateway forwards it, with a "value" of the sender's choosing
+      const forwarded = {
+        value: { item: 'book' },
+        headers: {
+          [KafkaHeaders.CORRELATION_ID]: 'chosen-id',
+          [KafkaHeaders.REPLY_TOPIC]: 'other.topic',
+          [KafkaHeaders.REPLY_PARTITION]: '0',
+          'x-origin': 'gateway',
+        },
+      };
+
+      await client['dispatchEvent']({ pattern: topic, data: forwarded });
+
+      const sentMessage = sendSpy.mock.calls[0][0].messages[0];
+      // ServerKafka handles a message without a reply topic as an event
+      expect(sentMessage.headers).toEqual({
+        [KafkaHeaders.CORRELATION_ID]: 'chosen-id',
+        'x-origin': 'gateway',
+      });
+      expect(forwarded.headers).toHaveProperty(KafkaHeaders.REPLY_TOPIC);
+    });
+
+    it('should not send the headers that ask for a reply when metadata is merged in', async () => {
+      vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
+        send: sendSpy,
+      });
+
+      await client['dispatchEvent']({
+        pattern: topic,
+        data: {
+          value: 'data',
+          headers: { [KafkaHeaders.REPLY_TOPIC]: 'other.topic' },
+        },
+        metadata: { 'x-request-id': 'trace-1' },
+      });
+
+      const sentMessage = sendSpy.mock.calls[0][0].messages[0];
+      expect(sentMessage.headers).toEqual({ 'x-request-id': 'trace-1' });
     });
   });
 
@@ -1100,6 +1556,31 @@ describe('ClientKafka', () => {
       );
     });
 
+    it('should send the packet metadata as headers, which never replace the reply headers', async () => {
+      client['publish'](
+        {
+          pattern: topic,
+          data: messageValue,
+          metadata: {
+            'x-request-id': 'trace-1',
+            [KafkaHeaders.CORRELATION_ID]: 'not-the-id',
+            [KafkaHeaders.REPLY_TOPIC]: 'elsewhere',
+          },
+        },
+        callback,
+      );
+
+      await waitForNextTick();
+
+      const sentMessage = sendSpy.mock.calls[0][0].messages[0];
+      expect(sentMessage.headers).toEqual({
+        'x-request-id': 'trace-1',
+        [KafkaHeaders.CORRELATION_ID]: correlationId,
+        [KafkaHeaders.REPLY_TOPIC]: replyTopic,
+        [KafkaHeaders.REPLY_PARTITION]: replyPartition,
+      });
+    });
+
     it('should remove callback from routing map when unsubscribe', async () => {
       client['publish'](readPacket, callback)();
 
@@ -1168,6 +1649,51 @@ describe('ClientKafka', () => {
       it('should remove callback from routing map', async () => {
         expect(client['routingMap'].has(correlationId)).toBe(false);
         expect(client['routingMap'].size).toEqual(0);
+      });
+
+      it('should skip producer.send and errorCallback if disposed before async serialize settles', async () => {
+        let resolveSerialize!: (val: any) => void;
+        let rejectSerialize!: (err: Error) => void;
+        const serializeSpy = vi
+          .spyOn(untypedClient.serializer, 'serialize')
+          .mockImplementationOnce(
+            () =>
+              new Promise(resolve => {
+                resolveSerialize = resolve;
+              }),
+          )
+          .mockImplementationOnce(
+            () =>
+              new Promise((_, reject) => {
+                rejectSerialize = reject;
+              }),
+          );
+        const sendSpy = vi.fn();
+        const producerSpy = vi
+          .spyOn(client as any, '_producer', 'get')
+          .mockReturnValue({ send: sendSpy });
+
+        const cb1 = vi.fn();
+        const dispose1 = client['publish'](readPacket, cb1);
+        dispose1();
+        resolveSerialize({ value: 'ok', headers: {} });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(sendSpy).not.toHaveBeenCalled();
+        expect(cb1).not.toHaveBeenCalled();
+
+        const cb2 = vi.fn();
+        const dispose2 = client['publish'](readPacket, cb2);
+        dispose2();
+        rejectSerialize(new Error('late serialize error'));
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(cb2).not.toHaveBeenCalled();
+
+        serializeSpy.mockRestore();
+        producerSpy.mockRestore();
       });
     });
   });

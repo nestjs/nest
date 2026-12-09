@@ -28,10 +28,22 @@ export const DEFAULT_FIELD_NAME_LIMITS = {
   fieldArrayIndexLimit: 1000,
 } as const;
 
+/**
+ * Default of the number of parts (text fields and files) a multipart request
+ * may have, which multer leaves at `Infinity`, so that a single request could
+ * carry any number of fields and files. `1000` is the number of parts
+ * `@fastify/multipart` accepts, and the number of parameters `body-parser`
+ * parses in the urlencoded bodies the ExpressAdapter parses.
+ */
+export const DEFAULT_PARTS_LIMIT = 1000;
+
 export const busboyExceptions = {
   // from https://github.com/mscdex/busboy/blob/master/lib/types/multipart.js
   MULTIPART_BOUNDARY_NOT_FOUND: 'Multipart: Boundary not found',
   MULTIPART_MALFORMED_PART_HEADER: 'Malformed part header',
   MULTIPART_UNEXPECTED_END_OF_FORM: 'Unexpected end of form',
   MULTIPART_UNEXPECTED_END_OF_FILE: 'Unexpected end of file',
+  // from https://github.com/mscdex/busboy/blob/master/lib/index.js, followed
+  // by the request's content type
+  UNSUPPORTED_CONTENT_TYPE: 'Unsupported content type',
 };

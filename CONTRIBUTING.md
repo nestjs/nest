@@ -158,7 +158,7 @@ from the main (upstream) repository:
 
 ## <a name="development"></a> Development Setup
 
-You will need [Node.js](https://nodejs.org) version >= 20.
+You will need [Node.js](https://nodejs.org) version 22.12 or newer, which the test tooling (Vitest) requires. The published packages themselves support Node.js >= 20.
 
 1. After cloning the repo, run:
 
@@ -283,12 +283,13 @@ The following is the list of supported scopes:
 - **microservices**: for changes made on `packages/microservices` directory
 - **express**: for changes made on `packages/platform-express` directory
 - **fastify**: for changes made on `packages/platform-fastify` directory
+- **node**: for changes made on `packages/platform-node` directory
 - **socket.io**: for changes made on `packages/platform-socket.io` directory
 - **ws**: for changes made on `packages/platform-ws` directory
 - **testing**: for changes made on `packages/testing` directory
 - **websockets**: for changes made on `packages/websockets` directory
 
-If your change affect more than one package, separate the scopes with a comma (e.g. `common,core`).
+If your change affects more than one package, separate the scopes with a comma (e.g. `common,core`).
 
 There are currently a few exceptions to the "use package name" rule:
 

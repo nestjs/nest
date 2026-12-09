@@ -5,7 +5,10 @@ export interface FakePart {
   type: 'file' | 'field';
   fieldname: string;
   filename?: string;
-  value?: string;
+  /** A string, or what @fastify/multipart parsed out of a JSON field. */
+  value?: unknown;
+  /** Of a field: `application/json` for one the plugin parsed as JSON. */
+  mimetype?: string;
   content?: string;
   truncated?: boolean;
   fieldnameTruncated?: boolean;
@@ -16,6 +19,11 @@ export interface FakePart {
    * then fails, as @fastify/multipart does.
    */
   aborted?: boolean;
+  /**
+   * With `aborted`, destroys the stream with the error the parts iterator
+   * then fails with, as @fastify/multipart does since 10.1.7.
+   */
+  abortedWithError?: boolean;
 }
 
 /**
@@ -27,14 +35,16 @@ const decoratedRequest = {
   files() {},
 };
 
-function createFileStream(part: FakePart) {
+function createFileStream(part: FakePart, abortError: Error) {
   const chunk = Buffer.from(part.content ?? '');
   if (!part.aborted) {
     return Readable.from([chunk]);
   }
   const stream = new Readable({ read() {} });
   stream.push(chunk);
-  setImmediate(() => stream.destroy());
+  setImmediate(() =>
+    stream.destroy(part.abortedWithError ? abortError : undefined),
+  );
   return stream;
 }
 
@@ -62,14 +72,18 @@ export function createFakeRequest(
               type: 'field',
               fieldname: part.fieldname,
               value: part.value,
-              mimetype: 'text/plain',
+              mimetype: part.mimetype ?? 'text/plain',
               encoding: '7bit',
               fieldnameTruncated: !!part.fieldnameTruncated,
               valueTruncated: !!part.valueTruncated,
             };
             continue;
           }
-          const file = Object.assign(createFileStream(part), {
+          const abortError = Object.assign(
+            new Error('the request was closed'),
+            { code: 'FST_MP_PREMATURE_CLOSE' },
+          );
+          const file = Object.assign(createFileStream(part, abortError), {
             truncated: !!part.truncated,
           });
           // @fastify/multipart always listens for file stream errors.
@@ -88,9 +102,7 @@ export function createFakeRequest(
             await new Promise(resolve => file.once('close', resolve));
           }
           if (part.aborted) {
-            throw Object.assign(new Error('the request was closed'), {
-              code: 'FST_MP_PREMATURE_CLOSE',
-            });
+            throw abortError;
           }
         }
       })(),
@@ -113,4 +125,12 @@ export const field = (fieldname: string, value: string): FakePart => ({
   type: 'field',
   fieldname,
   value,
+});
+
+/** A field sent as `application/json`, which @fastify/multipart parses. */
+export const jsonField = (fieldname: string, value: unknown): FakePart => ({
+  type: 'field',
+  fieldname,
+  value,
+  mimetype: 'application/json',
 });

@@ -5,7 +5,7 @@
 [circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
 [circleci-url]: https://circleci.com/gh/nestjs/nest
 
-  <p align="center">A progressive <a href="https://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
+  <p align="center">A progressive <a href="https://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications, from a small API in one file to enterprise-grade systems.</p>
     <p align="center">
 <a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
 <a href="https://github.com/nestjs/nest/blob/master/LICENSE" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
@@ -23,9 +23,84 @@
 
 ## Description
 
-Nest is a framework for building efficient, scalable <a href="https://nodejs.org" target="_blank">Node.js</a> server-side applications. It uses modern JavaScript, is built with <a href="https://www.typescriptlang.org" target="_blank">TypeScript</a> (preserves compatibility with pure JavaScript) and combines elements of OOP (Object Oriented Programming), FP (Functional Programming), and FRP (Functional Reactive Programming).
+Nest is a TypeScript framework for building backends on [Node.js](https://nodejs.org), from a small API in one file to an enterprise-grade system with many teams. It gives an application modules, dependency injection, and one place each for validation, authentication and error handling, so a project keeps its shape as it grows.
 
-<p>Under the hood, Nest makes use of <a href="https://expressjs.com/" target="_blank">Express</a>, but also provides compatibility with a wide range of other libraries, like <a href="https://github.com/fastify/fastify" target="_blank">Fastify</a>, allowing for easy use of the myriad of third-party plugins which are available.</p>
+It runs on [Express](https://github.com/expressjs/express), [Fastify](https://github.com/fastify/fastify) or Node's own `node:http`, and its first-party packages cover most of what a backend needs, so you can start small and add them as you go.
+
+On `node:http`, through the [`NodeAdapter`](https://docs.nestjs.com/http/performance#node-adapter), Nest handles about 3% fewer requests per second than plain Fastify and about 50% more than Express ([benchmark](https://docs.nestjs.com/faq/nest-vs-fastify-express-hono#performance)).
+
+## Quick start
+
+```bash
+npx @nestjs/cli new my-api
+cd my-api
+npm run start:dev
+```
+
+A coding agent or a script can create the project in the current folder with `npx @nestjs/cli new . --skip-git --package-manager npm`, which asks nothing when stdin isn't a terminal and adds an `AGENTS.md` for the agent to read.
+
+Add `--minimal` to start from a single file. An application can be this small:
+
+```typescript
+import { Controller, Get } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+
+@Controller()
+class AppController {
+  @Get()
+  hello() {
+    return 'Hello, Nest!';
+  }
+}
+
+const app = await NestFactory.create({ controllers: [AppController] });
+await app.listen(3000);
+```
+
+The object passed to `NestFactory.create()` is the root module's metadata, so `imports` and `providers` work there too. Move it into a `@Module()` class when the root module needs middleware, or for `nest generate` to register what it creates.
+
+Run it with `npm run start:dev`, like any other Nest project. The Nest CLI compiles it with the decorator metadata that constructor injection by type and `ValidationPipe` rely on. Tools that don't emit that metadata, such as `tsx`, leave injected dependencies `undefined`.
+
+## First-party packages
+
+| What you need | Package |
+| --- | --- |
+| Language models, tools as provider methods, agents, streaming to the browser | [`@nestjs/ai`](https://docs.nestjs.com/ai/overview) |
+| MCP servers | [`@nestjs/mcp`](https://docs.nestjs.com/mcp/overview) |
+| Sign-in, sessions, tokens, two-factor, API keys | [`@nestjs/authentication`](https://docs.nestjs.com/security/authentication) |
+| Permissions | [`@nestjs/authorization`](https://docs.nestjs.com/security/authorization) |
+| Email | [`@nestjs/mail`](https://docs.nestjs.com/application/mail) |
+| Files, S3 included | [`@nestjs/storage`](https://docs.nestjs.com/application/file-storage) |
+| Translations | [`@nestjs/i18n`](https://docs.nestjs.com/application/i18n) |
+| Databases | [`@nestjs/typeorm`](https://docs.nestjs.com/data/typeorm), [`@nestjs/drizzle`](https://docs.nestjs.com/data/drizzle), [`@nestjs/mongoose`](https://docs.nestjs.com/data/mongodb), [`@nestjs/sequelize`](https://docs.nestjs.com/data/sequelize) |
+| Retries, timeouts, circuit breakers | [`@nestjs/resilience`](https://docs.nestjs.com/reliability/resilience) |
+| Idempotency keys | [`@nestjs/idempotency`](https://docs.nestjs.com/reliability/idempotency) |
+| Transactional outbox | [`@nestjs/outbox`](https://docs.nestjs.com/reliability/outbox) |
+| Webhooks, sending and receiving | [`@nestjs/webhooks`](https://docs.nestjs.com/http/webhooks) |
+| Running a job on one instance, locks | [`@nestjs/locks`](https://docs.nestjs.com/reliability/locks) |
+| Processes that take days | [`@nestjs/workflows`](https://docs.nestjs.com/reliability/workflows) |
+| Queues and scheduled jobs | [`@nestjs/bullmq`](https://docs.nestjs.com/application/queues), [`@nestjs/schedule`](https://docs.nestjs.com/application/task-scheduling) |
+| GraphQL, WebSockets, microservices | [GraphQL](https://docs.nestjs.com/graphql/quick-start), [gateways](https://docs.nestjs.com/websockets/gateways), [microservices](https://docs.nestjs.com/microservices/basics) |
+| OpenAPI | [`@nestjs/swagger`](https://docs.nestjs.com/openapi/introduction) |
+| Configuration, caching, rate limiting, health checks | [`@nestjs/config`](https://docs.nestjs.com/application/configuration), [`@nestjs/cache-manager`](https://docs.nestjs.com/data/caching), [`@nestjs/throttler`](https://docs.nestjs.com/security/rate-limiting), [`@nestjs/terminus`](https://docs.nestjs.com/reliability/terminus) |
+
+## Moving to Nest
+
+- [From Express](https://docs.nestjs.com/recipes/express-migration), one route at a time or all at once.
+- [From Fastify](https://docs.nestjs.com/recipes/fastify-migration), keeping your plugins.
+- [As the backend of a Next.js app](https://docs.nestjs.com/recipes/nextjs), moving route handlers across one by one.
+
+## Using a coding agent
+
+The whole documentation is available as markdown, with an index at [docs.nestjs.com/llms.txt](https://docs.nestjs.com/llms.txt). Projects from `nest new` come with an `AGENTS.md` that lists the packages above, since most models were trained before they existed.
+
+The official [NestJS agent skills](https://github.com/nestjs/agent-skills) teach an agent the current APIs and the mistakes that still pass tests. They cover starting a project, features, authentication and authorization, data, testing and production. Add them to a project with:
+
+```bash
+npx @nestjs/skills add
+```
+
+This copies them into `.agents/skills`, which Codex and Cursor read. Add `--agent claude` for Claude Code, or `--agent all` for both. Claude Code can also install them as a plugin: `claude plugin marketplace add nestjs/agent-skills`, then `claude plugin install nestjs@nestjs`.
 
 ## Philosophy
 
@@ -35,9 +110,9 @@ Nest is a framework for building efficient, scalable <a href="https://nodejs.org
 ## Getting started
 
 - To check out the [guide](https://docs.nestjs.com), visit [docs.nestjs.com](https://docs.nestjs.com). :books:
-- 要查看中文 [指南](readme_zh.md), 请访问 [docs.nestjs.cn](https://docs.nestjs.cn). :books:
-- [가이드](readme_kr.md) 문서는 [docs.nestjs.com](https://docs.nestjs.com)에서 확인하실 수 있습니다. :books:
-- [ガイド](readme_jp.md)は [docs.nestjs.com](https://docs.nestjs.com)でご確認ください。 :books:
+- 要查看中文 [指南](https://github.com/nestjs/nest/blob/master/readme_zh.md), 请访问 [docs.nestjs.cn](https://docs.nestjs.cn). :books:
+- [가이드](https://github.com/nestjs/nest/blob/master/readme_kr.md) 문서는 [docs.nestjs.com](https://docs.nestjs.com)에서 확인하실 수 있습니다. :books:
+- [ガイド](https://github.com/nestjs/nest/blob/master/readme_jp.md)は [docs.nestjs.com](https://docs.nestjs.com)でご確認ください。 :books:
 
 ## Questions
 
@@ -128,4 +203,4 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 
 ## License
 
-Nest is [MIT licensed](LICENSE).
+Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).

@@ -163,6 +163,10 @@ export function GrpcStreamMethod(
       }
       return result;
     };
+    // Keep the method's name, e.g. for `context.getHandler().name`
+    Object.defineProperty(descriptor.value, 'name', {
+      value: originalMethod.name,
+    });
 
     // Copy all metadata from the original method to the new one
     const metadataKeys = Reflect.getMetadataKeys(originalMethod);

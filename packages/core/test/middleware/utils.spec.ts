@@ -1,9 +1,11 @@
 import {
   RequestMethod,
+  UseFilters,
   VERSION_NEUTRAL,
   VersioningOptions,
   VersioningType,
 } from '@nestjs/common';
+import { EXCEPTION_FILTERS_METADATA } from '@nestjs/common/constants.js';
 import { addLeadingSlash } from '@nestjs/common/utils/shared.utils.js';
 import { pathToRegexp } from 'path-to-regexp';
 import {
@@ -13,6 +15,7 @@ import {
   isMiddlewareRouteExcluded,
   mapToClass,
   mapToExcludeRoute,
+  stripEndSlashes,
 } from '../../middleware/utils.js';
 import { NoopHttpAdapter } from '../utils/noop-adapter.js';
 
@@ -42,10 +45,20 @@ describe('middleware utils', () => {
         },
       ]);
     });
+    it('should match the route a path with a trailing slash is served at', () => {
+      const [route] = mapToExcludeRoute(['health/']);
+      expect(route.pathRegex.test('/health')).toBe(true);
+      expect(route.pathRegex.test('/health/')).toBe(true);
+      expect(route.pathRegex.test('/healthz')).toBe(false);
+    });
     describe('when route matching options are given', () => {
       const matches = (
         path: string,
-        options: { caseSensitive: boolean; ignoreTrailingSlash: boolean },
+        options: {
+          caseSensitive: boolean;
+          ignoreTrailingSlash: boolean;
+          caseSensitiveParamSuffix?: boolean;
+        },
         url: string,
       ) => mapToExcludeRoute([path], options)[0].pathRegex.test(url);
 
@@ -83,6 +96,54 @@ describe('middleware utils', () => {
         expect(matches('users/login/', loose, '/users/login')).toBe(true);
         expect(matches('users/login/', loose, '/users/login/')).toBe(true);
         expect(matches('users/login/', loose, '/users/login//')).toBe(false);
+      });
+      it('should match the text after a parameter as written when a case-insensitive router does', () => {
+        const options = {
+          caseSensitive: false,
+          ignoreTrailingSlash: false,
+          caseSensitiveParamSuffix: true,
+        };
+        expect(matches('reports/:id.png', options, '/reports/7.png')).toBe(
+          true,
+        );
+        expect(matches('reports/:id.png', options, '/reports/7.PNG')).toBe(
+          false,
+        );
+        expect(matches('docs/:slug-preview', options, '/docs/a-PREVIEW')).toBe(
+          false,
+        );
+        expect(matches('sitemap-:n.xml', options, '/sitemap-1.XML')).toBe(
+          false,
+        );
+        expect(matches('files/:name{.:ext}z', options, '/files/a.bZ')).toBe(
+          false,
+        );
+        expect(matches('files/:name{.:ext}z', options, '/files/az')).toBe(true);
+        // Matched as written as a whole, so a case variant of the static
+        // part runs the middleware too
+        expect(matches('reports/:id.png', options, '/REPORTS/7.png')).toBe(
+          false,
+        );
+      });
+      it('should keep matching the other paths case-insensitively', () => {
+        const options = {
+          caseSensitive: false,
+          ignoreTrailingSlash: false,
+          caseSensitiveParamSuffix: true,
+        };
+        expect(matches('users/login', options, '/users/LOGIN')).toBe(true);
+        expect(matches('users/:id/avatar', options, '/USERS/1/Avatar')).toBe(
+          true,
+        );
+        expect(matches('user-:id', options, '/USER-1')).toBe(true);
+        expect(matches('files/{*path}', options, '/FILES/a.PNG')).toBe(true);
+        expect(
+          matches(
+            'reports/:id.png',
+            { ...options, caseSensitiveParamSuffix: false },
+            '/reports/7.PNG',
+          ),
+        ).toBe(true);
       });
       it('should keep matching the root path', () => {
         const strict = { caseSensitive: true, ignoreTrailingSlash: false };
@@ -159,6 +220,32 @@ describe('middleware utils', () => {
           expect(type).not.toEqual(Test);
           expect(type.name).toEqual(Test.name);
         });
+        it('should keep the metadata of the "use" method', () => {
+          const filter = { catch() {} };
+          class WithFilter {
+            @UseFilters(filter)
+            use() {}
+          }
+          class Inherited extends WithFilter {}
+
+          for (const middleware of [WithFilter, Inherited]) {
+            const type = mapToClass(
+              middleware,
+              mapToExcludeRoute([{ path: 'foo', method: RequestMethod.ALL }]),
+              noopAdapter,
+            );
+            expect(
+              Reflect.getMetadata(EXCEPTION_FILTERS_METADATA, new type().use),
+            ).toEqual([filter]);
+          }
+          // The original method keeps its own metadata only
+          expect(
+            Reflect.getMetadata(
+              EXCEPTION_FILTERS_METADATA,
+              WithFilter.prototype.use,
+            ),
+          ).toEqual([filter]);
+        });
       });
     });
     describe('when middleware is a function', () => {
@@ -205,6 +292,17 @@ describe('middleware utils', () => {
     });
   });
 
+  describe('stripEndSlashes', () => {
+    it('should remove the trailing slashes only', () => {
+      expect(stripEndSlashes('/cats')).toBe('/cats');
+      expect(stripEndSlashes('/cats/')).toBe('/cats');
+      expect(stripEndSlashes('/cats///')).toBe('/cats');
+      expect(stripEndSlashes('//cats//1//')).toBe('//cats//1');
+      expect(stripEndSlashes('///')).toBe('');
+      expect(stripEndSlashes('')).toBe('');
+    });
+  });
+
   describe('isRouteExcluded', () => {
     let adapter: NoopHttpAdapter;
 
@@ -241,6 +339,20 @@ describe('middleware utils', () => {
         );
       });
     });
+    describe('when route is excluded (legacy mid-path syntax (.*))', () => {
+      it('should return true', () => {
+        const excludedRoutes = mapToExcludeRoute([
+          {
+            path: '/cats/(.*)/avatar',
+            method: RequestMethod.GET,
+          },
+        ]);
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue('/cats/3/avatar');
+        expect(isMiddlewareRouteExcluded({}, excludedRoutes, adapter)).toBe(
+          true,
+        );
+      });
+    });
     describe('when route is not excluded', () => {
       it('should return false', () => {
         expect(isMiddlewareRouteExcluded({}, [], adapter)).toBe(false);
@@ -253,7 +365,7 @@ describe('middleware utils', () => {
       ]);
       it('should return true for a path with a query string', () => {
         vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(
-          '/cats/3/avatar?size=1',
+          '/cats/3/avatar?size=1%0A',
         );
         expect(isMiddlewareRouteExcluded({}, excludedRoutes, adapter)).toBe(
           true,
@@ -264,6 +376,12 @@ describe('middleware utils', () => {
         '/cats/3/avatar#',
         '/cats/3/avatar?size=1#',
         'http://localhost/admin',
+        '/cats/3%0A/avatar',
+        '/cats/3%0d/avatar',
+        '/cats/3\n/avatar',
+        '/cats/3%E2%80%A8/avatar',
+        '/cats/3%e2%80%a9/avatar',
+        '/cats/3\u2028/avatar',
       ])('should return false for %j', url => {
         vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
         expect(isMiddlewareRouteExcluded({}, excludedRoutes, adapter)).toBe(
@@ -295,6 +413,194 @@ describe('middleware utils', () => {
       it('should exclude "/x/" when "/x" is excluded too', () => {
         expect(isExcluded(['invoices', 'invoices/*'], '/invoices/')).toBe(true);
         expect(isExcluded(['invoices{/*path}'], '/invoices/')).toBe(true);
+      });
+
+      it('should drop every trailing slash, and only those, for that check', () => {
+        expect(isExcluded(['invoices/*'], '/invoices///')).toBe(false);
+        expect(isExcluded(['invoices/*'], '/invoices/abc//')).toBe(true);
+        expect(isExcluded(['invoices', 'invoices/*'], '/invoices///')).toBe(
+          true,
+        );
+      });
+    });
+    describe('when the router ends the path at a semicolon', () => {
+      const isExcluded = (url: string, useSemicolonDelimiter: boolean) => {
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
+        const options = {
+          caseSensitive: true,
+          ignoreTrailingSlash: false,
+          useSemicolonDelimiter,
+        };
+        return isMiddlewareRouteExcluded(
+          {},
+          mapToExcludeRoute(['cats/:id/avatar'], options),
+          adapter,
+          options,
+        );
+      };
+
+      it('should match the path up to the semicolon', () => {
+        expect(isExcluded('/cats/1;/avatar', true)).toBe(false);
+        expect(isExcluded('/cats/1/avatar;size=1', true)).toBe(true);
+        expect(isExcluded('/cats/1/avatar?a=1;b', true)).toBe(true);
+      });
+
+      it('should take the semicolon as a path character otherwise', () => {
+        expect(isExcluded('/cats/1;/avatar', false)).toBe(true);
+        expect(isExcluded('/cats/1/avatar;size=1', false)).toBe(false);
+      });
+    });
+    describe('when the router limits the length of a parameter', () => {
+      const isExcluded = (exclusion: string, url: string) => {
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
+        const options = {
+          caseSensitive: true,
+          ignoreTrailingSlash: false,
+          maxParamLength: 10,
+        };
+        return isMiddlewareRouteExcluded(
+          {},
+          mapToExcludeRoute([exclusion], options),
+          adapter,
+          options,
+        );
+      };
+
+      it('should not exclude a request whose parameter is longer', () => {
+        expect(isExcluded('docs/:page', `/docs/${'a'.repeat(10)}`)).toBe(true);
+        expect(isExcluded('docs/:page', `/docs/${'a'.repeat(11)}`)).toBe(false);
+        expect(isExcluded('docs/:id/raw', `/docs/${'a'.repeat(11)}/raw`)).toBe(
+          false,
+        );
+      });
+
+      it('should measure the decoded value, as the router does', () => {
+        expect(isExcluded('docs/:page', `/docs/${'%41'.repeat(10)}`)).toBe(
+          true,
+        );
+        expect(isExcluded('docs/:page', `/docs/${'%41'.repeat(11)}`)).toBe(
+          false,
+        );
+        expect(isExcluded('docs/:page', '/docs/%E0%A4%A')).toBe(false);
+      });
+
+      it('should count the parameters of one segment together', () => {
+        expect(isExcluded('range/:from-:to', '/range/aaaaa-bbbbb')).toBe(true);
+        expect(isExcluded('range/:from-:to', '/range/aaaaaa-bbbbb')).toBe(
+          false,
+        );
+        expect(
+          isExcluded('range/:from/:to', `/range/${'a'.repeat(10)}/bbbbb`),
+        ).toBe(true);
+      });
+
+      it('should not limit wildcards or optional parameters left out', () => {
+        expect(isExcluded('docs/{*path}', `/docs/${'a'.repeat(50)}`)).toBe(
+          true,
+        );
+        expect(isExcluded('docs{/:page}', '/docs')).toBe(true);
+        expect(isExcluded('docs{/:page}', `/docs/${'a'.repeat(11)}`)).toBe(
+          false,
+        );
+      });
+    });
+    describe('when the router serves "/x/" with the first route that matches it', () => {
+      const matchingOptions = {
+        caseSensitive: true,
+        ignoreTrailingSlash: true,
+      };
+      const isExcluded = (
+        exclusions: (string | { path: string; method: RequestMethod })[],
+        servedRoutes: { path: string; method: RequestMethod }[],
+        url: string,
+        options: {
+          caseSensitive: boolean;
+          ignoreTrailingSlash: boolean;
+          removesTrailingSlash?: boolean;
+        } = matchingOptions,
+      ) => {
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
+        return isMiddlewareRouteExcluded(
+          {},
+          mapToExcludeRoute(exclusions, options),
+          adapter,
+          options,
+          undefined,
+          () => mapToExcludeRoute(servedRoutes, options),
+        );
+      };
+      const reportsRoutes = [
+        { path: '/reports/{*path}', method: RequestMethod.GET },
+        { path: '/reports', method: RequestMethod.GET },
+      ];
+
+      it('should not exclude "/x/" when a route that matches "/x/" itself may serve it', () => {
+        expect(isExcluded(['reports'], reportsRoutes, '/reports/')).toBe(false);
+        expect(
+          isExcluded(
+            ['reports'],
+            [{ path: '/reports/{:id}', method: RequestMethod.GET }],
+            '/reports/',
+          ),
+        ).toBe(false);
+        expect(
+          isExcluded(
+            ['accounts/:id'],
+            [{ path: '/accounts/:id/{*path}', method: RequestMethod.GET }],
+            '/accounts/42/',
+          ),
+        ).toBe(false);
+      });
+
+      it('should still exclude "/x" and the paths only the excluded route serves', () => {
+        expect(isExcluded(['reports'], reportsRoutes, '/reports')).toBe(true);
+        expect(
+          isExcluded(
+            ['users/login'],
+            [{ path: '/users/:id', method: RequestMethod.GET }],
+            '/users/login/',
+          ),
+        ).toBe(true);
+        // The route of another method does not serve the request
+        expect(
+          isExcluded(
+            ['reports'],
+            [{ path: '/reports/{*path}', method: RequestMethod.DELETE }],
+            '/reports/',
+          ),
+        ).toBe(true);
+      });
+
+      it('should exclude "/x/" when an exclusion covers the route that matches it', () => {
+        expect(
+          isExcluded(
+            ['reports', 'reports/{*path}'],
+            reportsRoutes,
+            '/reports/',
+          ),
+        ).toBe(true);
+        // It matches "/reports/" only as "/reports" with a trailing slash,
+        // which does not cover the empty wildcard of "reports/{*path}"
+        expect(
+          isExcluded(['reports{/*path}'], reportsRoutes, '/reports/'),
+        ).toBe(false);
+        // Both conditions must hold for one exclusion
+        expect(
+          isExcluded(
+            ['reports', 'reports/{:id}/{*path}'],
+            reportsRoutes,
+            '/reports/',
+          ),
+        ).toBe(false);
+      });
+
+      it('should exclude "/x/" when the router removes the slash before it looks for a route', () => {
+        expect(
+          isExcluded(['reports'], reportsRoutes, '/reports/', {
+            ...matchingOptions,
+            removesTrailingSlash: true,
+          }),
+        ).toBe(true);
       });
     });
     describe('when an excluded route has a version that is not in the path', () => {

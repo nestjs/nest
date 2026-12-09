@@ -12,15 +12,19 @@ import {
 import 'reflect-metadata';
 import { PARAM_ARGS_METADATA } from '../constants.js';
 import { RpcParamtype } from '../enums/rpc-paramtype.enum.js';
+import { getParamArgsMetadata } from './get-param-args-metadata.util.js';
 
 export function createRpcParamDecorator(
   paramtype: RpcParamtype,
 ): (...pipes: (Type<PipeTransform> | PipeTransform)[]) => ParameterDecorator {
   return (...pipes: (Type<PipeTransform> | PipeTransform)[]) =>
     (target, key, index) => {
-      const args =
-        Reflect.getMetadata(PARAM_ARGS_METADATA, target.constructor, key!) ||
-        {};
+      const args = getParamArgsMetadata(
+        PARAM_ARGS_METADATA,
+        target,
+        key!,
+        index,
+      );
       Reflect.defineMetadata(
         PARAM_ARGS_METADATA,
         assignMetadata(args, paramtype, index, { pipes }),
@@ -35,14 +39,11 @@ export const createPipesRpcParamDecorator =
   (
     data?: any,
     optionsOrPipe?:
-      | ParameterDecoratorOptions
-      | Type<PipeTransform>
-      | PipeTransform,
+      ParameterDecoratorOptions | Type<PipeTransform> | PipeTransform,
     ...pipes: (Type<PipeTransform> | PipeTransform)[]
   ): ParameterDecorator =>
   (target, key, index) => {
-    const args =
-      Reflect.getMetadata(PARAM_ARGS_METADATA, target.constructor, key!) || {};
+    const args = getParamArgsMetadata(PARAM_ARGS_METADATA, target, key!, index);
 
     const isDataOptions = isParameterDecoratorOptions(data);
 
@@ -70,13 +71,11 @@ export const createPipesRpcParamDecorator =
       paramPipes = [...(optionsOrPipe.pipes ?? []), ...pipes];
     } else if (hasParamData) {
       paramPipes = [optionsOrPipe, ...pipes].filter(Boolean) as (
-        | Type<PipeTransform>
-        | PipeTransform
+        Type<PipeTransform> | PipeTransform
       )[];
     } else {
       paramPipes = [data, optionsOrPipe, ...pipes].filter(Boolean) as (
-        | Type<PipeTransform>
-        | PipeTransform
+        Type<PipeTransform> | PipeTransform
       )[];
     }
 

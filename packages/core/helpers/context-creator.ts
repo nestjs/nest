@@ -1,7 +1,7 @@
 import { STATIC_CONTEXT } from '../injector/constants.js';
 import { ContextId, InstanceWrapper } from '../injector/instance-wrapper.js';
 import { getClassRef } from './class-ref-registry.js';
-import type { Controller } from '@nestjs/common/internal';
+import { type Controller, isFunction } from '@nestjs/common/internal';
 
 export abstract class ContextCreator {
   public abstract createConcreteContext<T extends any[], R extends any[]>(
@@ -52,6 +52,26 @@ export abstract class ContextCreator {
     return Reflect.getMetadata(metadataKey, callback);
   }
 
+  /**
+   * Returns the enhancer to run for one bound as a class: the instance that
+   * the container holds for it. The class itself is used only when that
+   * instance doesn't implement the method and the class has a static one of
+   * that name, so a static method no longer takes the place of the instance.
+   */
+  protected pickEnhancer<T extends object>(
+    metatype: Function,
+    instance: T | null | undefined,
+    methodKey: keyof T,
+  ): T | null {
+    if (instance && isFunction(instance[methodKey])) {
+      return instance;
+    }
+    if (isFunction((metatype as unknown as T)[methodKey])) {
+      return metatype as unknown as T;
+    }
+    return instance ?? null;
+  }
+
   protected getContextId(
     contextId: ContextId,
     instanceWrapper: InstanceWrapper,
@@ -59,7 +79,12 @@ export abstract class ContextCreator {
     return contextId.getParent
       ? contextId.getParent({
           token: instanceWrapper.token,
-          isTreeDurable: instanceWrapper.isDependencyTreeDurable(),
+          // A transient instance belongs to the consumer it was created for,
+          // which is not necessarily durable, so it is never shared through
+          // a durable sub-tree
+          isTreeDurable:
+            !instanceWrapper.isTransient &&
+            instanceWrapper.isDependencyTreeDurable(),
         })
       : contextId;
   }

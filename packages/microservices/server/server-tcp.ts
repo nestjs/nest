@@ -6,11 +6,13 @@ import { switchMap, takeUntil } from 'rxjs/operators';
 import { createServer as tlsCreateServer, TlsOptions } from 'tls';
 import {
   ECONNREFUSED,
+  MAX_TIMEOUT,
   NO_MESSAGE_HANDLER,
   TCP_DEFAULT_HOST,
   TCP_DEFAULT_PORT,
 } from '../constants.js';
 import { getHandlerObservableNotifier } from '../context/rpc-context-creator.js';
+import { BaseRpcContext } from '../ctx-host/base-rpc.context.js';
 import { TcpContext } from '../ctx-host/tcp.context.js';
 import { Transport } from '../enums/index.js';
 import { TcpEvents, TcpEventsMap, TcpStatus } from '../events/tcp.events.js';
@@ -29,6 +31,8 @@ import {
 import { Server } from './server.js';
 import { isUndefined } from '@nestjs/common/internal';
 
+const DEFAULT_MAX_CONCURRENT_MESSAGES = 1000;
+
 /**
  * @publicApi
  */
@@ -41,8 +45,10 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
   protected readonly socketClass: Type<TcpSocket>;
   protected readonly maxBufferSize?: number;
   protected readonly incompleteMessageTimeout?: number;
+  protected readonly messageReceiveTimeout?: number;
   protected readonly maxSendBufferSize?: number;
   protected readonly drainTimeout?: number;
+  protected readonly maxConcurrentMessages: number;
   protected isManuallyTerminated = false;
   protected retryAttemptsCount = 0;
   protected retryTimer?: ReturnType<typeof setTimeout>;
@@ -59,6 +65,11 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
    */
   protected readonly openSockets = new Set<Socket>();
   /**
+   * Sockets bound by "bindHandler" that are still open, which are the ones
+   * requests and events arrive on.
+   */
+  protected readonly boundSockets = new Set<TcpSocket>();
+  /**
    * Notifiers that emit once a socket bound by "bindHandler" can no longer be
    * written to. They replay, so that a response stream that only starts after
    * the peer has gone ends right away as well.
@@ -67,20 +78,49 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
     TcpSocket,
     Observable<void>
   >();
+  /**
+   * How many messages of each socket are being handled.
+   */
+  protected readonly pendingMessages = new WeakMap<TcpSocket, number>();
+  /**
+   * What settles the message of a context, until a processing end hook
+   * runner takes it over (see "createProcessingEndHookRunner").
+   */
+  protected readonly pendingMessageSettlers = new WeakMap<
+    BaseRpcContext,
+    () => void
+  >();
 
   constructor(private readonly options: Required<TcpOptions>['options']) {
     super();
-    this.port = this.getOptionsProp(options, 'port', TCP_DEFAULT_PORT);
-    this.host = this.getOptionsProp(options, 'host', TCP_DEFAULT_HOST);
-    this.socketClass = this.getOptionsProp(options, 'socketClass', JsonSocket);
+    // Present but empty, e.g. "host: process.env.HOST" with the variable
+    // unset, means the default as well. Listening with no host would accept
+    // connections on every interface rather than on localhost.
+    this.port = this.getOptionsProp(options, 'port') ?? TCP_DEFAULT_PORT;
+    this.host = this.getOptionsProp(options, 'host') || TCP_DEFAULT_HOST;
+    this.socketClass =
+      this.getOptionsProp(options, 'socketClass') ?? JsonSocket;
     this.tlsOptions = this.getOptionsProp(options, 'tlsOptions');
     this.maxBufferSize = this.getOptionsProp(options, 'maxBufferSize');
     this.incompleteMessageTimeout = this.getOptionsProp(
       options,
       'incompleteMessageTimeout',
     );
+    this.messageReceiveTimeout = this.getOptionsProp(
+      options,
+      'messageReceiveTimeout',
+    );
     this.maxSendBufferSize = this.getOptionsProp(options, 'maxSendBufferSize');
     this.drainTimeout = this.getOptionsProp(options, 'drainTimeout');
+    // Not a number gets the default as well, and 0 lifts the limit
+    const maxConcurrentMessages = this.getOptionsProp(
+      options,
+      'maxConcurrentMessages',
+    );
+    this.maxConcurrentMessages =
+      maxConcurrentMessages == null || isNaN(maxConcurrentMessages)
+        ? DEFAULT_MAX_CONCURRENT_MESSAGES
+        : maxConcurrentMessages || Infinity;
 
     this.init();
     this.initializeSerializer(options);
@@ -126,7 +166,7 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
     this.server.listen(this.port, this.host, () => settleListenCallback());
   }
 
-  public close() {
+  public close(): void | Promise<void> {
     this.isManuallyTerminated = true;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
@@ -134,14 +174,26 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
     }
 
     this.server.close();
-    this.closeOpenSockets();
     this.pendingEventListeners = [];
+    if (this.getOptionsProp(this.options, 'gracefulShutdown')) {
+      return this.closeOpenSocketsGracefully();
+    }
+    this.closeOpenSockets();
   }
 
   public bindHandler(socket: Socket) {
     this.trackOpenSocket(socket);
+    if (this.isManuallyTerminated) {
+      // A TLS handshake that was under way when the server was closed
+      socket.destroy();
+      return;
+    }
 
     const readSocket = this.getSocketInstance(socket);
+    this.boundSockets.add(readSocket);
+    readSocket.on(TcpEventsMap.CLOSE, () =>
+      this.boundSockets.delete(readSocket),
+    );
     this.trackDisconnect(readSocket);
     readSocket.on('message', (msg: ReadPacket & PacketId) =>
       this.handleMessage(readSocket, msg).catch(err => this.handleError(err)),
@@ -153,12 +205,56 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
   }
 
   public async handleMessage(socket: TcpSocket, rawMessage: unknown) {
-    const packet = await this.deserializer.deserialize(rawMessage);
-    const pattern = this.getPatternAsString(packet.pattern);
+    if (this.isManuallyTerminated) {
+      // A connection kept open for the replies it is owed takes no more work
+      return;
+    }
+    // Up to its first "await" this runs within the "message" event, so a
+    // socket paused here emits no further message of the same read
+    const settle = this.trackPendingMessage(socket);
+    let tcpContext: TcpContext | undefined;
+    try {
+      const packet = await this.deserializer.deserialize(rawMessage);
+      const pattern = this.getPatternAsString(packet.pattern);
 
-    const tcpContext = new TcpContext([socket, pattern, packet.metadata]);
+      tcpContext = new TcpContext([socket, pattern, packet.metadata]);
+      this.pendingMessageSettlers.set(tcpContext, settle);
+      return await this.dispatchMessage(socket, packet, pattern, tcpContext);
+    } finally {
+      // A message a handler was started for is settled by its processing end
+      // hook runner (see "createProcessingEndHookRunner"), once the handler
+      // and the stream it returned are done. Any other is done with now.
+      if (!tcpContext || this.pendingMessageSettlers.delete(tcpContext)) {
+        settle();
+      }
+    }
+  }
+
+  protected dispatchMessage(
+    socket: TcpSocket,
+    packet: ReadPacket,
+    pattern: string,
+    tcpContext: TcpContext,
+  ) {
     if (isUndefined((packet as IncomingRequest).id)) {
-      return this.handleEvent(pattern, packet, tcpContext);
+      const handler = this.getHandlerByPattern(pattern);
+      if (!handler || handler.isEventHandler) {
+        return this.handleEvent(pattern, packet, tcpContext, handler);
+      }
+      // A message handler is called without an id as well (ClientProxy#emit).
+      // Nobody waits for its reply, but the stream it returns belongs to the
+      // connection it was called over, as for a request. Event handlers stay
+      // detached from the connection the event came from.
+      return this.handleRequest(
+        tcpContext,
+        async () =>
+          this.endOnDisconnect(
+            await handler(packet.data, tcpContext),
+            tcpContext,
+            socket,
+          ),
+        () => undefined,
+      );
     }
     this.assertValidPacketId((packet as IncomingRequest).id);
 
@@ -190,6 +286,73 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
         socket.sendMessage(outgoingResponse);
       },
     );
+  }
+
+  /**
+   * Counts a message of "socket" as pending, and asks the socket for no
+   * further messages while "maxConcurrentMessages" of them are. How many a
+   * peer sends before any of them is done is up to the peer, and each takes
+   * up memory for as long as its handler, and the stream it returned, run.
+   * Returns what to call, once, when the message is no longer pending.
+   */
+  protected trackPendingMessage(socket: TcpSocket): () => void {
+    const pending = (this.pendingMessages.get(socket) ?? 0) + 1;
+    this.pendingMessages.set(socket, pending);
+    if (pending >= this.maxConcurrentMessages) {
+      // A socket class written for an older version may lack it
+      socket.pauseMessages?.();
+    }
+
+    let isPending = true;
+    return () => {
+      if (!isPending) {
+        return;
+      }
+      isPending = false;
+      const stillPending = this.pendingMessages.get(socket)! - 1;
+      this.pendingMessages.set(socket, stillPending);
+      // Nothing more is dispatched once the server is closed, including what
+      // a socket has read but not emitted yet
+      if (
+        stillPending < this.maxConcurrentMessages &&
+        !this.isManuallyTerminated
+      ) {
+        socket.resumeMessages?.();
+      }
+      // A graceful close ends each connection once its own messages are done
+      if (
+        stillPending === 0 &&
+        this.isManuallyTerminated &&
+        this.getOptionsProp(this.options, 'gracefulShutdown')
+      ) {
+        // The replies of a stream that has just settled are written over the
+        // next ticks (see "Server#send")
+        setImmediate(() => this.endSocketIfIdle(socket));
+      }
+    };
+  }
+
+  /**
+   * Keeps a message pending from the moment its handler is about to run until
+   * the handler, and the stream it returned, have settled, which is also when
+   * the processing end hook runs.
+   */
+  protected override createProcessingEndHookRunner(
+    context: BaseRpcContext,
+  ): () => void {
+    const runEndHook = super.createProcessingEndHookRunner(context);
+    const settle = this.pendingMessageSettlers.get(context);
+    if (!settle) {
+      return runEndHook;
+    }
+    this.pendingMessageSettlers.delete(context);
+    return () => {
+      try {
+        runEndHook();
+      } finally {
+        settle();
+      }
+    };
   }
 
   public handleClose(): undefined | number | NodeJS.Timer {
@@ -311,6 +474,80 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
   }
 
   /**
+   * Closes the connections that have nothing in flight right away, as
+   * "closeOpenSockets" does, and the others once their requests and events
+   * have been handled. Everything is closed "gracePeriod" after the call at
+   * the latest.
+   */
+  protected async closeOpenSocketsGracefully() {
+    const gracePeriod = this.getGracePeriod();
+    const closeBy = Date.now() + gracePeriod;
+    const idleSockets = [...this.boundSockets].filter(
+      socket => !this.pendingMessages.get(socket),
+    );
+    // The replies of a stream that has just settled are written over the next
+    // ticks (see "Server#send")
+    await new Promise<void>(resolve => setImmediate(resolve));
+    idleSockets.forEach(socket => this.endSocketIfIdle(socket));
+
+    // The others are ended as their own messages are done (see
+    // "trackPendingMessage")
+    await this.waitForHandlersInFlight(gracePeriod);
+    // Every handler is done, or the period is over
+    this.boundSockets.forEach(socket => this.endSocket(socket));
+    await this.waitForBoundSocketsToClose(closeBy - Date.now());
+    // What is left is a TLS handshake under way, or a peer that does not read
+    this.closeOpenSockets();
+  }
+
+  /**
+   * Closes the socket once what was written to it has been sent, so that the
+   * last replies reach the peer.
+   */
+  protected endSocket(socket: TcpSocket) {
+    socket.netSocket.destroySoon();
+  }
+
+  /**
+   * Ends the socket unless it has closed already or a message of it is being
+   * handled.
+   */
+  protected endSocketIfIdle(socket: TcpSocket) {
+    if (this.boundSockets.has(socket) && !this.pendingMessages.get(socket)) {
+      this.endSocket(socket);
+    }
+  }
+
+  /**
+   * "gracePeriod" as every transport reads it (see "normalizeGracePeriod").
+   */
+  protected getGracePeriod(): number {
+    return this.normalizeGracePeriod(
+      this.getOptionsProp(this.options, 'gracePeriod'),
+    );
+  }
+
+  protected waitForBoundSocketsToClose(timeout: number): Promise<void> {
+    const sockets = [...this.boundSockets];
+    if (sockets.length === 0 || timeout <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>(resolve => {
+      let open = sockets.length;
+      // "gracePeriod" can be longer than a timer supports (e.g. Infinity)
+      const timer = setTimeout(resolve, Math.min(timeout, MAX_TIMEOUT));
+      sockets.forEach(socket =>
+        socket.once(TcpEventsMap.CLOSE, () => {
+          if (--open === 0) {
+            clearTimeout(timer);
+            resolve();
+          }
+        }),
+      );
+    });
+  }
+
+  /**
    * Notes when the socket can no longer be written to: "TcpSocket" drops every
    * message once the socket has closed or errored.
    */
@@ -351,6 +588,7 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
     const hasJsonSocketOptions =
       this.maxBufferSize !== undefined ||
       this.incompleteMessageTimeout !== undefined ||
+      this.messageReceiveTimeout !== undefined ||
       this.maxSendBufferSize !== undefined ||
       this.drainTimeout !== undefined;
 
@@ -358,6 +596,7 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
       return new this.socketClass(socket, {
         maxBufferSize: this.maxBufferSize,
         incompleteMessageTimeout: this.incompleteMessageTimeout,
+        messageReceiveTimeout: this.messageReceiveTimeout,
         maxSendBufferSize: this.maxSendBufferSize,
         drainTimeout: this.drainTimeout,
       });

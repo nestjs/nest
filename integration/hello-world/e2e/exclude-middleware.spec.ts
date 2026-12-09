@@ -1,5 +1,6 @@
 import {
   Controller,
+  Delete,
   Get,
   INestApplication,
   MiddlewareConsumer,
@@ -8,6 +9,8 @@ import {
   RequestMethod,
 } from '@nestjs/common';
 import { ExpressAdapter } from '@nestjs/platform-express';
+import { FastifyAdapter } from '@nestjs/platform-fastify';
+import { NodeAdapter } from '@nestjs/platform-node';
 import { Test } from '@nestjs/testing';
 import express from 'express';
 import { AddressInfo, connect } from 'net';
@@ -246,6 +249,169 @@ describe('Exclude middleware - trailing slash', () => {
       .get('/invoices/')
       .expect(200, MIDDLEWARE_VALUE);
   });
+});
+
+@Controller('reports')
+class ReportsController {
+  // Registered first, so the router serves "/reports/" with it
+  @Get('{*path}')
+  read() {
+    return 'read';
+  }
+
+  @Get()
+  about() {
+    return RETURN_VALUE;
+  }
+}
+
+@Controller('exports')
+class ExportsController {
+  @Get()
+  list() {
+    return RETURN_VALUE;
+  }
+
+  // Serves DELETE "/exports/", which the "exports" exclusion covers too
+  @Delete('*')
+  remove() {
+    return 'removed';
+  }
+}
+
+const createOptionalTailModule = (...exclusions: string[]) => {
+  @Module({
+    controllers: [ReportsController, ExportsController],
+  })
+  class OptionalTailModule {
+    configure(consumer: MiddlewareConsumer) {
+      consumer
+        .apply((req, res, next) => res.send(MIDDLEWARE_VALUE))
+        .exclude(...exclusions)
+        .forRoutes(ReportsController, ExportsController);
+    }
+  }
+  return OptionalTailModule;
+};
+
+describe.each([
+  ['Express', () => undefined],
+  ['node', () => new NodeAdapter()],
+])(
+  'Exclude middleware - trailing slash next to an optional-tail route (%s)',
+  (_, createAdapter) => {
+    let app: INestApplication;
+
+    const createApp = async (...exclusions: string[]) => {
+      const testingModule = await Test.createTestingModule({
+        imports: [createOptionalTailModule(...exclusions)],
+      }).compile();
+      const adapter = createAdapter();
+      app = adapter
+        ? testingModule.createNestApplication(adapter)
+        : testingModule.createNestApplication();
+      await listenOnLoopback(app);
+    };
+
+    afterEach(async () => {
+      await app.close();
+    });
+
+    it(`should exclude "/reports" endpoint`, async () => {
+      await createApp('reports', 'exports');
+      await request(app.getHttpServer())
+        .get('/reports')
+        .expect(200, RETURN_VALUE);
+      await request(app.getHttpServer())
+        .get('/exports')
+        .expect(200, RETURN_VALUE);
+    });
+
+    it(`should not exclude "/reports/", which the router serves with "/reports/{*path}"`, async () => {
+      await createApp('reports', 'exports');
+      await request(app.getHttpServer())
+        .get('/reports/')
+        .expect(200, MIDDLEWARE_VALUE);
+      await request(app.getHttpServer())
+        .delete('/exports/')
+        .expect(200, MIDDLEWARE_VALUE);
+    });
+
+    it(`should exclude "/reports/" when "/reports/{*path}" is excluded too`, async () => {
+      await createApp('reports', 'reports/{*path}');
+      await request(app.getHttpServer()).get('/reports/').expect(200, 'read');
+      await request(app.getHttpServer()).get('/reports/a').expect(200, 'read');
+    });
+  },
+);
+
+@Controller('statements')
+class StatementsController {
+  @Get(':id.pdf')
+  published() {
+    return 'published';
+  }
+
+  @Get(':name')
+  internal() {
+    return RETURN_VALUE;
+  }
+}
+
+@Module({
+  controllers: [StatementsController],
+})
+class MixedSegmentModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer
+      .apply((req, res, next) => res.end(MIDDLEWARE_VALUE))
+      .exclude({ path: 'statements/:id.pdf', method: RequestMethod.GET })
+      .forRoutes(StatementsController);
+  }
+}
+
+describe.each([
+  ['Express', () => undefined],
+  ['Fastify', () => new FastifyAdapter()],
+  ['node', () => new NodeAdapter()],
+])('Exclude middleware - parameter next to text (%s)', (_, createAdapter) => {
+  let app: INestApplication;
+
+  beforeEach(async () => {
+    const testingModule = await Test.createTestingModule({
+      imports: [MixedSegmentModule],
+    }).compile();
+    const adapter = createAdapter();
+    app = adapter
+      ? testingModule.createNestApplication(adapter)
+      : testingModule.createNestApplication();
+    await listenOnLoopback(app);
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  it(`should exclude "/statements/1.pdf" endpoint`, () => {
+    return request(app.getHttpServer())
+      .get('/statements/1.pdf')
+      .expect(200, 'published');
+  });
+
+  it(`should not exclude "/statements/drafts" endpoint`, () => {
+    return request(app.getHttpServer())
+      .get('/statements/drafts')
+      .expect(200, MIDDLEWARE_VALUE);
+  });
+
+  it.each(['%0A', '%0D', '%E2%80%A8', '%E2%80%A9'])(
+    `should not exclude "/statements/1%s.pdf", a line terminator in the parameter`,
+    terminator => {
+      return request(app.getHttpServer())
+        .get(`/statements/1${terminator}.pdf`)
+        .expect(200, MIDDLEWARE_VALUE);
+    },
+  );
 });
 
 describe('Exclude middleware - route matching', () => {
