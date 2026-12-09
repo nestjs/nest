@@ -19,3 +19,5 @@ export const FILTER_CATCH_EXCEPTIONS = '__filterCatchExceptions__';
 export const EXCEPTION_FILTERS_METADATA = '__exceptionFilters__';
 // 方法或 Controller 上通过 @UsePipes() 绑定的管道。
 export const PIPES_METADATA = '__pipes__';
+// 方法或 Controller 上通过 @UseGuards() 绑定的 Guard。
+export const GUARDS_METADATA = '__guards__';

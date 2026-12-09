@@ -5,6 +5,7 @@ import {
   CONTROLLER_WATERMARK,
   EXCEPTION_FILTERS_METADATA,
   FILTER_CATCH_EXCEPTIONS,
+  GUARDS_METADATA,
   METHOD_METADATA,
   PATH_METADATA,
   PARAM_DECORATORS_METADATA,
@@ -17,7 +18,14 @@ import {
 import { RequestMethod } from '../../common/enums/request-method.enum.js';
 import { RouterResponseController } from './router-response-controller.js';
 import { ExecutionContextHost } from '../helpers/execution-context-host.js';
-import { Logger, type ArgumentMetadata, type ExceptionFilter, type PipeTransform } from '../../common/index.js';
+import {
+  ForbiddenException,
+  Logger,
+  type ArgumentMetadata,
+  type CanActivate,
+  type ExceptionFilter,
+  type PipeTransform,
+} from '../../common/index.js';
 import { BaseExceptionFilter, type ExceptionFilterAdapter } from '../exceptions/base-exception-filter.js';
 
 interface RouteDefinition {
@@ -286,6 +294,27 @@ export class RouterExplorer {
             }
 
             (request as { hosts?: Record<string, string> }).hosts = hostParams;
+          }
+
+          // Guard 在管道之前执行：canActivate 返回 false 时抛 ForbiddenException，交给异常过滤器层。
+          const guards = (Reflect.getMetadata(GUARDS_METADATA, route.callback) ?? []) as Array<CanActivate | Function>;
+          if (guards.length > 0) {
+            const guardContext = new ExecutionContextHost(
+              [request, response, next],
+              route.controller.constructor,
+              route.callback,
+            );
+
+            for (const guard of guards) {
+              // 当前按请求实例化；类绑定的 DI 与实例复用留到 Binding guards。
+              const instance =
+                typeof guard === 'function' ? new (guard as new () => CanActivate)() : (guard as CanActivate);
+
+              const allowed = await instance.canActivate(guardContext);
+              if (!allowed) {
+                throw new ForbiddenException();
+              }
+            }
           }
 
           // 状态码和 @Header 元数据都在调用控制器前应用到当前响应。
