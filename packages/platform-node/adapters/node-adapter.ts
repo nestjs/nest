@@ -23,6 +23,7 @@ import {
   isObject,
   isString,
   isUndefined,
+  loadPackageSync,
   stripEndSlash,
 } from '@nestjs/common/internal';
 import { AbstractHttpAdapter } from '@nestjs/core';
@@ -31,9 +32,16 @@ import cors from 'cors';
 import encodeUrl from 'encodeurl';
 import * as http from 'http';
 import * as https from 'https';
+import type {
+  Chain as LightMyRequestChain,
+  InjectOptions,
+  Response as LightMyRequestResponse,
+} from 'light-my-request';
+import { createRequire } from 'module';
 import { pathToRegexp } from 'path-to-regexp';
 import serveStatic from 'serve-static';
-import { Duplex, finished, Writable } from 'stream';
+import { Duplex, Readable, Writable } from 'stream';
+import type { NestNodeApplication } from '../interfaces/nest-node-application.interface.js';
 import type {
   NestNodeBodyParserOptionsFor,
   NestNodeBodyParserType,
@@ -46,6 +54,10 @@ import {
   NodeRouter,
   PARAM_TOO_LONG_KEY,
 } from '../router/node-router.js';
+import {
+  MAX_PARAM_LENGTH,
+  type RouteTableOptions,
+} from '../router/route-table.js';
 import { getRoutingPath } from '../router/utils.js';
 import { createRequestClass } from './configured-request.js';
 import { type NodeViewOptions, ViewRenderer } from '../views/view-renderer.js';
@@ -54,9 +66,13 @@ import {
   NodeRequest,
   NodeResponse,
   ROUTE_ERROR_HANDLER,
+  SHUTTING_DOWN,
   toBytes,
 } from './node-request.js';
 import { getMediaTypeVersion } from './utils/get-media-type-version.util.js';
+import { onResponseClose } from './utils/on-response-close.util.js';
+import { setTextContentType } from './utils/set-text-content-type.util.js';
+import { toWritableChunks } from './utils/to-writable-chunks.util.js';
 
 type StreamableHandlerResponse = Parameters<StreamableFile['errorHandler']>[1];
 
@@ -133,12 +149,16 @@ export class NodeAdapter extends AbstractHttpAdapter<
   NodeRequest,
   NodeResponse
 > {
+  declare protected readonly __nestApplicationType: NestNodeApplication;
   declare protected instance: NodeRouter;
   private readonly logger = new Logger(NodeAdapter.name);
   private readonly openConnections = new Set<Duplex>();
   private readonly registeredPrefixes = new Set<string>();
   private readonly views = new ViewRenderer();
+  // By prototype of a light-my-request request or response (see inject())
+  private readonly injectedPrototypes = new WeakMap<object, object>();
   private isShuttingDown = false;
+  private return503OnClosing = false;
   private onRequestHook?: (
     req: NodeRequest,
     res: NodeResponse,
@@ -227,6 +247,11 @@ export class NodeAdapter extends AbstractHttpAdapter<
       response.statusCode = statusCode;
     }
     if (isNil(body)) {
+      // A res.send() a middleware wrapped sees the empty reply as well, as
+      // with Express
+      if (response.send !== NodeResponse.prototype.send) {
+        return response.send();
+      }
       if (endWithoutBody(response)) {
         return;
       }
@@ -234,21 +259,28 @@ export class NodeAdapter extends AbstractHttpAdapter<
     }
     if (body instanceof StreamableFile) {
       // A stream that failed before the reply (e.g. while an interceptor
-      // awaited) has already emitted its 'error' event
-      const { errored } = body.getStream();
-      if (errored) {
+      // awaited) has already emitted its 'error' event, and one destroyed
+      // without an error emits nothing more, so piping either of them would
+      // never end the response
+      const earlyError = getEarlyStreamError(body.getStream());
+      if (earlyError) {
         return body.errorHandler(
-          errored,
+          earlyError,
           this.toStreamableHandlerResponse(response),
         );
+      }
+      // No body for a 204, 205 or 304 (RFC 9110), as for any other body
+      if (endWithoutBody(response)) {
+        return body.getStream().destroy();
       }
       this.applyStreamHeaders(response, body);
       const stream = body.getStream();
       stream.once('error', err => {
-        body.errorHandler(err, this.toStreamableHandlerResponse(response));
+        this.handleStreamError(body, err, response);
       });
-      // pipe() leaves the source open when the client disconnects early
-      finished(response, () => {
+      // pipe() leaves the source open when the client disconnects early, or
+      // while the response waits behind others pipelined on the connection
+      onResponseClose(response, () => {
         if (!stream.readableEnded) {
           stream.destroy();
         }
@@ -266,7 +298,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
         }
         return response.on('error', (err: Error) => body.errorLogger(err));
       }
-      return stream
+      return toWritableChunks(stream, 'A StreamableFile')
         .pipe<Writable>(response)
         .on('error', (err: Error) => body.errorLogger(err));
     }
@@ -298,12 +330,21 @@ export class NodeAdapter extends AbstractHttpAdapter<
       // With the charset Express' res.json() ends up sending
       response.setHeader('Content-Type', 'application/json; charset=utf-8');
     }
+    // Middleware written for Express wraps res.send() or res.json() to log or
+    // reshape the body: reply through them then, as the Express adapter does
+    if (
+      response.send !== NodeResponse.prototype.send ||
+      response.json !== NodeResponse.prototype.json
+    ) {
+      return isObject(body) && !ArrayBuffer.isView(body)
+        ? response.json(body)
+        : response.send(ArrayBuffer.isView(body) ? body : String(body));
+    }
     // Buffers, typed arrays and DataViews go out as binary, as with Fastify
     if (ArrayBuffer.isView(body)) {
       return this.writeBody(
         response,
         toBytes(body),
-        responseContentType,
         'application/octet-stream',
       );
     }
@@ -311,16 +352,10 @@ export class NodeAdapter extends AbstractHttpAdapter<
       return this.writeBody(
         response,
         JSON.stringify(body) ?? '',
-        responseContentType,
         'application/json; charset=utf-8',
       );
     }
-    return this.writeBody(
-      response,
-      String(body),
-      responseContentType,
-      'text/plain; charset=utf-8',
-    );
+    return this.writeBody(response, String(body), 'text/plain; charset=utf-8');
   }
 
   public status(response: NodeResponse, statusCode: number) {
@@ -339,17 +374,19 @@ export class NodeAdapter extends AbstractHttpAdapter<
       );
     }
     // As with Express' res.render(): the data the handler returns wins over
-    // res.locals, which wins over the engine's defaultContext
+    // res.locals, then app.setLocal() values, then the engine's defaultContext
     const html = await this.views.render(view, {
       ...response.locals,
       ...options,
     });
-    return this.writeBody(
-      response,
-      html,
-      response.getHeader('Content-Type'),
-      'text/html; charset=utf-8',
-    );
+    // Through a res.send() a middleware wrapped, as with Express' res.render()
+    if (response.send !== NodeResponse.prototype.send) {
+      if (!response.hasHeader('Content-Type')) {
+        response.setHeader('Content-Type', 'text/html; charset=utf-8');
+      }
+      return response.send(html);
+    }
+    return this.writeBody(response, html, 'text/html; charset=utf-8');
   }
 
   public redirect(response: NodeResponse, statusCode: number, url: string) {
@@ -411,7 +448,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
   }
 
   public setHeader(response: NodeResponse, name: string, value: string) {
-    return response.setHeader(name, value);
+    return response.set(name, value);
   }
 
   public appendHeader(response: NodeResponse, name: string, value: string) {
@@ -442,12 +479,46 @@ export class NodeAdapter extends AbstractHttpAdapter<
     return this.httpServer.listen(port, ...args);
   }
 
+  /**
+   * Injects a fake request into the application with light-my-request, as
+   * the FastifyAdapter does, so it is answered without a socket or a
+   * listening server (`app.init()` is enough).
+   */
+  public inject(): LightMyRequestChain;
+  public inject(opts: InjectOptions | string): Promise<LightMyRequestResponse>;
+  public inject(
+    opts?: InjectOptions | string,
+  ): LightMyRequestChain | Promise<LightMyRequestResponse> {
+    // Loaded on first use, as it mostly serves tests. Bundlers such as esbuild
+    // cannot follow createRequire(), so applications bundling a call to
+    // inject() have to mark light-my-request as external.
+    const lightMyRequest = loadPackageSync(
+      'light-my-request',
+      NodeAdapter.name,
+      () => createRequire(import.meta.url)('light-my-request'),
+    );
+    const dispatch = (req: http.IncomingMessage, res: http.ServerResponse) => {
+      // light-my-request overrides stream methods on the prototypes of its
+      // request and response, which the router would replace with those of
+      // NodeRequest and NodeResponse
+      this.setInjectedPrototype(req, this.requestClass.prototype);
+      this.setInjectedPrototype(res, NodeResponse.prototype);
+      const socket = req.socket as any;
+      // Where res.sendFile() finds the error handlers (see initHttpServer())
+      socket.server ??= this.httpServer;
+      // finalHandler() destroys the socket of a response it cannot finish
+      socket.destroy ??= (error?: Error) => res.destroy(error);
+      this.handleRequest(req as NodeRequest, res as NodeResponse);
+    };
+    return lightMyRequest(dispatch, opts);
+  }
+
   public beforeClose() {
-    this.isShuttingDown = true;
+    this.markShuttingDown();
   }
 
   public close() {
-    this.isShuttingDown = true;
+    this.markShuttingDown();
     this.closeOpenConnections();
 
     if (!this.httpServer) {
@@ -470,6 +541,16 @@ export class NodeAdapter extends AbstractHttpAdapter<
 
   public setBaseViewsDir(path: string | string[]) {
     this.views.setBaseViewsDir(path);
+    return this;
+  }
+
+  /**
+   * Sets a value every view rendered with `@Render()` gets, as with
+   * `app.setLocal()` on Express (`app.locals`); `res.locals` and the data the
+   * handler returns win over it.
+   */
+  public setLocal(key: string, value: any) {
+    this.views.setLocal(key, value);
     return this;
   }
 
@@ -551,6 +632,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
         res,
       );
 
+    this.return503OnClosing = !!options?.return503OnClosing;
     // The first layer of the router: NestApplication calls initHttpServer()
     // before any middleware is registered, so requests are turned away while
     // the shutdown hooks run (beforeClose()) before Nest middleware runs
@@ -612,10 +694,19 @@ export class NodeAdapter extends AbstractHttpAdapter<
   public getRouteMatchingOptions(): {
     caseSensitive: boolean;
     ignoreTrailingSlash: boolean;
+    maxParamLength: number;
   } {
-    // Like the router (see RouteTable): "/Users" is not "/users", and
-    // "/users/" is served by the "/users" route
-    return { caseSensitive: true, ignoreTrailingSlash: true };
+    // Like the router (see RouteTable): "/Users" is not "/users", "/users/"
+    // is served by the "/users" route, and a parameter longer than the limit
+    // is served by another route
+    const { routeTableOptions } = this.getInstance() as unknown as {
+      routeTableOptions?: RouteTableOptions;
+    };
+    return {
+      caseSensitive: true,
+      ignoreTrailingSlash: true,
+      maxParamLength: routeTableOptions?.maxParamLength ?? MAX_PARAM_LENGTH,
+    };
   }
 
   public applyVersionFilter(
@@ -645,6 +736,14 @@ export class NodeAdapter extends AbstractHttpAdapter<
         const extractedVersion = versioningOptions.extractor(req);
 
         if (Array.isArray(version)) {
+          // No version was supplied
+          if (
+            version.includes(VERSION_NEUTRAL) &&
+            (isUndefined(extractedVersion) ||
+              (Array.isArray(extractedVersion) && !extractedVersion.length))
+          ) {
+            return handler(req, res, next);
+          }
           if (
             Array.isArray(extractedVersion) &&
             version.filter(v => extractedVersion.includes(v as string)).length
@@ -725,10 +824,16 @@ export class NodeAdapter extends AbstractHttpAdapter<
       return error;
     }
     // SyntaxError is thrown by the JSON body parser when given invalid JSON,
-    // URIError
-    // when a path parameter has an invalid percent-encoding (e.g. "%FF")
-    if (error instanceof SyntaxError || error instanceof URIError) {
-      return new BadRequestException(error.message);
+    // URIError by the router when the request target has an invalid
+    // percent-encoding (e.g. "%FF"). Both set a 400 status. One without it
+    // comes from server code (e.g. a middleware passed to "app.use()"), and
+    // its message may hold internal details. It stays unmapped, so the
+    // built-in filter answers it with a generic 500 and logs it.
+    if (
+      (error instanceof SyntaxError || error instanceof URIError) &&
+      (error as { status?: unknown }).status === HttpStatus.BAD_REQUEST
+    ) {
+      return new BadRequestException(error.message, { cause: error });
     }
     // As with Express and Fastify: http-errors-style client errors (those of
     // the body parsers, such as a body that is too large, and of many Express
@@ -802,6 +907,18 @@ export class NodeAdapter extends AbstractHttpAdapter<
     }
   }
 
+  private setInjectedPrototype(target: object, base: object) {
+    const own = Object.getPrototypeOf(target);
+    let prototype = this.injectedPrototypes.get(own);
+    if (!prototype) {
+      const { constructor: _, ...methods } =
+        Object.getOwnPropertyDescriptors(own);
+      prototype = Object.create(base, methods) as object;
+      this.injectedPrototypes.set(own, prototype);
+    }
+    Object.setPrototypeOf(target, prototype);
+  }
+
   private finalHandler(err: any, req: NodeRequest, res: NodeResponse) {
     if (res.headersSent) {
       req.socket.destroy();
@@ -835,6 +952,16 @@ export class NodeAdapter extends AbstractHttpAdapter<
     return stripEndSlash(addLeadingSlash(prefix));
   }
 
+  // From now on, responses close their connection (see
+  // NodeResponse.writeHead()), unless return503OnClosing is to answer the
+  // requests that reuse it
+  private markShuttingDown() {
+    this.isShuttingDown = true;
+    if (this.httpServer && !this.return503OnClosing) {
+      (this.httpServer as any)[SHUTTING_DOWN] = true;
+    }
+  }
+
   private trackOpenConnections() {
     this.httpServer.on('connection', (socket: Duplex) => {
       this.openConnections.add(socket);
@@ -849,30 +976,34 @@ export class NodeAdapter extends AbstractHttpAdapter<
     }
   }
 
-  // Writes the headers in a single "writeHead()" call, which is cheaper than
+  // Writes the default headers in a single "writeHead()" call, cheaper than
   // one "setHeader()" per header, with an explicit "Content-Length" (also
   // sent in answer to HEAD requests, which carry no body).
   private writeBody(
     response: NodeResponse,
     payload: string | Uint8Array,
-    contentType: unknown,
     defaultContentType: string,
   ) {
     if (endWithoutBody(response)) {
       return;
     }
+    const contentType = response.getHeader('Content-Type');
+    if (typeof payload === 'string' && contentType !== undefined) {
+      setTextContentType(response, defaultContentType);
+    }
     const contentLength =
       typeof payload === 'string'
         ? Buffer.byteLength(payload)
         : payload.byteLength;
+    // A "Transfer-Encoding" forbids a "Content-Length", as Express knows
+    const length = response.hasHeader('Transfer-Encoding')
+      ? {}
+      : { 'Content-Length': contentLength };
     response.writeHead(
       response.statusCode,
       contentType === undefined
-        ? {
-            'Content-Type': defaultContentType,
-            'Content-Length': contentLength,
-          }
-        : { 'Content-Length': contentLength },
+        ? { 'Content-Type': defaultContentType, ...length }
+        : length,
     );
     return response.end(payload);
   }
@@ -895,15 +1026,36 @@ export class NodeAdapter extends AbstractHttpAdapter<
         response.statusCode = statusCode;
       },
       send: (body: string) => {
-        // Replaces the headers describing the file (its length, notably)
+        // Replaces the headers describing the file (its length, notably), and
+        // goes through a res.send() a middleware wrapped, as with Express
         response.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        response.setHeader('Content-Length', Buffer.byteLength(body));
-        response.end(body);
+        response.send(body);
       },
       end: () => response.end(),
       // Ending would make a file that failed midway look complete
       destroy: (error?: Error) => response.destroy(error),
     };
+  }
+
+  /**
+   * Runs the error handler of a StreamableFile whose stream failed after its
+   * headers were applied, from an "error" listener, where nothing catches
+   * what the handler throws. Its send() answers in plain text (see
+   * toStreamableHandlerResponse()).
+   */
+  private handleStreamError(
+    streamable: StreamableFile,
+    err: Error,
+    response: NodeResponse,
+  ) {
+    try {
+      streamable.errorHandler(err, this.toStreamableHandlerResponse(response));
+    } catch (handlerError) {
+      this.logger.error(handlerError);
+      if (!response.writableEnded) {
+        response.destroy();
+      }
+    }
   }
 
   private setHeaderIfNotExists(
@@ -928,7 +1080,11 @@ export class NodeAdapter extends AbstractHttpAdapter<
       'Content-Disposition',
       headers.disposition,
     );
-    this.setHeaderIfNotExists(response, 'Content-Length', headers.length);
+    // A "Transfer-Encoding" forbids a "Content-Length" (RFC 9112), as with the
+    // other writers of the header (see endWithBody() and writeBody())
+    if (!response.hasHeader('Transfer-Encoding')) {
+      this.setHeaderIfNotExists(response, 'Content-Length', headers.length);
+    }
   }
 }
 
@@ -946,4 +1102,22 @@ function isHttpError(
     typeof (err as any).statusCode === 'number' &&
     (err as any).status === (err as any).statusCode
   );
+}
+
+/**
+ * Returns the error a StreamableFile source can no longer be piped for. That
+ * is the error it failed with, or for a source destroyed before it ended
+ * without one (e.g. "fs.ReadStream#close()"), a premature close error like
+ * the one `stream.finished()` reports.
+ */
+function getEarlyStreamError(stream: Readable): Error | undefined {
+  if (stream.errored) {
+    return stream.errored;
+  }
+  if (stream.destroyed && !stream.readableEnded) {
+    return Object.assign(new Error('Premature close'), {
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+    });
+  }
+  return undefined;
 }

@@ -1,3 +1,4 @@
+import { Metadata } from '@grpc/grpc-js';
 import { Logger } from '@nestjs/common';
 import { join } from 'path';
 import { EventEmitter } from 'events';
@@ -7,6 +8,7 @@ import {
   concat,
   EMPTY,
   firstValueFrom,
+  from,
   lastValueFrom,
   NEVER,
   of,
@@ -15,11 +17,12 @@ import {
   toArray,
   throwError,
 } from 'rxjs';
-import { ignoreElements, map, tap } from 'rxjs/operators';
+import { ignoreElements, map, mergeAll, tap } from 'rxjs/operators';
 import { InvalidGrpcPackageException } from '../../errors/invalid-grpc-package.exception.js';
 import { InvalidProtoDefinitionException } from '../../errors/invalid-proto-definition.exception.js';
 import { GrpcMethodStreamingType, GrpcStatus } from '../../index.js';
 import { ServerGrpc } from '../../server/index.js';
+import { isUndefined } from '@nestjs/common/internal';
 import { objectToMap } from './utils/object-to-map.js';
 
 const CANCELLED_EVENT = 'cancelled';
@@ -76,6 +79,29 @@ describe('ServerGrpc', () => {
       await server.listen(callback);
       await server.close();
       expect(callback).toHaveBeenCalled();
+    });
+    it('should shut the new server down when closed while creating it', async () => {
+      let resolveClient!: (value: any) => void;
+      const pendingClient = { forceShutdown: vi.fn() };
+      vi.spyOn(server, 'createClient').mockImplementation(
+        () =>
+          new Promise(resolve => {
+            resolveClient = resolve;
+          }),
+      );
+      const startSpy = vi.spyOn(server, 'start');
+
+      const listenPromise = server.listen(callback);
+      await server.close();
+      resolveClient(pendingClient);
+      await listenPromise;
+
+      expect(pendingClient.forceShutdown).toHaveBeenCalledOnce();
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(untypedServer.grpcClient).toBeUndefined();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(
+        new Error('Connection closed'),
+      );
     });
     describe('when "start" throws an exception', () => {
       it('should call callback with a thrown error as an argument', async () => {
@@ -980,6 +1006,260 @@ describe('ServerGrpc', () => {
     });
   });
 
+  describe('when the client of a streaming call does not read the responses', () => {
+    const tooManyPendingResponsesError = {
+      code: GrpcStatus.RESOURCE_EXHAUSTED,
+      details: 'Too many responses are waiting for the client to read them',
+    };
+
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+
+    // Like a grpc-js call: a response is written once the client reads it.
+    // Two responses fit in the call, the others wait for a "drain".
+    function createCall() {
+      const pendingWrites: Array<() => void> = [];
+      const written: unknown[] = [];
+      const errors: unknown[] = [];
+      const call = Object.assign(
+        new Writable({
+          objectMode: true,
+          highWaterMark: 2,
+          write(chunk, _encoding, callback) {
+            pendingWrites.push(() => {
+              written.push(chunk);
+              callback();
+            });
+          },
+        }),
+        { request: {}, metadata: {}, cancelled: false },
+      );
+      call.on('error', err => errors.push(err));
+      const readResponses = async () => {
+        while (pendingWrites.length > 0) {
+          pendingWrites.splice(0).forEach(write => write());
+          await tick();
+        }
+      };
+      return { call, written, errors, readResponses };
+    }
+
+    function createServer(maxPendingResponses?: number) {
+      const grpcServer = new ServerGrpc({
+        protoPath: join(import.meta.dirname, './test.proto'),
+        package: 'test',
+        ...(isUndefined(maxPendingResponses) ? {} : { maxPendingResponses }),
+      });
+      const warn = vi.fn();
+      (grpcServer as any).logger = Object.assign(new NoopLogger(), { warn });
+      return { grpcServer, warn };
+    }
+
+    // A live stream, which emits whether or not the client reads. The call
+    // takes the first two responses, the others wait.
+    async function watch(grpcServer: ServerGrpc, waiting: number) {
+      const feed = new Subject<number>();
+      const testCall = createCall();
+      const result = grpcServer.createStreamServiceMethod(() => feed)(
+        testCall.call,
+        vi.fn(),
+      );
+      await tick();
+      feed.next(0);
+      feed.next(1);
+      await tick();
+      for (let n = 0; n < waiting; n++) {
+        feed.next(n + 2);
+        await tick();
+      }
+      return { ...testCall, feed, result };
+    }
+
+    it('should limit the waiting responses to 1000 by default', () => {
+      expect(createServer().grpcServer['maxPendingResponses']).toBe(1000);
+    });
+
+    it('should limit the waiting responses to 1000 when given a value that is not a number', () => {
+      // Such as Number(process.env.UNSET)
+      expect(createServer(NaN).grpcServer['maxPendingResponses']).toBe(1000);
+    });
+
+    it('should keep the call while no more responses wait than allowed', async () => {
+      const { grpcServer, warn } = createServer(3);
+      const { feed, errors, written, readResponses, result } = await watch(
+        grpcServer,
+        3,
+      );
+
+      expect(errors).toEqual([]);
+      expect(feed.observed).toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+
+      feed.complete();
+      await readResponses();
+      await result;
+      expect(written).toEqual([0, 1, 2, 3, 4]);
+      expect(errors).toEqual([]);
+    });
+
+    it('should fail the call once more responses wait than allowed', async () => {
+      const { grpcServer, warn } = createServer(3);
+      const { feed, errors, written, readResponses, result } = await watch(
+        grpcServer,
+        4,
+      );
+
+      expect(errors).toEqual([tooManyPendingResponsesError]);
+      expect(feed.observed).toBe(false);
+      expect(warn).toHaveBeenCalledOnce();
+      await result;
+
+      // Only what the call took before is written
+      await readResponses();
+      expect(written).toEqual([0, 1]);
+    });
+
+    it('should count the responses that wait behind a pending promise', async () => {
+      const { grpcServer } = createServer(3);
+      const feed = new Subject<unknown>();
+      const { call, errors } = createCall();
+      const result = grpcServer.createStreamServiceMethod(() => feed)(
+        call,
+        vi.fn(),
+      );
+      await tick();
+      feed.next(new Promise(() => {}));
+      await tick();
+      for (let n = 0; n < 4; n++) {
+        feed.next(n);
+        await tick();
+      }
+
+      expect(errors).toEqual([tooManyPendingResponsesError]);
+      expect(feed.observed).toBe(false);
+      await result;
+    });
+
+    it('should not fail the call when the limit is disabled', async () => {
+      const { grpcServer } = createServer(0);
+      const { feed, errors, written, readResponses, result } = await watch(
+        grpcServer,
+        20,
+      );
+
+      expect(errors).toEqual([]);
+      expect(feed.observed).toBe(true);
+
+      feed.complete();
+      await readResponses();
+      await result;
+      expect(written).toHaveLength(22);
+    });
+
+    it.each([
+      [
+        'emitted while the handler is subscribed to',
+        (rows: number[]) => from(rows),
+      ],
+      [
+        'emitted once a promise resolves, as through an interceptor',
+        (rows: number[]) => from(Promise.resolve(rows)).pipe(mergeAll()),
+      ],
+      [
+        'that are promises',
+        (rows: number[]) => from(rows).pipe(map(async row => row)),
+      ],
+    ])(
+      'should send a result of more responses than allowed %s',
+      async (_, toResponses) => {
+        const { grpcServer, warn } = createServer(3);
+        const rows = Array.from({ length: 10 }, (__, n) => n);
+        const { call, errors, written, readResponses } = createCall();
+
+        let isSettled = false;
+        const result = grpcServer
+          .createStreamServiceMethod(() => toResponses(rows))(call, vi.fn())
+          .then(() => (isSettled = true));
+        while (!isSettled) {
+          await tick();
+          await readResponses();
+        }
+        await result;
+
+        expect(errors).toEqual([]);
+        expect(written).toEqual(rows);
+        expect(warn).not.toHaveBeenCalled();
+      },
+    );
+
+    it('should send a batch of more responses than allowed once the client has caught up', async () => {
+      const { grpcServer } = createServer(3);
+      const feed = new Subject<number>();
+      const { call, errors, written, readResponses } = createCall();
+      const result = grpcServer.createStreamServiceMethod(() => feed)(
+        call,
+        vi.fn(),
+      );
+      await tick();
+
+      for (let batch = 0; batch < 2; batch++) {
+        for (let n = 0; n < 10; n++) {
+          feed.next(batch * 10 + n);
+        }
+        await readResponses();
+      }
+      feed.complete();
+      await result;
+
+      expect(errors).toEqual([]);
+      expect(written).toHaveLength(20);
+    });
+
+    it('should count a batch emitted while responses wait', async () => {
+      const { grpcServer } = createServer(3);
+      const { feed, errors, result } = await watch(grpcServer, 1);
+      for (let n = 0; n < 3; n++) {
+        feed.next(n + 3);
+      }
+
+      expect(errors).toEqual([tooManyPendingResponsesError]);
+      expect(feed.observed).toBe(false);
+      await result;
+    });
+
+    it('should fail a bidirectional call whose responses do not depend on the requests', async () => {
+      const { grpcServer } = createServer(3);
+      const feed = new Subject<number>();
+      const call = Object.assign(
+        new Duplex({
+          objectMode: true,
+          highWaterMark: 2,
+          read() {},
+          write(_chunk, _encoding, _callback) {},
+        }),
+        { request: {}, metadata: {}, cancelled: false },
+      );
+      const errors: unknown[] = [];
+      call.on('error', err => errors.push(err));
+
+      const result = grpcServer.createRequestStreamMethod(() => feed, true)(
+        call as any,
+        vi.fn(),
+      );
+      await tick();
+      feed.next(0);
+      feed.next(1);
+      await tick();
+      for (let n = 0; n < 4; n++) {
+        feed.next(n + 2);
+        await tick();
+      }
+
+      expect(errors).toEqual([tooManyPendingResponsesError]);
+      expect(feed.observed).toBe(false);
+      await result;
+    });
+  });
+
   describe('bufferUntilDrained', () => {
     const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -1566,9 +1846,10 @@ describe('ServerGrpc', () => {
         );
       });
 
-      it('should run the end hook once and emit the error on the call when the handler rejects', async () => {
+      it('should run the end hook once and fail the call with a logged internal error when the handler rejects', async () => {
         const endHook = bindHooks();
         const call = createCall();
+        const loggerErrorSpy = spyOnLoggerError();
 
         await expect(
           server.createStreamCallMethod(async () => {
@@ -1576,7 +1857,52 @@ describe('ServerGrpc', () => {
           }, true)(call as any, vi.fn()),
         ).resolves.toBeUndefined();
 
+        expect(call.emit).toHaveBeenCalledExactlyOnceWith(
+          'error',
+          internalError,
+        );
+        expect(loggerErrorSpy).toHaveBeenCalledExactlyOnceWith(error);
+        expect(endHook).toHaveBeenCalledExactlyOnceWith(
+          server.transportId,
+          call.request,
+        );
+      });
+
+      it('should pass a logged internal error to the callback when a request stream handler rejects', async () => {
+        const endHook = bindHooks();
+        const call = createCall();
+        const callback = vi.fn();
+        const loggerErrorSpy = spyOnLoggerError();
+
+        await expect(
+          server.createStreamCallMethod(async () => {
+            throw error;
+          }, false)(call as any, callback),
+        ).resolves.toBeUndefined();
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(internalError, null);
+        expect(loggerErrorSpy).toHaveBeenCalledExactlyOnceWith(error);
+        expect(call.emit).not.toHaveBeenCalled();
+        expect(endHook).toHaveBeenCalledExactlyOnceWith(
+          server.transportId,
+          call.request,
+        );
+      });
+
+      it('should emit the error of the handler stream on the call as it is', async () => {
+        const endHook = bindHooks();
+        const call = createCall();
+        const loggerErrorSpy = spyOnLoggerError();
+
+        await expect(
+          server.createStreamCallMethod(
+            async () => throwError(() => error),
+            true,
+          )(call as any, vi.fn()),
+        ).resolves.toBeUndefined();
+
         expect(call.emit).toHaveBeenCalledExactlyOnceWith('error', error);
+        expect(loggerErrorSpy).not.toHaveBeenCalled();
         expect(endHook).toHaveBeenCalledExactlyOnceWith(
           server.transportId,
           call.request,
@@ -1602,6 +1928,92 @@ describe('ServerGrpc', () => {
           call.request,
         );
       });
+    });
+  });
+
+  describe('processing hook context', () => {
+    const createCall = (metadata: unknown) =>
+      Object.assign(new EventEmitter(), {
+        request: { id: 1 },
+        metadata,
+        write: vi.fn(() => true),
+        end: vi.fn(),
+        sendMetadata: vi.fn(),
+      });
+
+    const captureContext = () => {
+      const contexts: any[] = [];
+      server.setOnProcessingStartHook((_transportId, ctx, done) => {
+        contexts.push(ctx);
+        return done();
+      });
+      return contexts;
+    };
+
+    async function findOne() {
+      return { ok: true };
+    }
+
+    it('should hold the call, named by its handler, with its metadata as packet metadata', async () => {
+      const contexts = captureContext();
+      const metadata = new Metadata();
+      metadata.set('x-request-id', 'trace-1');
+      metadata.add('x-tag', 'a');
+      metadata.add('x-tag', 'b');
+      metadata.set('trace-bin', Buffer.from([0x00, 0x01]));
+      const call = createCall(metadata);
+
+      await server.createUnaryServiceMethod(findOne)(call as any, vi.fn());
+
+      const [ctx] = contexts;
+      expect(ctx.operationId).toBe('findOne');
+      expect(ctx.request).toBe(call.request);
+      expect(ctx.metadata).toBe(metadata);
+      expect(ctx.getMetadata()).toEqual({ 'x-request-id': 'trace-1' });
+    });
+
+    it.each([
+      [
+        'a response stream',
+        (handler: Function) => server.createStreamServiceMethod(handler),
+      ],
+      [
+        'a request stream',
+        (handler: Function) => server.createRequestStreamMethod(handler, false),
+      ],
+      [
+        'a call stream',
+        (handler: Function) => server.createStreamCallMethod(handler, false),
+      ],
+    ])('should offer getMetadata() for %s too', async (_kind, create) => {
+      const contexts = captureContext();
+      const metadata = new Metadata();
+      metadata.set('x-request-id', 'trace-1');
+      const call = createCall(metadata);
+
+      const result = create(findOne)(call as any, vi.fn());
+      call.emit('end');
+      await result;
+
+      expect(contexts[0].getMetadata()).toEqual({ 'x-request-id': 'trace-1' });
+    });
+
+    it('should return undefined when the call has no metadata', async () => {
+      const contexts = captureContext();
+
+      await server.createUnaryServiceMethod(findOne)(
+        createCall(new Metadata()) as any,
+        vi.fn(),
+      );
+      await server.createUnaryServiceMethod(findOne)(
+        createCall(undefined) as any,
+        vi.fn(),
+      );
+
+      expect(contexts.map(ctx => ctx.getMetadata())).toEqual([
+        undefined,
+        undefined,
+      ]);
     });
   });
 
@@ -1677,6 +2089,71 @@ describe('ServerGrpc', () => {
     });
   });
 
+  describe('when a client stream call is cancelled', () => {
+    function createCall() {
+      return Object.assign(new EventEmitter(), {
+        request: undefined,
+        metadata: {},
+        cancelled: false,
+        end: vi.fn(),
+      });
+    }
+
+    function cancelCall(call: ReturnType<typeof createCall>) {
+      call.cancelled = true;
+      call.emit(CANCELLED_EVENT, 'cancelled');
+    }
+
+    function bindEndHook() {
+      const endHook = vi.fn();
+      untypedServer.onProcessingEndHook = endHook;
+      return endHook;
+    }
+
+    it('should unsubscribe from a response that has not emitted', async () => {
+      const endHook = bindEndHook();
+      const call = createCall();
+      const callback = vi.fn();
+      const response$ = new Subject<string>();
+
+      const result = server.createRequestStreamMethod(() => response$, false)(
+        call as any,
+        callback,
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      expect(response$.observed).toBe(true);
+      cancelCall(call);
+      await result;
+
+      expect(response$.observed).toBe(false);
+      expect(callback).not.toHaveBeenCalled();
+      expect(endHook).toHaveBeenCalledOnce();
+    });
+
+    it('should not subscribe to the response if the call was cancelled while the handler ran', async () => {
+      const endHook = bindEndHook();
+      const call = createCall();
+      const callback = vi.fn();
+      const response$ = new Subject<string>();
+      // An async guard, interceptor or pipe, or an async handler
+      const handler = async () => {
+        cancelCall(call);
+        return response$;
+      };
+
+      const result = server.createRequestStreamMethod(handler, false)(
+        call as any,
+        callback,
+      );
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(response$.observed).toBe(false);
+      expect(callback).not.toHaveBeenCalled();
+      expect(endHook).toHaveBeenCalledOnce();
+      await result;
+    });
+  });
+
   describe('when an error cannot be sent as it is', () => {
     // grpc-js throws on an error that is not an object ("'message' in
     // error") and on a status message with a lone surrogate ("encodeURI")
@@ -1693,6 +2170,48 @@ describe('ServerGrpc', () => {
       code: GrpcStatus.INVALID_ARGUMENT,
       message: `Unexpected token '\ufffd', "😀" is not valid JSON`,
     };
+    // grpc-js converts a message that is not a string to one ("encodeURI")
+    const loneSurrogateListError = {
+      code: GrpcStatus.INVALID_ARGUMENT,
+      message: ['document 0: ok', `document 1: Unexpected token '\ud83d'`],
+    };
+    const sendableLoneSurrogateListError = {
+      code: GrpcStatus.INVALID_ARGUMENT,
+      message: `document 0: ok,document 1: Unexpected token '�'`,
+    };
+    const loneSurrogateCauseError = {
+      code: GrpcStatus.INVALID_ARGUMENT,
+      message: new SyntaxError(`Unexpected token '\ud83d'`),
+    };
+    const sendableLoneSurrogateCauseError = {
+      code: GrpcStatus.INVALID_ARGUMENT,
+      message: `SyntaxError: Unexpected token '�'`,
+    };
+    const textlessMessageError = {
+      code: GrpcStatus.INVALID_ARGUMENT,
+      message: Object.create(null),
+    };
+    const sendableTextlessMessageError = {
+      code: GrpcStatus.INVALID_ARGUMENT,
+      message: 'Internal server error',
+    };
+    const nonStringMessageCases = [
+      [
+        'a list of messages',
+        loneSurrogateListError,
+        sendableLoneSurrogateListError,
+      ],
+      [
+        'an Error as the message',
+        loneSurrogateCauseError,
+        sendableLoneSurrogateCauseError,
+      ],
+      [
+        'a message without text',
+        textlessMessageError,
+        sendableTextlessMessageError,
+      ],
+    ] as const;
 
     const createCall = () => ({
       request: {},
@@ -1707,6 +2226,7 @@ describe('ServerGrpc', () => {
     it.each([
       ['a string', stringError, sendableStringError],
       ['a lone surrogate', loneSurrogateError, sendableLoneSurrogateError],
+      ...nonStringMessageCases,
     ])(
       'should send a unary call an error with %s that grpc-js can send',
       async (_, error, sendableError) => {
@@ -1724,6 +2244,7 @@ describe('ServerGrpc', () => {
     it.each([
       ['a string', stringError, sendableStringError],
       ['a lone surrogate', loneSurrogateError, sendableLoneSurrogateError],
+      ...nonStringMessageCases,
     ])(
       'should emit a response stream an error with %s that grpc-js can send',
       async (_, error, sendableError) => {
@@ -1738,6 +2259,22 @@ describe('ServerGrpc', () => {
           'error',
           sendableError,
         );
+      },
+    );
+
+    it.each(nonStringMessageCases)(
+      'should give grpc-js an error with %s whose status message it can encode',
+      async (_, error) => {
+        const callback = vi.fn();
+
+        await server.createUnaryServiceMethod(() => throwError(() => error))(
+          createCall(),
+          callback,
+        );
+
+        // As grpc-js does in serverErrorToStatus() and sendStatus()
+        const [sentError] = callback.mock.calls[0];
+        expect(() => encodeURI(sentError.message)).not.toThrow();
       },
     );
 
@@ -1852,6 +2389,468 @@ describe('ServerGrpc', () => {
     });
   });
 
+  describe('when a response stream emits a promise', () => {
+    // What an interceptor `map(async data => data)` emits. Writing the
+    // promise itself is not the response.
+    function createCall() {
+      return {
+        request: {},
+        metadata: {},
+        write: vi.fn(() => true),
+        end: vi.fn(),
+        on: vi.fn(),
+        off: vi.fn(),
+        emit: vi.fn(),
+      };
+    }
+
+    it('should write resolved values in emission order', async () => {
+      const call = createCall();
+      let resolveSlow: (value: { n: number }) => void = () => undefined;
+      const slow = new Promise<{ n: number }>(resolve => {
+        resolveSlow = resolve;
+      });
+
+      const result = server.createStreamServiceMethod(() =>
+        of(slow, Promise.resolve({ n: 2 }), { n: 3 }),
+      )(call, vi.fn());
+      await new Promise(resolve => setImmediate(resolve));
+      expect(call.write).not.toHaveBeenCalled();
+
+      resolveSlow({ n: 1 });
+      await result;
+
+      expect(call.write.mock.calls).toEqual([
+        [{ n: 1 }],
+        [{ n: 2 }],
+        [{ n: 3 }],
+      ]);
+      expect(call.end).toHaveBeenCalled();
+      expect(call.emit).not.toHaveBeenCalled();
+    });
+
+    it('should write a plain value in the turn it is emitted when no promise is pending', async () => {
+      const call = createCall();
+      const subject = new Subject<{ n: number }>();
+
+      const result = server.createStreamServiceMethod(() => subject)(
+        call,
+        vi.fn(),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      subject.next({ n: 1 });
+
+      expect(call.write).toHaveBeenCalledExactlyOnceWith({ n: 1 });
+      subject.complete();
+      await result;
+    });
+
+    it('should fail a later rejection without leaving it unhandled', async () => {
+      const call = createCall();
+      let resolveSlow: (value: { n: number }) => void = () => undefined;
+      const slow = new Promise<{ n: number }>(resolve => {
+        resolveSlow = resolve;
+      });
+      const loggerErrorSpy = vi
+        .spyOn((server as any).logger, 'error')
+        .mockImplementation(() => {});
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        const result = server.createStreamServiceMethod(() =>
+          of(slow, Promise.reject(new Error('queued rejection'))),
+        )(call, vi.fn());
+        await new Promise(resolve => setImmediate(resolve));
+        expect(unhandled).toEqual([]);
+
+        resolveSlow({ n: 1 });
+        await result;
+        await new Promise(resolve => setImmediate(resolve));
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+
+      expect(call.write.mock.calls).toEqual([[{ n: 1 }]]);
+      expect(call.emit).toHaveBeenCalledExactlyOnceWith('error', internalError);
+      expect(loggerErrorSpy).toHaveBeenCalled();
+      expect(unhandled).toEqual([]);
+    });
+
+    it('should fail the call when a response promise rejects', async () => {
+      const call = createCall();
+      const error = new Error('enrich failed');
+      const loggerErrorSpy = vi
+        .spyOn((server as any).logger, 'error')
+        .mockImplementation(() => {});
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        await server.createStreamServiceMethod(() =>
+          of({ n: 1 }).pipe(
+            map(async () => {
+              throw error;
+            }),
+          ),
+        )(call, vi.fn());
+        await new Promise(resolve => setImmediate(resolve));
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+
+      expect(call.write).not.toHaveBeenCalled();
+      expect(call.emit).toHaveBeenCalledExactlyOnceWith('error', internalError);
+      expect(loggerErrorSpy).toHaveBeenCalledWith(error);
+      expect(unhandled).toEqual([]);
+    });
+
+    it('should fail when a response promise resolves to null', async () => {
+      const call = createCall();
+
+      await server.createStreamServiceMethod(() => of(Promise.resolve(null)))(
+        call,
+        vi.fn(),
+      );
+
+      expect(call.write).not.toHaveBeenCalled();
+      expect(call.emit).toHaveBeenCalledExactlyOnceWith('error', {
+        code: GrpcStatus.INTERNAL,
+        details: 'The handler emitted a null response',
+      });
+    });
+
+    it('should not write a value that resolves after the client cancels', async () => {
+      const call = Object.assign(new EventEmitter(), {
+        request: {},
+        metadata: {},
+        write: vi.fn(() => true),
+        end: vi.fn(),
+      });
+      let resolveSlow: (value: { n: number }) => void = () => undefined;
+      const slow = new Promise<{ n: number }>(resolve => {
+        resolveSlow = resolve;
+      });
+
+      const result = server.createStreamServiceMethod(() => of(slow))(
+        call,
+        vi.fn(),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      call.emit('cancelled');
+      resolveSlow({ n: 1 });
+      await result;
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(call.write).not.toHaveBeenCalled();
+    });
+
+    it('should write every value waiting behind a pending promise', async () => {
+      const call = createCall();
+      let resolveSlow: (value: { n: number }) => void = () => undefined;
+      const slow = new Promise<{ n: number }>(resolve => {
+        resolveSlow = resolve;
+      });
+      const values = Array.from({ length: 5000 }, (_, n) => ({ n: n + 1 }));
+
+      const result = server.createStreamServiceMethod(() =>
+        of(slow, ...values),
+      )(call, vi.fn());
+      await new Promise(resolve => setImmediate(resolve));
+      expect(call.write).not.toHaveBeenCalled();
+
+      resolveSlow({ n: 0 });
+      await result;
+
+      expect(call.write).toHaveBeenCalledTimes(5001);
+      expect(call.write).toHaveBeenNthCalledWith(1, { n: 0 });
+      expect(call.write).toHaveBeenLastCalledWith({ n: 5000 });
+      expect(call.end).toHaveBeenCalled();
+      expect(call.emit).not.toHaveBeenCalled();
+    });
+
+    it('should fail the call after the messages before an error are written', async () => {
+      const call = createCall();
+      const error = { code: GrpcStatus.NOT_FOUND, details: 'Not found' };
+
+      await server.createStreamServiceMethod(() =>
+        concat(
+          of(Promise.resolve({ n: 1 }), { n: 2 }),
+          throwError(() => error),
+        ),
+      )(call, vi.fn());
+
+      expect(call.write.mock.calls).toEqual([[{ n: 1 }], [{ n: 2 }]]);
+      expect(call.emit).toHaveBeenCalledExactlyOnceWith('error', error);
+    });
+
+    describe('when the queue is spliced', () => {
+      // Patched by hand, as vi.spyOn() calls splice() itself
+      const splice = Array.prototype.splice;
+      let moved: number;
+      let removed: unknown[];
+
+      beforeEach(() => {
+        moved = 0;
+        removed = [];
+        Array.prototype.splice = function (
+          this: unknown[],
+          start: number,
+          deleteCount: number,
+        ) {
+          moved += Math.max(this.length - start - deleteCount, 0);
+          const items = splice.call(this, start, deleteCount);
+          removed.push(...items);
+          return items;
+        };
+      });
+      afterEach(() => {
+        Array.prototype.splice = splice;
+      });
+
+      it('should write promises that settle one by one in linear time', async () => {
+        // Removing each one would move the values queued behind it, which
+        // takes time quadratic in the number of promises
+        const values = Array.from({ length: 2000 }, (_, n) => ({ n }));
+        const call = createCall();
+
+        await server.createStreamServiceMethod(() =>
+          of(...values).pipe(map(async value => value)),
+        )(call, vi.fn());
+        Array.prototype.splice = splice;
+
+        expect(call.write).toHaveBeenCalledTimes(2000);
+        expect(moved).toBeLessThan(2 * values.length);
+      });
+
+      it('should release the written values of a queue that never empties', async () => {
+        const call = createCall();
+        const subject = new Subject<Promise<{ n: number }>>();
+        const result = server.createStreamServiceMethod(() => subject)(
+          call,
+          vi.fn(),
+        );
+        await new Promise(resolve => setImmediate(resolve));
+
+        let settlePrevious = () => {};
+        for (let n = 0; n < 100; n++) {
+          let settle = () => {};
+          subject.next(new Promise(resolve => (settle = () => resolve({ n }))));
+          settlePrevious();
+          settlePrevious = settle;
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        const released = removed.filter(
+          item => item instanceof Object && 'settled' in item,
+        ).length;
+        Array.prototype.splice = splice;
+        subject.complete();
+        settlePrevious();
+        await result;
+
+        expect(call.write).toHaveBeenCalledTimes(100);
+        expect(released).toBeGreaterThanOrEqual(50);
+      });
+    });
+
+    it('should stop reading requests once as many responses wait as the call buffers', async () => {
+      const call = {
+        ...createCall(),
+        writableHighWaterMark: 3,
+        pause: vi.fn(),
+        resume: vi.fn(),
+      };
+      const settles: Array<() => void> = [];
+      const deferred = (n: number) =>
+        new Promise(resolve => settles.push(() => resolve({ n })));
+      const subject = new Subject<unknown>();
+
+      const result = server.createRequestStreamMethod(() => subject, true)(
+        call,
+        vi.fn(),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      subject.next(deferred(1));
+      subject.next(deferred(2));
+      settles[0]();
+      await new Promise(resolve => setImmediate(resolve));
+      // The written response does not count
+      subject.next(deferred(3));
+      expect(call.pause).not.toHaveBeenCalled();
+      subject.next(deferred(4));
+      expect(call.pause).toHaveBeenCalledOnce();
+      const [, drain] = call.on.mock.calls.find(
+        ([event]: [string]) => event === 'drain',
+      )!;
+      drain();
+      expect(call.resume).not.toHaveBeenCalled();
+
+      settles.slice(1).forEach(settle => settle());
+      subject.complete();
+      await result;
+
+      expect(call.write.mock.calls).toEqual([
+        [{ n: 1 }],
+        [{ n: 2 }],
+        [{ n: 3 }],
+        [{ n: 4 }],
+      ]);
+      expect(call.resume).toHaveBeenCalledOnce();
+    });
+
+    it('should stop reading requests when a settled promise fills the call', async () => {
+      const call = {
+        ...createCall(),
+        write: vi.fn().mockReturnValueOnce(false).mockReturnValue(true),
+        pause: vi.fn(),
+        resume: vi.fn(),
+      };
+
+      const result = server.createRequestStreamMethod(
+        () => of(Promise.resolve({ n: 1 }), Promise.resolve({ n: 2 })),
+        true,
+      )(call, vi.fn());
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(call.write.mock.calls).toEqual([[{ n: 1 }]]);
+      expect(call.pause).toHaveBeenCalledOnce();
+      expect(call.end).not.toHaveBeenCalled();
+
+      const [, drain] = call.on.mock.calls.find(
+        ([event]: [string]) => event === 'drain',
+      )!;
+      drain();
+      await result;
+
+      expect(call.write.mock.calls).toEqual([[{ n: 1 }], [{ n: 2 }]]);
+      expect(call.resume).toHaveBeenCalledOnce();
+      expect(call.end).toHaveBeenCalled();
+    });
+
+    it('should write a promise that settles after the call drains', async () => {
+      const call = {
+        ...createCall(),
+        write: vi.fn().mockReturnValueOnce(false).mockReturnValue(true),
+      };
+      let resolveSlow: (value: { n: number }) => void = () => undefined;
+      const slow = new Promise<{ n: number }>(resolve => {
+        resolveSlow = resolve;
+      });
+
+      const result = server.createStreamServiceMethod(() => of({ n: 0 }, slow))(
+        call,
+        vi.fn(),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      const [, drain] = call.on.mock.calls.find(
+        ([event]: [string]) => event === 'drain',
+      )!;
+      drain();
+      expect(call.write.mock.calls).toEqual([[{ n: 0 }]]);
+
+      resolveSlow({ n: 1 });
+      await result;
+
+      expect(call.write.mock.calls).toEqual([[{ n: 0 }], [{ n: 1 }]]);
+      expect(call.end).toHaveBeenCalled();
+    });
+
+    it('should read requests again after the call drains while a promise is pending', async () => {
+      // The pending response may wait for a later request
+      const call = {
+        ...createCall(),
+        write: vi.fn().mockReturnValueOnce(false).mockReturnValue(true),
+        writableHighWaterMark: 16,
+        pause: vi.fn(),
+        resume: vi.fn(),
+      };
+      let resolveSlow: (value: { n: number }) => void = () => undefined;
+      const slow = new Promise<{ n: number }>(resolve => {
+        resolveSlow = resolve;
+      });
+      const subject = new Subject<unknown>();
+
+      const result = server.createRequestStreamMethod(() => subject, true)(
+        call,
+        vi.fn(),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      subject.next({ n: 0 });
+      expect(call.pause).toHaveBeenCalledOnce();
+      subject.next(slow);
+      const [, drain] = call.on.mock.calls.find(
+        ([event]: [string]) => event === 'drain',
+      )!;
+      drain();
+      expect(call.resume).toHaveBeenCalledOnce();
+
+      resolveSlow({ n: 1 });
+      subject.complete();
+      await result;
+
+      expect(call.write.mock.calls).toEqual([[{ n: 0 }], [{ n: 1 }]]);
+      expect(call.end).toHaveBeenCalled();
+    });
+
+    it('should log a rejection that settles after the client cancels', async () => {
+      const call = Object.assign(new EventEmitter(), {
+        request: {},
+        metadata: {},
+        write: vi.fn(() => true),
+        end: vi.fn(),
+      });
+      const error = new Error('late rejection');
+      let rejectSlow: (err: Error) => void = () => undefined;
+      const slow = new Promise<never>((_, reject) => {
+        rejectSlow = reject;
+      });
+      const loggerErrorSpy = vi
+        .spyOn((server as any).logger, 'error')
+        .mockImplementation(() => {});
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        const result = server.createStreamServiceMethod(() => of(slow))(
+          call,
+          vi.fn(),
+        );
+        await new Promise(resolve => setImmediate(resolve));
+        call.emit('cancelled');
+        rejectSlow(error);
+        await result;
+        await new Promise(resolve => setImmediate(resolve));
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+
+      expect(call.write).not.toHaveBeenCalled();
+      expect(loggerErrorSpy).toHaveBeenCalledWith(error);
+      expect(unhandled).toEqual([]);
+    });
+
+    it('should write a bidirectional response promise in order', async () => {
+      const call = createCall();
+
+      await server.createRequestStreamMethod(
+        () => of(Promise.resolve({ n: 4 }), { n: 5 }),
+        true,
+      )(call, vi.fn());
+
+      expect(call.write.mock.calls).toEqual([[{ n: 4 }], [{ n: 5 }]]);
+      expect(call.emit).not.toHaveBeenCalled();
+    });
+  });
+
   describe('loadProto', () => {
     describe('when proto is invalid', () => {
       it('should throw InvalidProtoDefinitionException', () => {
@@ -1864,6 +2863,24 @@ describe('ServerGrpc', () => {
           InvalidProtoDefinitionException,
         );
       });
+    });
+  });
+
+  describe('createClient', () => {
+    it('should not write the message size limits into the given "channelOptions"', async () => {
+      const channelOptions = { 'grpc.primary_user_agent': 'app' };
+      const limited = new ServerGrpc({
+        protoPath: join(import.meta.dirname, './test.proto'),
+        package: 'test',
+        url: 'localhost:0',
+        channelOptions,
+        maxReceiveMessageLength: 1024,
+      });
+
+      const grpcServer = await limited.createClient();
+      grpcServer.forceShutdown();
+
+      expect(channelOptions).toEqual({ 'grpc.primary_user_agent': 'app' });
     });
   });
 
@@ -1918,6 +2935,243 @@ describe('ServerGrpc', () => {
       await server.close().catch(() => {});
 
       expect(untypedServer.grpcClient).toBeNull();
+    });
+
+    describe('bounded gracePeriod shutdown', () => {
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('should clear timer and resolve when tryShutdown completes before gracePeriod', async () => {
+        vi.useFakeTimers();
+        let capturedCb: ((err?: Error) => void) | undefined;
+        const grpcClient = {
+          forceShutdown: vi.fn(),
+          tryShutdown: vi.fn((cb: (err?: Error) => void) => {
+            capturedCb = cb;
+          }),
+        };
+        untypedServer.grpcClient = grpcClient;
+        untypedServer.options.gracefulShutdown = true;
+        untypedServer.options.gracePeriod = 500;
+
+        const closePromise = server.close();
+        expect(vi.getTimerCount()).toBe(1);
+
+        capturedCb!();
+        await closePromise;
+
+        expect(vi.getTimerCount()).toBe(0);
+        expect(grpcClient.forceShutdown).not.toHaveBeenCalled();
+        expect(untypedServer.grpcClient).toBeNull();
+      });
+
+      it('should not leak a timer when tryShutdown invokes its callback synchronously', async () => {
+        vi.useFakeTimers();
+        const grpcClient = {
+          forceShutdown: vi.fn(),
+          tryShutdown: vi.fn((cb: () => void) => cb()),
+        };
+        untypedServer.grpcClient = grpcClient;
+        untypedServer.options.gracefulShutdown = true;
+        untypedServer.options.gracePeriod = 500;
+
+        await server.close();
+
+        expect(vi.getTimerCount()).toBe(0);
+        expect(grpcClient.forceShutdown).not.toHaveBeenCalled();
+      });
+
+      it('should warn, call forceShutdown, resolve on timeout, and ignore late callbacks', async () => {
+        vi.useFakeTimers();
+        let capturedCb: ((err?: Error) => void) | undefined;
+        const grpcClient = {
+          forceShutdown: vi.fn(),
+          tryShutdown: vi.fn((cb: (err?: Error) => void) => {
+            capturedCb = cb;
+          }),
+        };
+        const logger = new NoopLogger();
+        const warnSpy = vi.spyOn(logger, 'warn');
+        const errorSpy = vi.spyOn(logger, 'error');
+        untypedServer.logger = logger;
+        untypedServer.grpcClient = grpcClient;
+        untypedServer.options.gracefulShutdown = true;
+        untypedServer.options.gracePeriod = 500;
+
+        let settled = false;
+        const closePromise = server.close().then(() => {
+          settled = true;
+        });
+
+        await vi.advanceTimersByTimeAsync(499);
+        expect(settled).toBe(false);
+        expect(grpcClient.forceShutdown).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await closePromise;
+
+        expect(settled).toBe(true);
+        expect(warnSpy).toHaveBeenCalledOnce();
+        expect(warnSpy.mock.calls[0][0]).toContain('500ms');
+        expect(grpcClient.forceShutdown).toHaveBeenCalledOnce();
+
+        capturedCb!(new Error('late error'));
+        expect(grpcClient.forceShutdown).toHaveBeenCalledOnce();
+        expect(errorSpy).not.toHaveBeenCalled();
+      });
+
+      it.each([undefined, null, NaN, 'invalid', {}])(
+        'should fall back to DEFAULT_GRACE_PERIOD (10000ms) when gracePeriod is %o',
+        async invalidGracePeriod => {
+          vi.useFakeTimers();
+          const grpcClient = {
+            forceShutdown: vi.fn(),
+            tryShutdown: vi.fn(),
+          };
+          untypedServer.logger = new NoopLogger();
+          untypedServer.grpcClient = grpcClient;
+          untypedServer.options.gracefulShutdown = true;
+          untypedServer.options.gracePeriod = invalidGracePeriod as any;
+
+          const closePromise = server.close();
+
+          await vi.advanceTimersByTimeAsync(9999);
+          expect(grpcClient.forceShutdown).not.toHaveBeenCalled();
+
+          await vi.advanceTimersByTimeAsync(1);
+          await closePromise;
+          expect(grpcClient.forceShutdown).toHaveBeenCalledOnce();
+        },
+      );
+
+      it('should coerce numeric string gracePeriod and cap values above MAX_TIMEOUT', async () => {
+        vi.useFakeTimers();
+        const grpcClient = {
+          forceShutdown: vi.fn(),
+          tryShutdown: vi.fn(),
+        };
+        untypedServer.logger = new NoopLogger();
+        untypedServer.grpcClient = grpcClient;
+        untypedServer.options.gracefulShutdown = true;
+        untypedServer.options.gracePeriod = '250' as any;
+
+        const closePromise = server.close();
+        await vi.advanceTimersByTimeAsync(249);
+        expect(grpcClient.forceShutdown).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        await closePromise;
+        expect(grpcClient.forceShutdown).toHaveBeenCalledOnce();
+
+        expect(untypedServer.getGracePeriod()).toBe(250);
+        untypedServer.options.gracePeriod = Infinity;
+        expect(untypedServer.getGracePeriod()).toBe(2 ** 31 - 1);
+      });
+
+      // A blank string reads as 0, as on the other transports
+      it.each([0, -50, '', '   '])(
+        'should call forceShutdown immediately without tryShutdown when gracePeriod is %o',
+        async gracePeriod => {
+          const grpcClient = {
+            forceShutdown: vi.fn(),
+            tryShutdown: vi.fn(),
+          };
+          untypedServer.grpcClient = grpcClient;
+          untypedServer.options.gracefulShutdown = true;
+          untypedServer.options.gracePeriod = gracePeriod;
+
+          await server.close();
+
+          expect(grpcClient.forceShutdown).toHaveBeenCalledOnce();
+          expect(grpcClient.tryShutdown).not.toHaveBeenCalled();
+        },
+      );
+
+      it('should clear timer, call forceShutdown, and reject when tryShutdown fails before deadline', async () => {
+        vi.useFakeTimers();
+        const shutdownError = new Error('shutdown failed');
+        let capturedCb: ((err?: Error) => void) | undefined;
+        const grpcClient = {
+          forceShutdown: vi.fn(),
+          tryShutdown: vi.fn((cb: (err?: Error) => void) => {
+            capturedCb = cb;
+          }),
+        };
+        const logger = new NoopLogger();
+        const errorSpy = vi.spyOn(logger, 'error');
+        untypedServer.logger = logger;
+        untypedServer.grpcClient = grpcClient;
+        untypedServer.options.gracefulShutdown = true;
+        untypedServer.options.gracePeriod = 5000;
+
+        const closePromise = server.close();
+        capturedCb!(shutdownError);
+
+        await expect(closePromise).rejects.toThrow(shutdownError);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(grpcClient.forceShutdown).toHaveBeenCalledOnce();
+        // close() rejects with the error, so it is not logged as well
+        expect(errorSpy).not.toHaveBeenCalled();
+      });
+
+      it('should call forceShutdown and reject when tryShutdown throws synchronously', async () => {
+        vi.useFakeTimers();
+        const syncError = new Error('sync shutdown failure');
+        const grpcClient = {
+          forceShutdown: vi.fn(),
+          tryShutdown: vi.fn(() => {
+            throw syncError;
+          }),
+        };
+        const logger = new NoopLogger();
+        const errorSpy = vi.spyOn(logger, 'error');
+        untypedServer.logger = logger;
+        untypedServer.grpcClient = grpcClient;
+        untypedServer.options.gracefulShutdown = true;
+        untypedServer.options.gracePeriod = 5000;
+
+        await expect(server.close()).rejects.toThrow(syncError);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(grpcClient.forceShutdown).toHaveBeenCalledOnce();
+        expect(errorSpy).not.toHaveBeenCalled();
+      });
+
+      it('should coalesce concurrent close calls and preserve a subsequent client', async () => {
+        let capturedCb: ((err?: Error) => void) | undefined;
+        const firstClient = {
+          forceShutdown: vi.fn(),
+          tryShutdown: vi.fn((cb: (err?: Error) => void) => {
+            capturedCb = cb;
+          }),
+        };
+        const secondClient = {
+          forceShutdown: vi.fn(),
+          tryShutdown: vi.fn(),
+        };
+        untypedServer.grpcClient = firstClient;
+        untypedServer.options.gracefulShutdown = true;
+        untypedServer.options.gracePeriod = 5000;
+
+        const close1 = server.close();
+        const close2 = server.close();
+        untypedServer.grpcClient = secondClient;
+
+        expect(firstClient.tryShutdown).toHaveBeenCalledOnce();
+
+        let bothResolved = false;
+        const allClosed = Promise.all([close1, close2]).then(() => {
+          bothResolved = true;
+        });
+
+        await Promise.resolve();
+        expect(bothResolved).toBe(false);
+
+        capturedCb!();
+        await allClosed;
+
+        expect(bothResolved).toBe(true);
+        expect(untypedServer.grpcClient).toBe(secondClient);
+      });
     });
   });
 

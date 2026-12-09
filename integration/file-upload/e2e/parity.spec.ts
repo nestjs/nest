@@ -183,6 +183,20 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
       expect(res.body.message).toMatch(/^Multipart: Unexpected end of/);
     });
 
+    it("should reject a body that ends in the middle of a file multer's diskStorage stores", async () => {
+      const res = await expectParity(http =>
+        http
+          .post('/engine-disk')
+          .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+          .send(head.replace('"avatar"', '"doc"') + 'partial content'),
+      );
+      expect(res.status).toBe(400);
+      expect(res.body.message).toMatch(/^Multipart: Unexpected end of/);
+      for (const adapterName of adapterNames) {
+        expect(readdirSync(engineDir(dirs[adapterName]))).toEqual([]);
+      }
+    });
+
     it('should reject a body that ends between parts', async () => {
       const res = await expectParity(http =>
         http
@@ -420,6 +434,24 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
       });
     });
 
+    it('should reject more than 1000 parts by default', async () => {
+      const fields = (count: number) => (http: ReturnType<typeof request>) => {
+        const test = http.post('/none');
+        for (let i = 0; i < count; i++) {
+          test.field(`f${i}`, 'x');
+        }
+        return test;
+      };
+      const ok = await expectParity(fields(1000));
+      expect(ok.status).toBe(201);
+      const res = await expectParity(fields(1001));
+      expect(res.body).toEqual({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Too many parts',
+      });
+    });
+
     it('should reject a field value over fieldSize', async () => {
       const ok = await expectParity(http =>
         http.post('/text-limits').field('name', 'ab'),
@@ -465,7 +497,7 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
       const ok = await expectParity(http =>
         http.post('/name-limits').field('a[2]', 'x'),
       );
-      expect(ok.body).toEqual({ body: { a: [null, null, 'x'] } });
+      expect(ok.body).toEqual({ body: { a: ['x'] } });
       for (const name of ['a[3]', 'a[b][3]', 'a[3][]']) {
         const res = await expectParity(http =>
           http.post('/name-limits').field(name, 'x'),
@@ -476,6 +508,20 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
           message: `Field name array index too large - ${name}`,
         });
       }
+    });
+
+    it('should close the gaps that array indexes leave in arrays', async () => {
+      const res = await expectParity(http =>
+        http
+          .post('/none')
+          .field('tags[3]', 'b')
+          .field('tags[1]', 'a')
+          .field('user[ids][1000]', '7'),
+      );
+      expect(res.body.body).toEqual({
+        tags: ['a', 'b'],
+        user: { ids: ['7'] },
+      });
     });
 
     it('should limit field name nesting and array indexes by default', async () => {
@@ -601,6 +647,25 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
         message: 'No executables',
       });
     });
+
+    it('should fail the request when the fileFilter throws or rejects', async () => {
+      const thrown = await expectParity(http =>
+        http.post('/filter-throws').attach('f', text('x'), txt('100%.txt')),
+      );
+      expect(thrown.status).toBe(500);
+      const rejected = await expectParity(http =>
+        http.post('/filter-throws').attach('f', text('x'), txt('async.txt')),
+      );
+      expect(rejected.body).toEqual({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Rejected',
+      });
+      const ok = await expectParity(http =>
+        http.post('/filter-throws').attach('f', text('x'), txt('ok.txt')),
+      );
+      expect(ok.status).toBe(201);
+    });
   });
 
   describe('disk storage', () => {
@@ -714,6 +779,38 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
         }
       },
     );
+  });
+
+  describe('an interceptor bound earlier that answers mid-upload', () => {
+    it('should remove the partial file once the response is sent', async () => {
+      for (const adapterName of adapterNames) {
+        const dir = dirs[adapterName];
+        const { port } = apps[adapterName]
+          .getHttpServer()
+          .address() as AddressInfo;
+        const socket = connect(port, '127.0.0.1');
+        await once(socket, 'connect');
+        const response = once(socket, 'data');
+        const boundary = '----nestboundary';
+        socket.write(
+          `POST /disk-timeout HTTP/1.1\r\nHost: 127.0.0.1\r\n` +
+            `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
+            'Content-Length: 1000000\r\n\r\n' +
+            `--${boundary}\r\n` +
+            'Content-Disposition: form-data; name="docs"; filename="a.bin"\r\n' +
+            'Content-Type: application/octet-stream\r\n\r\npart',
+        );
+        try {
+          await vi.waitFor(() => expect(readdirSync(dir)).toHaveLength(1));
+          const [data] = await response;
+          expect(String(data)).toMatch(/^HTTP\/1\.1 408 /);
+          // The client stays connected: the upload is cut off by the server.
+          await vi.waitFor(() => expect(readdirSync(dir)).toEqual([]));
+        } finally {
+          socket.destroy();
+        }
+      }
+    });
   });
 
   describe('streaming (FileStreamInterceptor on Fastify, memory on Express)', () => {

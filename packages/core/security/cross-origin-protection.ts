@@ -3,22 +3,30 @@ import {
   type HttpServer,
   type VersioningOptions,
   ForbiddenException,
+  Logger,
   RequestMethod,
 } from '@nestjs/common';
 import {
   type RouteInfo,
   addLeadingSlash,
   isFunction,
+  isNil,
   isPlainObject,
   isString,
 } from '@nestjs/common/internal';
 import type { IncomingHttpHeaders } from 'http';
 import { pathToRegexp } from 'path-to-regexp';
 import type { RouteInfoPathExtractor } from '../middleware/route-info-path-extractor.js';
-import { createRequestedVersionMatcher } from '../middleware/utils.js';
+import {
+  createRequestedVersionMatcher,
+  stripEndSlashes,
+} from '../middleware/utils.js';
 import type { ExcludeRouteMetadata } from '../router/interfaces/exclude-route-metadata.interface.js';
 import { LegacyRouteConverter } from '../router/legacy-route-converter.js';
-import { isRouteExcluded } from '../router/utils/index.js';
+import {
+  isRouteExcluded,
+  toExcludedPathMatcher,
+} from '../router/utils/index.js';
 
 /**
  * The request facts the cross-origin decision depends on.
@@ -206,10 +214,12 @@ const DENIED_MESSAGES: Record<CrossOriginDeniedReason, string> = {
  * Request paths an exclusion never applies to, because a router or a proxy
  * may resolve them to a route the exclusion was not meant for: `#` and `;`
  * (path delimiters for some routers), backslashes, empty segments, dot
- * segments, and percent-encoded `.`, `/` and `\`. Such requests are checked
- * like any other (fails closed).
+ * segments, percent-encoded `.`, `/` and `\`, and line terminators (which a
+ * parameter next to text in its segment does not match on find-my-way).
+ * Such requests are checked like any other (fails closed).
  */
-const NON_CANONICAL_PATH = /[#;\\]|\/\/|%2e|%2f|%5c|\/\.\.?(?:\/|$)/i;
+const NON_CANONICAL_PATH =
+  /[#;\\\n\r\u2028\u2029]|\/\/|%2e|%2f|%5c|%0[ad]|%e2%80%a[89]|\/\.\.?(?:\/|$)/i;
 
 /**
  * Binds {@link evaluateCrossOriginRequest} to an HTTP adapter: reads the
@@ -225,6 +235,7 @@ export class CrossOriginProtection<TRequest = any> {
   private resolvedExclusions: ExcludeRouteMetadata[] = [];
   private ignoreTrailingSlash = false;
   private versioningOptions?: VersioningOptions;
+  private hasWarnedOfExcludeResult = false;
 
   /**
    * Validates the options, so that a bad configuration fails as soon as
@@ -275,26 +286,33 @@ export class CrossOriginProtection<TRequest = any> {
    * Resolves the excluded routes to the paths they are served at, like
    * `MiddlewareConsumer.exclude()` does: with the global prefix (unless the
    * route is excluded from it) and, with URI versioning, the version segment
-   * of `RouteInfo.version` (with another versioning type, only the requests
+   * of `RouteInfo.version`, or for a route without a version, none and that
+   * of the default version (with another versioning type, only the requests
    * for that version are excluded). Called by `app.init()`, once the global
    * prefix and versioning are final; until then nothing is excluded.
    * The routes excluded from the global prefix that a route covers are
    * excluded too, at the paths the router serves them at.
    */
   public resolveExclusions(pathExtractor: RouteInfoPathExtractor): void {
+    const { ignoreTrailingSlash, maxParamLength } =
+      this.httpAdapter.getRouteMatchingOptions?.() ?? {};
     this.resolvedExclusions = this.excludedRoutes.flatMap(route =>
       pathExtractor
         .extractExclusionsFrom(route, { caseSensitive: true })
         .map(({ path, method }) => {
-          const exclusion = compileExclusion(path, method, true);
+          const exclusion = compileExclusion(
+            path,
+            method,
+            true,
+            maxParamLength,
+          );
           if (route.version) {
             exclusion.version = route.version;
           }
           return exclusion;
         }),
     );
-    this.ignoreTrailingSlash =
-      !!this.httpAdapter.getRouteMatchingOptions?.()?.ignoreTrailingSlash;
+    this.ignoreTrailingSlash = !!ignoreTrailingSlash;
     this.versioningOptions = pathExtractor.getVersioningOptions();
   }
 
@@ -324,9 +342,33 @@ export class CrossOriginProtection<TRequest = any> {
     return new ForbiddenException(DENIED_MESSAGES[decision.reason]);
   }
 
+  private onNonBooleanExcludeResult(result: unknown) {
+    const isThenable = isFunction((result as PromiseLike<unknown>).then);
+    if (isThenable) {
+      // Nothing else handles a rejection of the dropped promise
+      Promise.resolve(result).catch(() => {});
+    }
+    if (this.hasWarnedOfExcludeResult) {
+      return;
+    }
+    this.hasWarnedOfExcludeResult = true;
+    new Logger('CrossOriginProtection').warn(
+      `The "exclude" predicate of enableCsrfProtection() returned ${
+        isThenable ? 'a promise' : 'a value that is not a boolean'
+      }, which excludes no request. It must return true or false synchronously.`,
+    );
+  }
+
   private isExcluded(request: TRequest): boolean {
     if (this.excludePredicate) {
-      return !!this.excludePredicate(request);
+      // The check runs synchronously, so the result is not awaited: only
+      // `true` excludes the request. A promise, for one, is truthy whatever
+      // it settles to.
+      const excluded: unknown = this.excludePredicate(request);
+      if (typeof excluded !== 'boolean' && !isNil(excluded)) {
+        this.onNonBooleanExcludeResult(excluded);
+      }
+      return excluded === true;
     }
     if (this.resolvedExclusions.length === 0) {
       return false;
@@ -360,7 +402,7 @@ export class CrossOriginProtection<TRequest = any> {
       pathname.endsWith('/')
     ) {
       return (
-        isPathExcluded(pathname) && isPathExcluded(pathname.replace(/\/+$/, ''))
+        isPathExcluded(pathname) && isPathExcluded(stripEndSlashes(pathname))
       );
     }
     return isPathExcluded(pathname);
@@ -391,11 +433,14 @@ function toRouteInfo(route: string | RouteInfo): RouteInfo {
  * the match is exact: case-sensitive (Fastify routes case-sensitively, so
  * `/WEBHOOKS` may reach another route) and without an optional trailing
  * slash (Fastify routes `/webhooks/` to `/webhooks/:id` with an empty `id`).
+ * With the `maxParamLength` of the router, it does not match a parameter
+ * that is longer, which the router serves with another route.
  */
 function compileExclusion(
   path: string,
   requestMethod: RequestMethod,
   logs: boolean,
+  maxParamLength?: number,
 ): ExcludeRouteMetadata {
   const converted = LegacyRouteConverter.tryConvert(path, { logs });
   const normalized =
@@ -403,10 +448,13 @@ function compileExclusion(
   return {
     path: normalized,
     requestMethod,
-    pathRegex: pathToRegexp(addLeadingSlash(normalized) || '/', {
-      sensitive: true,
-      trailing: false,
-    }).regexp,
+    ...toExcludedPathMatcher(
+      pathToRegexp(addLeadingSlash(normalized) || '/', {
+        sensitive: true,
+        trailing: false,
+      }),
+      maxParamLength,
+    ),
   };
 }
 

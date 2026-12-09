@@ -46,8 +46,9 @@ import {
   Chain as LightMyRequestChain,
   Response as LightMyRequestResponse,
 } from 'light-my-request';
-import { pathToRegexp } from 'path-to-regexp';
-import { Duplex, Readable } from 'stream';
+import { parse, pathToRegexp, type Token } from 'path-to-regexp';
+import { Duplex, finished, Readable, Transform } from 'stream';
+import { types } from 'util';
 import middie from '@fastify/middie';
 import {
   type SecurityRequestHook,
@@ -63,7 +64,9 @@ import {
 import { AbstractHttpAdapter } from '@nestjs/core';
 import { LegacyRouteConverter } from '@nestjs/core/internal';
 import { getMediaTypeVersion } from './utils/get-media-type-version.util.js';
-const { kReplySerializer, kRouteContext } = fastifySymbols;
+import { onResponseClose } from './utils/on-response-close.util.js';
+const { kErrorHandler, kReply, kReplySerializer, kRouteContext } =
+  fastifySymbols;
 // Fastify uses `fast-querystring` internally to quickly parse URL query strings.
 import { parse as querystringParse } from 'fast-querystring';
 import urlSanitizer from 'find-my-way/lib/url-sanitizer.js';
@@ -78,10 +81,24 @@ import {
   FastifyViewOptions,
 } from '../interfaces/external/index.js';
 import {
+  type NestFastifyApplication,
   NestFastifyBodyParserOptions,
   NestFastifyListenOptions,
 } from '../interfaces/index.js';
 const { safeDecodeURI } = urlSanitizer;
+
+// The HTTP methods Nest routes requests for (see `RequestMethod`) that a
+// Fastify instance does not support until they are added to it.
+const NON_DEFAULT_HTTP_METHODS = [
+  'SEARCH',
+  'PROPFIND',
+  'PROPPATCH',
+  'MKCOL',
+  'COPY',
+  'MOVE',
+  'LOCK',
+  'UNLOCK',
+];
 
 const MISSING_MULTIPART_PACKAGE_MESSAGE =
   'The "@fastify/multipart" package is missing. Please, make sure to install it (npm i @fastify/multipart) ' +
@@ -198,6 +215,85 @@ type FastifyRawRequest<TServer extends RawServerBase> =
   RawRequestDefaultExpression<TServer> & { originalUrl?: string };
 
 /**
+ * The characters that stay percent-encoded in the path the router (and
+ * `sanitizeUrl()`) decodes with `safeDecodeURI()`, and their escapes. "/" is
+ * left out: "%2F" never stands for a "/" of a route path.
+ */
+const RESERVED_CHARACTERS = /[#$%&+,:;=?@]/;
+const RESERVED_ESCAPES = /%(?:2[3-6bc]|3[abdf]|40)/gi;
+
+// find-my-way reads a parameter name up to the next "(", "-", "." or "/",
+// path-to-regexp only as long as it is an identifier
+const FIND_MY_WAY_NAME_ENDS = '(-./';
+const PATH_TO_REGEXP_NAME =
+  /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
+
+/**
+ * The first parameter name of a route path (find-my-way syntax) that
+ * find-my-way reads otherwise than path-to-regexp: ":lat,:lng" is one
+ * parameter, "lat,:lng", for find-my-way, and two for path-to-regexp.
+ */
+function getMisreadParamName(path: string): string | undefined {
+  for (let i = 0; i < path.length; i++) {
+    if (path[i] !== ':') {
+      continue;
+    }
+    if (path[i + 1] === ':') {
+      // "::" is an escaped colon
+      i++;
+      continue;
+    }
+    let end = i + 1;
+    while (end < path.length && !FIND_MY_WAY_NAME_ENDS.includes(path[end])) {
+      end++;
+    }
+    const name = path.slice(i + 1, end);
+    if (!PATH_TO_REGEXP_NAME.test(name)) {
+      return name;
+    }
+    i = end - 1;
+  }
+  return undefined;
+}
+
+/**
+ * Whether the router compares some text of a path (path-to-regexp tokens)
+ * with another form of the request path than `sanitizeUrl()` returns. It
+ * decodes the reserved characters of a segment before it matches the text
+ * that follows a parameter there (the "@" of ":user-avatar@2x.png" matches
+ * "%40"), and it reaches a "%" only as "%25" ("%2525" in such a segment).
+ */
+function hasTextDecodedByRouter(
+  tokens: Token[],
+  segment = { hasParam: false },
+): boolean {
+  for (const token of tokens) {
+    if (token.type === 'group') {
+      // The segment may go on with or without the group
+      const { hasParam } = segment;
+      if (hasTextDecodedByRouter(token.tokens, segment)) {
+        return true;
+      }
+      segment.hasParam ||= hasParam;
+    } else if (token.type === 'text') {
+      const slashIndex = token.value.indexOf('/');
+      const segmentText =
+        slashIndex === -1 ? token.value : token.value.slice(0, slashIndex);
+      if (
+        token.value.includes('%') ||
+        (segment.hasParam && RESERVED_CHARACTERS.test(segmentText))
+      ) {
+        return true;
+      }
+      segment.hasParam &&= slashIndex === -1;
+    } else {
+      segment.hasParam = true;
+    }
+  }
+  return false;
+}
+
+/**
  * @publicApi
  */
 export class FastifyAdapter<
@@ -219,6 +315,7 @@ export class FastifyAdapter<
   TInstance extends FastifyInstance<TServer, TRawRequest, TRawResponse> =
     FastifyInstance<TServer, TRawRequest, TRawResponse>,
 > extends AbstractHttpAdapter<TServer, TRequest, TReply> {
+  declare protected readonly __nestApplicationType: NestFastifyApplication<TServer>;
   protected readonly logger = new Logger(FastifyAdapter.name);
   declare protected readonly instance: TInstance;
   protected _pathPrefix?: string;
@@ -255,7 +352,7 @@ export class FastifyAdapter<
   private isMultipartRequested = false;
   private pendingMiddlewares: Array<{ args: any[] }> = [];
   // The encapsulated contexts created since middie was registered (see
-  // `registerMiddie()`)
+  // `registerMiddie()`), or since the adapter was created with `skipMiddie`
   private readonly middieContexts: TInstance[] = [];
   private versioningOptions?: VersioningOptions;
   // Exceptions thrown by the extractor of custom versioning, by raw request
@@ -327,7 +424,11 @@ export class FastifyAdapter<
       // Custom Versioning Handler
       else if (this.versioningOptions?.type === VersioningType.CUSTOM) {
         try {
-          return this.versioningOptions.extractor(req);
+          const version = this.versioningOptions.extractor(req);
+          return isUndefined(version) ||
+            (Array.isArray(version) && !version.length)
+            ? VERSION_NEUTRAL // No version was supplied
+            : version;
         } catch (err) {
           // Fastify routes the request, and so calls the extractor, before
           // anything could catch the exception. It is passed to the error
@@ -396,6 +497,10 @@ export class FastifyAdapter<
 
     if ((instanceOrOptions as FastifyAdapterBaseOptions)?.skipMiddie) {
       this.isMiddieRegistered = true;
+      // The application registers middie itself, at a time the adapter does
+      // not know, so `registerMiddie()` never runs: the contexts are tracked
+      // from the start instead (see `createMiddlewareFactory()`).
+      this.trackMiddieContexts();
     }
     const multipart = (instanceOrOptions as FastifyAdapterBaseOptions)
       ?.multipart;
@@ -406,99 +511,31 @@ export class FastifyAdapter<
       this.multipartOptions = multipart === true ? {} : { ...multipart };
     }
 
+    // One hook for everything that has to run before Nest middleware, in
+    // this order: the `setOnRequestHook()` hook, the `503` while shutting
+    // down, the CORS hook, the security hook, the not-found handling of
+    // request targets middleware cannot match, and the exception of custom
+    // versioning. Fastify runs a hook per entry, so one hook costs less than
+    // six on every request, and the steps that have nothing to do stay inline.
+    // Each step stops the chain like a separate hook would: on an error, or
+    // once the reply was sent.
     this.instance.addHook('onRequest', (request, reply, done) => {
       if (this.onRequestHook) {
         this.runLifecycleHook(
           this.onRequestHook,
           request as TRequest,
           reply as TReply,
-          done,
+          (err?: Error) => {
+            if (err) {
+              done(err);
+            } else if (!reply.sent) {
+              this.runRequestSteps(request as TRequest, reply as TReply, done);
+            }
+          },
         );
       } else {
-        done();
+        this.runRequestSteps(request as TRequest, reply as TReply, done);
       }
-    });
-
-    // Fastify's own `return503OnClosing` only applies once `close()` runs,
-    // which is after the shutdown hooks. Added here rather than in
-    // `initHttpServer()` so that it runs before Nest middleware:
-    // `NestFactory.create()` calls `init()`, which registers middie, first.
-    // Answers with the same body as Fastify's own 503, so that clients get
-    // one response shape for the whole shutdown.
-    this.instance.addHook('onRequest', (request, reply, done) => {
-      if (this.return503OnClosing && this.isShuttingDown) {
-        if (request.raw.httpVersionMajor !== 2) {
-          reply.header('Connection', 'close');
-        }
-        reply.code(503).send({
-          error: 'Service Unavailable',
-          message: 'Service Unavailable',
-          statusCode: 503,
-        });
-      } else {
-        done();
-      }
-    });
-
-    // The request hook of `app.enableCors()` (see `enableCors()`). Added here
-    // for the same reason as the hook above: it must run before Nest
-    // middleware, so that a preflight is answered before them and the
-    // responses they end carry the CORS headers, as on Express. Before the
-    // security hook, so that its responses carry them too.
-    this.instance.addHook('onRequest', (request, reply, done) => {
-      if (!this.corsHook) {
-        return done();
-      }
-      this.corsHook(request as TRequest, reply as TReply, (err?: Error) => {
-        this.copyCorsHeadersToRaw(reply as TReply);
-        done(err);
-      });
-    });
-
-    // The request hook of `app.enableCsrfProtection()` and
-    // `app.useSecurityHeaders()` (see `registerSecurityHook()`). Added here
-    // for the same reason as the hook above: it must run before Nest
-    // middleware, and `NestFactory.create()` registers middie before either
-    // method can be called. After the `503` hook, as on Express.
-    this.instance.addHook('onRequest', (request, reply, done) => {
-      if (this.securityHook) {
-        done(
-          this.securityHook(request as TRequest, reply.raw) as
-            FastifyError | undefined,
-        );
-      } else {
-        done();
-      }
-    });
-
-    // Passes requests whose target middleware cannot be matched against to
-    // the not-found handler (see `isRoutableRequestTarget()`). Added here,
-    // like the hooks above, so that it runs before Nest middleware, and
-    // after the security hook, so that the `404` carries its headers, as on
-    // Express. A request the router did not match is already on its way to
-    // the not-found handler.
-    this.instance.addHook('onRequest', (request, reply, done) => {
-      if (request.is404 || this.isRoutableRequestTarget(request.raw.url)) {
-        done();
-      } else {
-        reply.callNotFound();
-      }
-    });
-
-    // Passes an exception thrown by the extractor of custom versioning while
-    // Fastify routed the request (see `versionConstraint`) to the error
-    // handler, for matched and unmatched routes alike. Added here, like the
-    // hooks above, so that it runs before Nest middleware.
-    this.instance.addHook('onRequest', (request, _reply, done) => {
-      if (!this.versionExtractorErrors.has(request.raw)) {
-        done();
-        return;
-      }
-      const err = this.versionExtractorErrors.get(request.raw);
-      this.versionExtractorErrors.delete(request.raw);
-      done(
-        (err as Error) || new fastify.errorCodes.FST_ERR_SEND_UNDEFINED_ERR(),
-      );
     });
 
     this.instance.addHook('onResponse', (request, reply, done) => {
@@ -513,6 +550,124 @@ export class FastifyAdapter<
         done();
       }
     });
+
+    this.instance.addHook('onSend', (request, reply, payload, done) =>
+      this.closeConnectionOnShutdown(request, reply, payload, done),
+    );
+  }
+
+  /**
+   * An `onSend` hook: once the application shuts down, HTTP/1 replies sent
+   * through Fastify close their connection (unless a handler set its own
+   * `Connection` header), except when return503OnClosing is to answer the
+   * requests that reuse it. A kept-alive connection would otherwise idle until
+   * `keepAliveTimeout` (72 s by default), which closing the server waits for,
+   * and the client would reuse a connection about to be closed. Fastify only
+   * closes the connections of the requests that arrive once its own `close()`
+   * runs. Also run by the replies around raw responses (see
+   * `createReplyForRawResponse()`).
+   */
+  private readonly closeConnectionOnShutdown = (
+    _request: unknown,
+    reply: { raw: unknown },
+    payload: unknown,
+    done: (err: null, payload: unknown) => void,
+  ) => {
+    if (this.isShuttingDown && !this.return503OnClosing) {
+      (reply.raw as http.ServerResponse).shouldKeepAlive = false;
+    }
+    done(null, payload);
+  };
+
+  /**
+   * The steps of the constructor's `onRequest` hook after the
+   * `setOnRequestHook()` hook. Never throws: an exception goes to `done()`,
+   * as Fastify does for a hook that throws.
+   */
+  private runRequestSteps(
+    request: TRequest,
+    reply: TReply,
+    done: (err?: Error) => void,
+  ): void {
+    // Fastify's own `return503OnClosing` only applies once `close()` runs,
+    // which is after the shutdown hooks. Answers with the same body as
+    // Fastify's own 503, so that clients get one response shape for the
+    // whole shutdown.
+    if (this.return503OnClosing && this.isShuttingDown) {
+      try {
+        if (request.raw.httpVersionMajor !== 2) {
+          reply.header('Connection', 'close');
+        }
+        reply.code(503).send({
+          error: 'Service Unavailable',
+          message: 'Service Unavailable',
+          statusCode: 503,
+        });
+      } catch (err) {
+        done(err as Error);
+      }
+      return;
+    }
+    // The request hook of `app.enableCors()` (see `enableCors()`). Before the
+    // security hook, so that its responses carry the CORS headers too, and a
+    // preflight is answered before middleware, as on Express.
+    if (this.corsHook) {
+      try {
+        this.corsHook(request, reply, (err?: Error) => {
+          this.copyCorsHeadersToRaw(reply);
+          if (err) {
+            done(err);
+          } else if (!reply.sent) {
+            this.runLateRequestSteps(request, reply, done);
+          }
+        });
+      } catch (err) {
+        done(err as Error);
+      }
+      return;
+    }
+    this.runLateRequestSteps(request, reply, done);
+  }
+
+  private runLateRequestSteps(
+    request: TRequest,
+    reply: TReply,
+    done: (err?: Error) => void,
+  ): void {
+    let error: Error | undefined;
+    try {
+      // The request hook of `app.enableCsrfProtection()` and
+      // `app.useSecurityHeaders()` (see `registerSecurityHook()`). After the
+      // `503` step, as on Express.
+      if (this.securityHook) {
+        error = this.securityHook(request, reply.raw) as
+          FastifyError | undefined;
+        if (error || reply.sent) {
+          return done(error);
+        }
+      }
+      // Passes requests whose target middleware cannot be matched against to
+      // the not-found handler (see `isRoutableRequestTarget()`), after the
+      // security hook so that the `404` carries its headers, as on Express.
+      // A request the router did not match is already on its way to the
+      // not-found handler.
+      if (!request.is404 && !this.isRoutableRequestTarget(request.raw.url)) {
+        reply.callNotFound();
+        return;
+      }
+      // Passes an exception thrown by the extractor of custom versioning while
+      // Fastify routed the request (see `versionConstraint`) to the error
+      // handler, for matched and unmatched routes alike.
+      if (this.versionExtractorErrors.has(request.raw)) {
+        const err = this.versionExtractorErrors.get(request.raw);
+        this.versionExtractorErrors.delete(request.raw);
+        error =
+          (err as Error) || new fastify.errorCodes.FST_ERR_SEND_UNDEFINED_ERR();
+      }
+    } catch (err) {
+      error = err as Error;
+    }
+    done(error);
   }
 
   private runLifecycleHook(
@@ -594,11 +749,19 @@ export class FastifyAdapter<
     callback?: () => void,
   ): void;
   public listen(
+    port: string | number,
+    hostname: string,
+    backlog: number,
+    callback?: () => void,
+  ): void;
+  public listen(
     listenOptions: string | number | NestFastifyListenOptions,
     ...args: any[]
   ): void {
     const isFirstArgTypeofFunction = typeof args[0] === 'function';
-    const callback = isFirstArgTypeofFunction ? args[0] : args[1];
+    // The callback comes last, after the host and the backlog if any
+    const lastArg = args[args.length - 1];
+    const callback = isFunction(lastArg) ? lastArg : undefined;
 
     if (typeof listenOptions === 'string' && Number.isNaN(+listenOptions)) {
       // A string that is not a number is a Unix socket path or a named pipe.
@@ -623,6 +786,9 @@ export class FastifyAdapter<
     }
     if (!isFirstArgTypeofFunction) {
       options.host = args[0];
+      if (typeof args[1] === 'number') {
+        options.backlog = args[1];
+      }
     }
     if (options.port !== undefined && !this.isValidPort(options.port)) {
       // Fastify calls `server.listen()` from its ready callback, where the
@@ -713,6 +879,11 @@ export class FastifyAdapter<
   }
 
   public all(...args: any[]) {
+    // Fastify registers the route for the methods the instance supports at
+    // this point. The ones it lacks by default are added first, rather than
+    // with the first route for them (see `injectRouteOptions()`), so that the
+    // route serves them as well, whether it is registered before or after.
+    NON_DEFAULT_HTTP_METHODS.forEach(method => this.addHttpMethod(method));
     // Routes registered by Nest ("path, handler") get the route options
     // (e.g. the version), with the same methods as "fastify.all()".
     if (args.length === 2 && isFunction(args[1])) {
@@ -730,6 +901,12 @@ export class FastifyAdapter<
   ): VersionedRoute<TRequest, TReply> {
     if (!this.versioningOptions) {
       this.versioningOptions = versioningOptions;
+      // A Fastify instance the application passed in still has Fastify's own
+      // `version` strategy (semver, read from `Accept-Version`), which no Nest
+      // versioning type matches. Use Nest's, unless a route uses Fastify's.
+      if (!this.instance.hasConstraintStrategy('version')) {
+        this.instance.addConstraintStrategy(this.versionConstraint as any);
+      }
     }
     const versionedRoute = handler as VersionedRoute<TRequest, TReply>;
     versionedRoute.version = version;
@@ -742,32 +919,41 @@ export class FastifyAdapter<
     statusCode?: number,
   ) {
     const fastifyReply: TReply = this.isNativeResponse(response)
-      ? new Reply(
-          response,
-          {
-            [kRouteContext]: {
-              preSerialization: null,
-              preValidation: [],
-              preHandler: [],
-              onSend: [],
-              onError: [],
-            },
-          },
-          {},
-        )
+      ? this.createReplyForRawResponse(response)
       : response;
 
     if (!isNil(statusCode)) {
       fastifyReply.status(statusCode);
     }
+    // Fastify drops the body of a 204, but sends the one of a 205, which must
+    // have none (RFC 9110). It gets no body or Content-Type and a zero
+    // Content-Length instead, as in the Express and Node adapters. On a 304,
+    // Node.js discards the body, but Fastify still reads the whole stream of
+    // a StreamableFile before it ends the response, so it is destroyed too.
+    if (
+      fastifyReply.statusCode === HttpStatus.RESET_CONTENT ||
+      (fastifyReply.statusCode === HttpStatus.NOT_MODIFIED &&
+        body instanceof StreamableFile)
+    ) {
+      if (body instanceof StreamableFile) {
+        const stream = body.getStream();
+        if (isFunction(stream?.destroy)) {
+          stream.destroy();
+        }
+      }
+      fastifyReply.removeHeader('Content-Type');
+      fastifyReply.removeHeader('Transfer-Encoding');
+      return fastifyReply.send();
+    }
     if (body instanceof StreamableFile) {
-      const stream = body.getStream();
+      const file = body;
+      const stream = file.getStream();
       // Once the reply was sent (e.g. by `handlerTimeout`), send() drops the
       // stream without consuming or destroying it.
       if (fastifyReply.sent && isFunction(stream?.destroy)) {
         stream.destroy();
       }
-      const streamHeaders = body.getHeaders();
+      const streamHeaders = file.getHeaders();
       if (
         fastifyReply.getHeader('Content-Type') === undefined &&
         streamHeaders.type !== undefined
@@ -780,8 +966,10 @@ export class FastifyAdapter<
       ) {
         fastifyReply.header('Content-Disposition', streamHeaders.disposition);
       }
+      // A "Transfer-Encoding" forbids a "Content-Length" (RFC 9112)
       if (
         fastifyReply.getHeader('Content-Length') === undefined &&
+        fastifyReply.getHeader('Transfer-Encoding') === undefined &&
         streamHeaders.length !== undefined
       ) {
         fastifyReply.header('Content-Length', streamHeaders.length);
@@ -798,13 +986,26 @@ export class FastifyAdapter<
       ) {
         stream.destroy();
         body = Readable.from([]);
+      } else {
+        if (fastifyReply.raw && isFunction(stream?.destroy)) {
+          // Fastify destroys the stream once the response has closed. The
+          // response of a pipelined request that waits behind others on the
+          // connection may never close, even when the connection does.
+          onResponseClose(fastifyReply.raw, () => {
+            if (!stream.readableEnded) {
+              stream.destroy();
+            }
+          });
+        }
+        if (stream?.readableObjectMode) {
+          body = this.toWritableChunks(stream, file);
+        }
       }
     }
     // Fastify passes an Error payload to the error handler instead of
-    // sending it, and the reply around a raw response (e.g. the one
-    // middleware gets) has none. An Error body sent with an error status,
-    // as for `new UnauthorizedException(err)`, gets the standard body of the
-    // status instead, without the properties of the Error.
+    // sending it. An Error body sent with an error status, as for
+    // `new UnauthorizedException(err)`, gets the standard body of the status
+    // instead, without the properties of the Error.
     if (
       body instanceof Error &&
       fastifyReply.statusCode >= HttpStatus.BAD_REQUEST
@@ -847,16 +1048,39 @@ export class FastifyAdapter<
   }
 
   public render(
-    response: TReply & { view: Function },
+    response: TRawResponse | (TReply & { view: Function }),
     view: string,
     options: any,
   ) {
-    return response && response.view(view, options);
+    if (!response) {
+      return response;
+    }
+    if (!this.isNativeResponse(response)) {
+      const reply = response as TReply & { view: Function };
+      return reply.view(view, options);
+    }
+    // The reply created for a raw response is a plain Fastify reply, without
+    // the "view" decorator @fastify/view adds to the replies of the instance,
+    // so that decorator is called on it: rendering, the Content-Type and
+    // sending the page or the error stay those of the plugin
+    const instance = this.instance as TInstance & Record<symbol, any>;
+    const fastifyReply = this.createReplyForRawResponse(response);
+    // Its renderers read the route options of the request, and a raw
+    // response has no route
+    (fastifyReply.request as { routeOptions?: object }).routeOptions = {};
+    return instance[kReply].prototype.view.call(fastifyReply, view, options);
   }
 
-  public redirect(response: TReply, statusCode: number, url: string) {
+  public redirect(
+    response: TRawResponse | TReply,
+    statusCode: number,
+    url: string,
+  ) {
+    const fastifyReply: TReply = this.isNativeResponse(response)
+      ? this.createReplyForRawResponse(response)
+      : response;
     const code = statusCode ?? HttpStatus.FOUND;
-    return response.status(code).redirect(url);
+    return fastifyReply.status(code).redirect(url);
   }
 
   public setErrorHandler(handler: Parameters<TInstance['setErrorHandler']>[0]) {
@@ -1229,7 +1453,7 @@ export class FastifyAdapter<
         }
 
         if (bodyParser) {
-          bodyParser(req, body, done);
+          this.runBodyParser(bodyParser, req, body, done);
           return;
         }
 
@@ -1238,6 +1462,48 @@ export class FastifyAdapter<
     );
 
     this.registeredContentTypes.add(this.normalizeContentType(type));
+  }
+
+  /**
+   * Runs a parser given to `useBodyParser()`, like `runLifecycleHook()` runs
+   * a hook: it completes once, a synchronous throw is passed to `done`, and so
+   * is the rejection of the promise the parser returns, which Fastify would
+   * not see (the content type parser above returns nothing). A parser that
+   * declares `done` completes through it; the value any other one resolves
+   * with is the parsed body. The promise is not returned to Fastify, which
+   * would call `done` a second time for an async parser that calls it.
+   */
+  private runBodyParser(
+    parser: FastifyBodyParser<Buffer, TServer>,
+    req: FastifyRequest<any, TServer, TRawRequest>,
+    body: Buffer,
+    done: (err: Error | null, body?: unknown) => void,
+  ): void {
+    let completed = false;
+    const doneOnce = (err: Error | null, parsed?: unknown) => {
+      if (completed) return;
+      completed = true;
+      done(err, parsed);
+    };
+    const fail = (err: Error) => {
+      if (completed) {
+        this.logger.error(err);
+        return;
+      }
+      doneOnce(err || new fastify.errorCodes.FST_ERR_SEND_UNDEFINED_ERR());
+    };
+    try {
+      const result: any = parser(req as any, body, doneOnce);
+      if (result && typeof result.then === 'function') {
+        result.then((parsed: unknown) => {
+          if (parser.length < 3) {
+            doneOnce(null, parsed);
+          }
+        }, fail);
+      }
+    } catch (err) {
+      fail(err);
+    }
   }
 
   public async createMiddlewareFactory(
@@ -1268,21 +1534,22 @@ export class FastifyAdapter<
       }
 
       try {
-        let { regexp: re } = pathToRegexp(normalizedPath);
-        re = hasEndOfStringCharacter
-          ? new RegExp(re.source + '$', re.flags)
-          : re;
+        const { matches, isMatchedByMiddie } = this.createPathMatcher(
+          normalizedPath,
+          hasEndOfStringCharacter,
+        );
 
-        // A case-insensitive router lower-cases the decoded path, where some
-        // characters only fold to ASCII ("%E2%84%AA", KELVIN SIGN, is routed
-        // as "k"). The RegExp of @fastify/middie does not fold them, so on
-        // such a router the middleware is registered for every path and the
-        // path is only matched below.
-        const { caseSensitive } = this.getRouteMatchingOptions();
-
+        // The middleware is added to the root and to the contexts created
+        // since middie was registered (see below), and @fastify/middie
+        // >= 9.3.9 also adds the one of the root to those contexts, so two
+        // copies may see the same request. Only the first one runs it.
+        const handledRequests = new WeakSet<object>();
         const createMiddleware =
           (stripsPath: boolean) =>
           (req: any, res: any, next: (err?: Error) => void) => {
+            if (handledRequests.has(req)) {
+              return next();
+            }
             const queryParamsIndex = req.originalUrl.indexOf('?');
             let pathname =
               queryParamsIndex >= 0
@@ -1292,10 +1559,7 @@ export class FastifyAdapter<
             pathname = this.sanitizeUrl(pathname);
 
             if (normalizedPath) {
-              const pathToCheck = pathname.endsWith('/')
-                ? pathname
-                : `${pathname}/`;
-              if (!re.exec(pathToCheck)) {
+              if (!matches(pathname)) {
                 return next();
               }
               if (stripsPath) {
@@ -1308,21 +1572,27 @@ export class FastifyAdapter<
                     : '/';
               }
             }
+            handledRequests.add(req);
             this.runMiddleware(callback, req, res, next);
           };
 
         // The following type assertion is valid as we use import('@fastify/middie') rather than require('@fastify/middie')
         // ref https://github.com/fastify/middie/pull/55
         this.instance.use(
-          caseSensitive ? normalizedPath : '/',
-          createMiddleware(!caseSensitive),
+          isMatchedByMiddie ? normalizedPath : '/',
+          createMiddleware(!isMatchedByMiddie),
         );
         // The contexts created since middie was registered have a copy of the
         // middleware of their parent without this one (see `registerMiddie()`).
         // It is registered there without its path, which middie would prefix
         // with the one of the context.
         for (const context of this.middieContexts) {
-          context.use(createMiddleware(true));
+          // With `skipMiddie`, a context may be older than middie. It then
+          // has no "use()" of its own and shares the middleware of the root,
+          // which must not get this one a second time.
+          if (Object.hasOwn(context, 'use')) {
+            context.use(createMiddleware(true));
+          }
         }
       } catch (e) {
         if (e instanceof TypeError) {
@@ -1331,6 +1601,51 @@ export class FastifyAdapter<
         throw e;
       }
     };
+  }
+
+  /**
+   * Matches the paths of a middleware (path-to-regexp syntax) with a request
+   * path as `sanitizeUrl()` returns it, the way the router matches the route
+   * of the same path. `isMatchedByMiddie` tells whether the RegExp of
+   * @fastify/middie, which sees the request path in another form, matches the
+   * same paths; the path must be matched with `matches()` otherwise.
+   */
+  private createPathMatcher(path: string, endsAtPath = false) {
+    // A case-insensitive router lower-cases the decoded path, where some
+    // characters only fold to ASCII ("%E2%84%AA", KELVIN SIGN, is routed as
+    // "k"). The RegExp of @fastify/middie does not fold them.
+    const { caseSensitive } = this.getRouteMatchingOptions();
+
+    // Such a router lower-cases the paths of its routes too, with
+    // "toLowerCase()", which the "i" flag of a RegExp does not follow for
+    // every letter ("\u0130" lower-cases to "i\u0307"), so the path of the
+    // middleware is lower-cased like the request path (see `sanitizeUrl()`)
+    let { regexp: re } = pathToRegexp(
+      caseSensitive ? path : path.toLowerCase(),
+    );
+    re = endsAtPath ? new RegExp(re.source + '$', re.flags) : re;
+
+    // The router matches some text in a decoded form of the request path
+    // (see `hasTextDecodedByRouter()`): such a path is also matched with the
+    // reserved characters but "/" decoded, then with "%25" folded as well.
+    // Where that decodes more than the router does, the middleware only runs
+    // for more requests.
+    const hasDecodedText = hasTextDecodedByRouter(parse(path).tokens);
+    const matchesForm = (pathname: string) =>
+      re.exec(pathname.endsWith('/') ? pathname : `${pathname}/`) !== null;
+    const matches = (pathname: string) => {
+      if (matchesForm(pathname)) {
+        return true;
+      }
+      if (!hasDecodedText) {
+        return false;
+      }
+      const decoded = pathname.replace(RESERVED_ESCAPES, decodeURIComponent);
+      return (
+        matchesForm(decoded) || matchesForm(decoded.replaceAll('%25', '%'))
+      );
+    };
+    return { matches, isMatchedByMiddie: caseSensitive && !hasDecodedText };
   }
 
   private runMiddleware(
@@ -1347,7 +1662,8 @@ export class FastifyAdapter<
     };
     try {
       // middie discards the return value, so the promise is observed here:
-      // the proxies of `RouterProxy` reject when the exception layer throws.
+      // the proxies of `RouterProxy` reject when the exception layer throws,
+      // and an async middleware passed to `use()` when it throws.
       // Its resolution is not passed to `next`, as a middleware that answers
       // the request does not call it.
       const result = middleware(req, res, nextOnce);
@@ -1378,6 +1694,10 @@ export class FastifyAdapter<
   public getRouteMatchingOptions(): {
     caseSensitive: boolean;
     ignoreTrailingSlash: boolean;
+    removesTrailingSlash: boolean;
+    maxParamLength: number;
+    useSemicolonDelimiter: boolean;
+    caseSensitiveParamSuffix: boolean;
   } {
     const initialConfig = this.instance.initialConfig as FastifyServerOptions;
     // Absent when a Fastify instance created without it is passed in
@@ -1391,10 +1711,46 @@ export class FastifyAdapter<
       ignoreTrailingSlash: !!(
         routerOptions.ignoreTrailingSlash || initialConfig.ignoreTrailingSlash
       ),
+      // find-my-way trims the slash before it looks for a route
+      removesTrailingSlash: true,
+      maxParamLength: this.getMaxParamLength(initialConfig),
+      // Read as "sanitizeUrl()" reads it
+      useSemicolonDelimiter: !!(
+        routerOptions.useSemicolonDelimiter ||
+        initialConfig.useSemicolonDelimiter
+      ),
+      // find-my-way lower-cases the static parts of a path only, and matches
+      // a parameter with the text after it in its segment as written
+      caseSensitiveParamSuffix: true,
     };
   }
 
+  /**
+   * Returns the "maxParamLength" the router uses. The one of "routerOptions"
+   * wins, but "initialConfig" fills it in with the default (100) when only
+   * the top-level option is set, so the lower one is taken then. A value of
+   * 0 means the default, as for find-my-way.
+   */
+  private getMaxParamLength(initialConfig: FastifyServerOptions): number {
+    const defaultMaxParamLength = 100;
+    const topLevel = initialConfig.maxParamLength || defaultMaxParamLength;
+    const routerOptions = initialConfig.routerOptions as
+      Partial<FastifyServerOptions> | undefined;
+    if (!routerOptions) {
+      return topLevel;
+    }
+    const fromRouterOptions =
+      routerOptions.maxParamLength || defaultMaxParamLength;
+    return fromRouterOptions === defaultMaxParamLength
+      ? Math.min(fromRouterOptions, topLevel)
+      : fromRouterOptions;
+  }
+
   public use(...args: any[]) {
+    // middie neither observes the promise a middleware returns nor catches
+    // what it throws once an earlier one called "next" asynchronously, so
+    // each middleware is run like those of `createMiddlewareFactory()`
+    args = args.map(arg => this.wrapMiddleware(arg));
     // Fastify requires @fastify/middie plugin to be registered before middleware can be used.
     // If middie is not registered yet, we queue the middleware and register it later during init.
     if (!this.isMiddieRegistered) {
@@ -1404,11 +1760,31 @@ export class FastifyAdapter<
     return (this.instance.use as any)(...args);
   }
 
+  private wrapMiddleware(arg: unknown): unknown {
+    if (Array.isArray(arg)) {
+      return arg.map(item => this.wrapMiddleware(item));
+    }
+    // A path is left as it is, and so is a function with more than three
+    // parameters: with `skipMiddie`, "use()" belongs to the plugin the
+    // application registered, which may tell error handlers by their arity
+    if (!isFunction(arg) || arg.length > 3) {
+      return arg;
+    }
+    const middleware = arg;
+    return (req: unknown, res: unknown, next: (err?: Error) => void) =>
+      this.runMiddleware(middleware, req, res, next);
+  }
+
   public mapException(error: unknown): unknown {
     // A 5xx FastifyError (e.g. FST_ERR_HANDLER_TIMEOUT) is a server fault: it
     // stays unmapped, so the built-in filter logs it, like an http-errors one.
-    if (this.isHttpFastifyError(error) && error.statusCode < 500) {
-      return new HttpException(error.message, error.statusCode);
+    if (
+      (this.isHttpFastifyError(error) || isRequestAbortedError(error)) &&
+      error.statusCode < 500
+    ) {
+      return new HttpException(error.message, error.statusCode, {
+        cause: error,
+      });
     }
     // http-errors (used by Express middleware such as body-parser) carry a
     // numeric statusCode and an expose flag. Without this case, errors like
@@ -1450,6 +1826,85 @@ export class FastifyAdapter<
     prefix = '/',
   ) {
     return this.instance.register(factory, { prefix });
+  }
+
+  /**
+   * Fastify pipes a stream into the response, whose write() throws for a chunk
+   * that is neither a string nor bytes, inside the "data" listener of pipe(),
+   * where nothing catches it. A source in object mode (e.g. "Readable.from()"
+   * over values) is checked as it is read instead, by a stream that Fastify
+   * sends in its place, and that fails on such a chunk before writing it.
+   */
+  private toWritableChunks(stream: Readable, file: StreamableFile): Readable {
+    const logger = this.logger;
+    // Passes the chunks on as they are (an empty string, too, which sends
+    // the headers early), one at a time, so that it does not read ahead of
+    // the response
+    const checked = new Transform({
+      objectMode: true,
+      highWaterMark: 1,
+      transform(chunk, _encoding, callback) {
+        if (isWritableChunk(chunk)) {
+          return callback(null, chunk);
+        }
+        // Answered like a failing file stream on the other adapters: a 400
+        // with the standard body before any data (see `mapException()`),
+        // and an aborted response after
+        const err = Object.assign(
+          new TypeError(
+            `A StreamableFile can only send string and Uint8Array chunks, received ${typeof chunk}`,
+          ),
+          { status: 400, statusCode: 400, expose: false },
+        );
+        // Called as the source emits the chunk, where nothing would catch
+        // what the logger throws
+        try {
+          file.errorLogger(err);
+        } catch (loggerError) {
+          logger.error(loggerError);
+        }
+        callback(err);
+      },
+    });
+    // pipe() neither fails the stream Fastify sends when the source fails,
+    // nor destroys the source when Fastify destroys that stream (e.g. when
+    // the client goes away)
+    finished(stream, { writable: false }, err => {
+      if (err) {
+        checked.destroy(err);
+      }
+    });
+    finished(checked, () => {
+      if (!stream.readableEnded) {
+        stream.destroy();
+      }
+    });
+    return stream.pipe(checked);
+  }
+
+  /**
+   * A reply around a raw response, e.g. the one middleware and the exception
+   * filters of its errors get. When a stream it sends fails or the client goes
+   * away, Fastify reads the request, server and logger of the reply, and runs
+   * its error handler if no data was sent yet: these are those of the instance.
+   */
+  private createReplyForRawResponse(response: TRawResponse): TReply {
+    const instance = this.instance as TInstance & Record<symbol, unknown>;
+    const request = {
+      raw: (response as { req?: unknown }).req ?? {},
+      server: instance,
+      log: instance.log,
+      [kRouteContext]: {
+        preSerialization: null,
+        preValidation: [],
+        preHandler: [],
+        onSend: [this.closeConnectionOnShutdown],
+        onError: [],
+        server: instance,
+        errorHandler: instance[kErrorHandler],
+      },
+    };
+    return new Reply(response, request, instance.log);
   }
 
   private isNativeResponse(
@@ -1519,7 +1974,29 @@ export class FastifyAdapter<
         };
       case 'application/x-www-form-urlencoded':
         return (_req, body, done) => {
-          done(null, querystringParse(body.toString()));
+          const parsedBody = querystringParse(body.toString());
+          // "fast-querystring" returns an object without a prototype, where
+          // "__proto__" is an ordinary key: copied onto another object, it
+          // would replace the prototype of that object. It is handled as in
+          // a JSON body ("onProtoPoisoning"), with the NodeAdapter's message.
+          const onProtoPoisoning =
+            this.instance.initialConfig.onProtoPoisoning || 'error';
+          if (
+            onProtoPoisoning !== 'ignore' &&
+            Object.hasOwn(parsedBody, '__proto__')
+          ) {
+            if (onProtoPoisoning === 'error') {
+              done(
+                new BadRequestException(
+                  'Object contains forbidden prototype property',
+                ),
+                undefined,
+              );
+              return;
+            }
+            delete parsedBody['__proto__'];
+          }
+          done(null, parsedBody);
         };
     }
   }
@@ -1535,6 +2012,10 @@ export class FastifyAdapter<
     // plugin registered there with an awaited `register()` gets a context
     // without the Nest middleware `app.init()` registers later, so
     // `createMiddlewareFactory()` adds it to the contexts tracked here.
+    this.trackMiddieContexts();
+  }
+
+  private trackMiddieContexts() {
     this.instance.addHook('onRegister', instance => {
       this.middieContexts.push(instance as TInstance);
     });
@@ -1577,11 +2058,8 @@ export class FastifyAdapter<
       handler: this.requireNonEmptyParams(args[0], handlerRef),
     };
 
-    if (
-      isString(routerMethodKey) &&
-      !this.instance.supportedMethods.includes(routerMethodKey)
-    ) {
-      this.instance.addHttpMethod(routerMethodKey, { hasBody: true });
+    if (isString(routerMethodKey)) {
+      this.addHttpMethod(routerMethodKey);
     }
 
     if (isVersioned || hasConstraints || hasConfig || hasSchema) {
@@ -1614,6 +2092,12 @@ export class FastifyAdapter<
     return this.instance.route(routeToInject);
   }
 
+  private addHttpMethod(method: string) {
+    if (!this.instance.supportedMethods.includes(method)) {
+      this.instance.addHttpMethod(method, { hasBody: true });
+    }
+  }
+
   /**
    * "find-my-way" matches an empty path segment for a route parameter
    * ("/users//profile" -> { id: "" }), while "path-to-regexp", which
@@ -1630,6 +2114,9 @@ export class FastifyAdapter<
     if (isString(url) && !url.includes(':')) {
       return handler;
     }
+    const matchesRequest = isString(url)
+      ? this.createRouteParamsMatcher(url)
+      : undefined;
     const routeHandler = function (
       this: unknown,
       request: TRequest,
@@ -1642,6 +2129,10 @@ export class FastifyAdapter<
           return;
         }
       }
+      if (matchesRequest && !matchesRequest(request)) {
+        reply.callNotFound();
+        return;
+      }
       return handler.call(this, request, reply);
     };
     Object.defineProperty(routeHandler, 'name', {
@@ -1649,6 +2140,63 @@ export class FastifyAdapter<
       value: handler.name,
     });
     return routeHandler as unknown as THandler;
+  }
+
+  /**
+   * For a route path whose parameters "find-my-way" does not read as
+   * path-to-regexp does, returns a function that matches the path of a
+   * request as the middleware of that path is matched (see
+   * `createMiddlewareFactory()`), which needs at least one character per
+   * parameter:
+   * - "find-my-way" keeps one value per parameter name, so for a route path
+   *   that uses a name more than once ("/projects/:id/tasks/:id"),
+   *   "request.params" only holds the last value, and an empty earlier one
+   *   cannot be seen there;
+   * - it ends a parameter name at "-", "." or "/" only, so ":lat,:lng" is a
+   *   single parameter that matches any segment ("/geo/12"), which is also
+   *   logged when the route is registered.
+   * A route path that path-to-regexp cannot read gets no such function, as
+   * `createMiddlewareFactory()` does not take that path either.
+   */
+  private createRouteParamsMatcher(
+    url: string,
+  ): ((request: TRequest) => boolean) | undefined {
+    let matches: (pathname: string) => boolean;
+    try {
+      const path = LegacyRouteConverter.tryConvert(url, { logs: false });
+      const misreadName = getMisreadParamName(url);
+      const names = new Set<string>();
+      let hasRepeatedName = false;
+      const visit = (tokens: Token[]) => {
+        for (const token of tokens) {
+          if (token.type === 'group') {
+            visit(token.tokens);
+          } else if (token.type !== 'text') {
+            hasRepeatedName ||= names.has(token.name);
+            names.add(token.name);
+          }
+        }
+      };
+      visit(parse(path).tokens);
+      if (!hasRepeatedName && misreadName === undefined) {
+        return undefined;
+      }
+      ({ matches } = this.createPathMatcher(path));
+      if (misreadName !== undefined) {
+        this.logger.warn(
+          `The router reads ":${misreadName}" in the route path "${url}" as one parameter, as a parameter name ends at "-", "." or "/" only. The route only serves the requests the path matches as written; separate its parameters with "-" or ".".`,
+        );
+      }
+    } catch {
+      return undefined;
+    }
+    return (request: TRequest) => {
+      const rawUrl = this.getRequestOriginalUrl(request.raw as TRawRequest);
+      const queryParamsIndex = rawUrl.indexOf('?');
+      const pathname =
+        queryParamsIndex >= 0 ? rawUrl.slice(0, queryParamsIndex) : rawUrl;
+      return matches(this.sanitizeUrl(pathname));
+    };
   }
 
   /**
@@ -1729,8 +2277,9 @@ export class FastifyAdapter<
 
   /**
    * Mirrors the absolute-form request target handling of "find-my-way".
-   * Returns the path of an absolute-form target ("http://host/path" -> "/path")
-   * and leaves any other request target untouched.
+   * Returns the path of an absolute-form target ("http://host/path" -> "/path",
+   * "http://host?a=b" -> "/?a=b") and leaves any other request target
+   * untouched.
    */
   private getPathFromRequestTarget(url: string): string {
     if (url.charCodeAt(0) === 47 /* '/' */) {
@@ -1750,6 +2299,15 @@ export class FastifyAdapter<
       // Malformed target: the router rejects it before any middleware runs
       return url;
     }
+    const queryStart = url.indexOf('?', authorityStart);
+    if (queryStart !== -1 && (pathStart === -1 || queryStart < pathStart)) {
+      // The query ends the authority, so a "/" in it does not start the path
+      // ("http://host?a/users" -> "/?a/users"). "find-my-way" < 9.9.0, which
+      // the router of a Fastify instance passed to the adapter may still be,
+      // routes such a target as "/users". It is left untouched, so that it
+      // is answered by the not-found handler (see `isRoutableRequestTarget()`).
+      return pathStart === -1 ? `/${url.slice(queryStart)}` : url;
+    }
     return pathStart === -1 ? '/' : url.slice(pathStart);
   }
 
@@ -1759,11 +2317,13 @@ export class FastifyAdapter<
    * middleware paths can match.
    *
    * Node.js accepts other targets too (e.g. "GET *users HTTP/1.1").
-   * "find-my-way" routes those as if their first character were the leading
-   * "/" ("*users" is served by the "/users" route), while no middleware path
-   * matches them, so the route would run without its middleware. They are
-   * answered by the not-found handler instead, as with the ExpressAdapter,
-   * whose router never matches a path that does not start with "/".
+   * "find-my-way" < 9.10.2, which the router of a Fastify instance passed to
+   * the adapter may still be, routes those as if their first character were
+   * the leading "/" ("*users" is served by the "/users" route), while no
+   * middleware path matches them, so the route would run without its
+   * middleware. They are answered by the not-found handler instead, as with
+   * the ExpressAdapter, whose router never matches a path that does not start
+   * with "/". Later versions reject them (400) before any hook runs.
    *
    * That includes the asterisk-form "OPTIONS *" (RFC 9112, section 3.2.4),
    * which asks about the server as a whole rather than about a resource:
@@ -1809,6 +2369,10 @@ export class FastifyAdapter<
   }
 }
 
+function isWritableChunk(chunk: unknown): chunk is string | Uint8Array {
+  return typeof chunk === 'string' || types.isUint8Array(chunk);
+}
+
 /**
  * Returns true when `err` is an "http-errors"-shaped error (body-parser, Express, etc.).
  * Mirrors the same check in BaseExceptionFilter.isHttpError().
@@ -1822,5 +2386,19 @@ function isHttpError(
     typeof (err as any).expose === 'boolean' &&
     typeof (err as any).statusCode === 'number' &&
     (err as any).status === (err as any).statusCode
+  );
+}
+
+/** Node.js's error for a client that disconnects mid-body. */
+function isRequestAbortedError(
+  err: unknown,
+): err is Error & { statusCode: number } {
+  return (
+    err instanceof Error &&
+    err.message === 'aborted' &&
+    'code' in err &&
+    err.code === 'ECONNRESET' &&
+    'statusCode' in err &&
+    typeof err.statusCode === 'number'
   );
 }

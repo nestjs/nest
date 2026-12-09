@@ -1,7 +1,10 @@
+import { EventEmitter, once } from 'events';
 import {
+  createReadStream,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  type ReadStream,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -11,6 +14,7 @@ import * as https from 'https';
 import type { AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { PassThrough, Readable } from 'stream';
 import {
   endWithoutBody,
   NodeRequest,
@@ -654,6 +658,8 @@ describe('NodeResponse', () => {
       mkdirSync(join(dir, 'sub'));
       writeFileSync(join(dir, 'a.txt'), text);
       writeFileSync(join(dir, '.secret'), 'secret');
+      // More than the response buffers and the file stream reads at once
+      writeFileSync(join(dir, 'large.bin'), Buffer.alloc(256 * 1024));
       const date = new Date('2026-01-01T00:00:00Z');
       utimesSync(join(dir, 'a.txt'), date, date);
     });
@@ -755,6 +761,42 @@ describe('NodeResponse', () => {
       expect((error as Error).message).toMatch(message);
     });
 
+    // They are set once the file is found, where a throw would be uncaught
+    it.each([
+      [
+        'a value outside Latin-1',
+        { 'X-Name': '报告.json' },
+        'ERR_INVALID_CHAR',
+      ],
+      ['a line break in a value', { 'X-Name': 'a\r\nb' }, 'ERR_INVALID_CHAR'],
+      ['no value', { 'X-Name': undefined }, 'ERR_HTTP_INVALID_HEADER_VALUE'],
+      ['an invalid name', { 'X Name': 'a' }, 'ERR_INVALID_HTTP_TOKEN'],
+    ])('should throw for headers with %s', async (_, headers, code) => {
+      const error = await inspect((req, res) => {
+        try {
+          res.sendFile(join(dir, 'a.txt'), { headers: headers as any });
+        } catch (err) {
+          return err;
+        }
+      });
+
+      expect(error).toBeInstanceOf(TypeError);
+      expect((error as any).code).toBe(code);
+    });
+
+    it('should set the headers as they were checked', async () => {
+      const response = await respond((req, res) => {
+        const headers: Record<string, string> = { 'X-Name': 'report.json' };
+        res.sendFile(join(dir, 'a.txt'), { headers });
+        headers['X-Name'] = '报告.json';
+        headers['X-Other'] = 'a\r\nb';
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['x-name']).toBe('report.json');
+      expect(response.headers['x-other']).toBeUndefined();
+    });
+
     it('should call the callback once the file is sent, and with the error when it is missing', async () => {
       const outcomes: unknown[] = [];
       const port = await listen((req, res) => {
@@ -773,6 +815,28 @@ describe('NodeResponse', () => {
       expect(sent.body.toString()).toBe(text);
       expect(missing.statusCode).toBe(410);
       expect(outcomes).toEqual(['sent', 404]);
+    });
+
+    it('should destroy the file stream when the connection of a pipelined request closes', async () => {
+      // A response queued behind an unread one on the same connection: it
+      // has no socket of its own, and may never be closed itself
+      const connection = Object.assign(new EventEmitter(), {
+        destroyed: false,
+      });
+      const req = new NodeRequest(connection as any);
+      req.method = 'GET';
+      req.url = '/large.bin';
+      const res = new NodeResponse(req);
+      const piped = once(res, 'pipe') as Promise<[ReadStream]>;
+
+      res.sendFile(join(dir, 'large.bin'));
+      const [file] = await piped;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(file.destroyed).toBe(false);
+      connection.emit('close');
+
+      await vi.waitFor(() => expect(file.destroyed).toBe(true));
+      expect(file.readableEnded).toBe(false);
     });
 
     it('should take the callback as the second argument', async () => {
@@ -824,6 +888,90 @@ describe('NodeResponse', () => {
       expect(errors).toHaveLength(1);
       expect(errors[0].status).toBe(404);
     });
+
+    describe('with a callback that fails once sendFile() returned', () => {
+      const handleWith = (errors: unknown[]) => {
+        (server as any)[ROUTE_ERROR_HANDLER] = (
+          err: unknown,
+          req: NodeRequest,
+          res: NodeResponse,
+        ) => {
+          errors.push(err);
+          res.statusCode = 499;
+          res.end('handled');
+        };
+      };
+
+      it.each([
+        [
+          'throws',
+          (error: unknown) => () => {
+            throw error;
+          },
+        ],
+        ['rejects with', (error: unknown) => () => Promise.reject(error)],
+      ])(
+        "should hand what the callback %s to the server's error handler",
+        async (_, callbackFor) => {
+          const thrown = new Error('from the callback');
+          const errors: unknown[] = [];
+          const port = await listen((req, res) =>
+            res.sendFile(join(dir, 'nope.txt'), callbackFor(thrown)),
+          );
+          handleWith(errors);
+
+          const response = await request(port);
+
+          expect(response.statusCode).toBe(499);
+          expect(errors).toEqual([thrown]);
+        },
+      );
+
+      it.each([undefined, null, 'route', 'router'])(
+        'should hand %s thrown by the callback over as an error',
+        async thrown => {
+          const errors: unknown[] = [];
+          const port = await listen((req, res) =>
+            res.sendFile(join(dir, 'nope.txt'), () => {
+              throw thrown;
+            }),
+          );
+          handleWith(errors);
+
+          const response = await request(port);
+
+          expect(response.statusCode).toBe(499);
+          expect(errors).toHaveLength(1);
+          expect(errors[0]).toBeInstanceOf(Error);
+        },
+      );
+
+      it('should leave what the callback throws before sendFile() returned to the caller', async () => {
+        const thrown = new Error('from the callback');
+        const errors: unknown[] = [];
+        // A dotfile is refused at once, a missing file after a fs.stat()
+        const port = await listen((req, res) =>
+          res.sendFile(join(dir, '.secret'), () => {
+            throw thrown;
+          }),
+        );
+        handleWith(errors);
+
+        await expect(request(port)).rejects.toBe(thrown);
+        expect(errors).toEqual([]);
+      });
+
+      it('should answer with 500 when there is no adapter', async () => {
+        const response = await respond((req, res) =>
+          res.sendFile(join(dir, 'nope.txt'), () => {
+            throw new Error('from the callback');
+          }),
+        );
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body.toString()).toBe('Internal Server Error');
+      });
+    });
   });
 
   describe('redirect()', () => {
@@ -870,6 +1018,7 @@ describe('NodeResponse', () => {
       ['*/*', 'text/plain'],
       ['text/plain;q=0.5, text/html', 'text/html'],
       ['text/html;q=0.5, text/plain;q=0.5', 'text/html'],
+      ['text/plain;q=0.5, text/plain;q=0.9, text/html;q=0.7', 'text/plain'],
       ['application/json, text/*;q=0.2', 'text/plain'],
     ])('should negotiate "%s" to %s', async (accept, type) => {
       const response = await respond((req, res) => res.redirect(target), {
@@ -903,6 +1052,31 @@ describe('NodeResponse', () => {
       expect(response.body).toHaveLength(0);
     });
 
+    it('should leave out the Content-Length when the Transfer-Encoding is set', async () => {
+      const response = await respond((req, res) => {
+        res.setHeader('Transfer-Encoding', 'chunked');
+        res.redirect(target);
+      });
+
+      expect(response.headers['transfer-encoding']).toBe('chunked');
+      expect(response.headers['content-length']).toBeUndefined();
+      expect(response.body.toString()).toBe(`Found. Redirecting to ${encoded}`);
+    });
+
+    it('should leave out the Content-Length of an empty body too', async () => {
+      const response = await respond(
+        (req, res) => {
+          res.setHeader('Transfer-Encoding', 'chunked');
+          res.redirect(target);
+        },
+        { headers: { accept: 'application/json' } },
+      );
+
+      expect(response.headers['transfer-encoding']).toBe('chunked');
+      expect(response.headers['content-length']).toBeUndefined();
+      expect(response.body).toHaveLength(0);
+    });
+
     it.each([
       ['Origin', 'Origin, Accept'],
       ['accept', 'accept'],
@@ -931,6 +1105,17 @@ describe('NodeResponse', () => {
   });
 
   describe('send()', () => {
+    it('should leave out the Content-Length when the Transfer-Encoding is set', async () => {
+      const response = await respond((req, res) => {
+        res.setHeader('Transfer-Encoding', 'chunked');
+        res.send('x');
+      });
+
+      expect(response.headers['transfer-encoding']).toBe('chunked');
+      expect(response.headers['content-length']).toBeUndefined();
+      expect(response.body.toString()).toBe('x');
+    });
+
     it('should send the Content-Length in answer to a HEAD request', async () => {
       const response = await respond((req, res) => res.send('héllo'), {
         method: 'HEAD',
@@ -991,6 +1176,202 @@ describe('NodeResponse', () => {
       expect([...response.body]).toEqual([0, 1, 2, 255]);
     });
 
+    describe('with a stream', () => {
+      let dir: string;
+
+      beforeEach(() => {
+        dir = mkdtempSync(join(tmpdir(), 'nest-send-stream-'));
+      });
+
+      afterEach(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+
+      it('should pipe it as binary, rather than send it as JSON', async () => {
+        const response = await respond((req, res) =>
+          res.send(Readable.from(['a,b\n', '1,2\n'])),
+        );
+
+        expect(response.statusCode).toBe(200);
+        expect(response.headers['content-type']).toBe(
+          'application/octet-stream',
+        );
+        expect(response.headers['transfer-encoding']).toBe('chunked');
+        expect(response.body.toString()).toBe('a,b\n1,2\n');
+      });
+
+      it('should keep the Content-Type set before', async () => {
+        const response = await respond((req, res) => {
+          res.setHeader('Content-Type', 'text/csv');
+          res.send(Readable.from(['a,b\n']));
+        });
+
+        expect(response.headers['content-type']).toBe('text/csv');
+        expect(response.body.toString()).toBe('a,b\n');
+      });
+
+      it('should send a file stream and close it', async () => {
+        const path = join(dir, 'a.txt');
+        writeFileSync(path, 'hello');
+        let stream!: ReadStream;
+
+        const response = await respond((req, res) => {
+          stream = createReadStream(path);
+          res.send(stream);
+        });
+
+        expect(response.body.toString()).toBe('hello');
+        if (!stream.closed) {
+          await once(stream, 'close');
+        }
+        expect(stream.closed).toBe(true);
+      });
+
+      it('should answer with a 500 when the stream fails before sending anything', async () => {
+        const response = await respond((req, res) => {
+          res.setHeader('Content-Length', '5');
+          res.send(createReadStream(join(dir, 'missing.txt')));
+        });
+
+        expect(response.statusCode).toBe(500);
+        expect(response.headers['content-type']).toBe(
+          'text/plain; charset=utf-8',
+        );
+        expect(response.body.toString()).toBe('Internal Server Error');
+      });
+
+      it('should answer with a 500 when the stream failed before send()', async () => {
+        const source = new PassThrough();
+        // Attached by the caller, so that the error doesn't crash the process
+        source.on('error', () => {});
+        const closed = new Promise(resolve => source.once('close', resolve));
+        source.destroy(new Error('open failed'));
+        await closed;
+
+        const response = await respond((req, res) => {
+          res.setHeader('Content-Length', '5');
+          res.send(source);
+        });
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body.toString()).toBe('Internal Server Error');
+      });
+
+      it('should answer with a 500 when the stream was destroyed before send()', async () => {
+        const source = new PassThrough();
+        source.write('partial');
+        source.destroy();
+        await once(source, 'close');
+
+        const response = await respond((req, res) => res.send(source));
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body.toString()).toBe('Internal Server Error');
+      });
+
+      it('should send an empty body for a stream that has already ended', async () => {
+        const source = Readable.from([]);
+        source.resume();
+        await once(source, 'end');
+
+        const response = await respond((req, res) => res.send(source));
+
+        expect(response.statusCode).toBe(200);
+        expect(response.body.toString()).toBe('');
+      });
+
+      it('should abort the response when the stream fails midway', async () => {
+        const source = new PassThrough();
+        let response!: NodeResponse;
+
+        const sending = respond((req, res) => {
+          response = res;
+          res.send(source);
+          source.write('partial');
+          setImmediate(() => source.destroy(new Error('read failed')));
+        });
+
+        await expect(sending).rejects.toThrow();
+        expect(response.destroyed).toBe(true);
+        expect(response.writableFinished).toBe(false);
+      });
+
+      it('should answer with a 500 for a chunk that is neither a string nor bytes', async () => {
+        const response = await respond((req, res) =>
+          res.send(Readable.from([{ id: 1 }])),
+        );
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body.toString()).toBe('Internal Server Error');
+      });
+
+      it('should not read the stream in answer to a HEAD request', async () => {
+        const source = new PassThrough();
+        source.write('hello');
+
+        const response = await respond((req, res) => res.send(source), {
+          method: 'HEAD',
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(response.body).toHaveLength(0);
+        if (!source.destroyed) {
+          await once(source, 'close');
+        }
+        expect(source.destroyed).toBe(true);
+      });
+
+      it('should answer a HEAD request with a 500 when the stream fails to open', async () => {
+        const response = await respond(
+          (req, res) => res.send(createReadStream(join(dir, 'missing.txt'))),
+          { method: 'HEAD' },
+        );
+
+        expect(response.statusCode).toBe(500);
+      });
+
+      it.each([204, 304])(
+        'should destroy the stream of a %i response',
+        async status => {
+          const source = new PassThrough();
+
+          const response = await respond((req, res) => {
+            res.statusCode = status;
+            res.send(source);
+          });
+
+          expect(response.statusCode).toBe(status);
+          expect(source.destroyed).toBe(true);
+        },
+      );
+
+      it('should destroy the stream when the client disconnects', async () => {
+        const source = new PassThrough();
+        const port = await listen((req, res) => {
+          res.send(source);
+          source.write('first');
+        });
+
+        await new Promise<void>(resolve => {
+          const clientRequest = http.get(
+            { host: '127.0.0.1', port, agent: false },
+            response => {
+              response.once('data', () => {
+                clientRequest.destroy();
+                resolve();
+              });
+            },
+          );
+          clientRequest.on('error', () => {});
+        });
+        if (!source.destroyed) {
+          await once(source, 'close');
+        }
+
+        expect(source.destroyed).toBe(true);
+      });
+    });
+
     it.each([
       { kind: 'a number', body: 42, text: '42' },
       { kind: 'a boolean', body: true, text: 'true' },
@@ -1007,23 +1388,80 @@ describe('NodeResponse', () => {
     );
 
     it.each([
-      { kind: 'a string', body: '<p>Hello</p>', type: 'text/html' },
+      {
+        kind: 'a string',
+        body: '<p>Hello</p>',
+        type: 'text/html',
+        sent: 'text/html; charset=utf-8',
+      },
       {
         kind: 'an object',
         body: { title: 'Oops' },
         type: 'application/problem+json',
+        sent: 'application/problem+json',
       },
-      { kind: 'a Buffer', body: Buffer.from('GIF89a'), type: 'image/gif' },
+      {
+        kind: 'a Buffer',
+        body: Buffer.from('GIF89a'),
+        type: 'image/gif',
+        sent: 'image/gif',
+      },
     ])(
       'should keep a Content-Type set earlier for $kind',
-      async ({ body, type }) => {
+      async ({ body, type, sent }) => {
         const response = await respond((req, res) =>
           res.set('Content-Type', type).send(body),
         );
 
-        expect(response.headers['content-type']).toBe(type);
+        expect(response.headers['content-type']).toBe(sent);
       },
     );
+
+    it.each([
+      ['text/html', 'text/html; charset=utf-8'],
+      ['application/json', 'application/json; charset=utf-8'],
+      ['text/plain; charset=latin1', 'text/plain; charset=latin1'],
+      ['text/html; Charset=latin1', 'text/html; Charset=latin1'],
+      ['application/vnd.api+json', 'application/vnd.api+json'],
+      ['unknown', 'unknown'],
+      ['html', 'html'],
+    ])(
+      'should send a string with the charset of a Content-Type "%s" set through setHeader()',
+      async (type, sent) => {
+        const response = await respond((req, res) => {
+          res.setHeader('Content-Type', type);
+          res.send('zażółć');
+        });
+
+        expect(response.headers['content-type']).toBe(sent);
+        expect(response.body.toString()).toBe('zażółć');
+      },
+    );
+
+    it.each(['send', 'json'] as const)(
+      'should send an object through %s() with the charset of a Content-Type set through setHeader()',
+      async method => {
+        const response = await respond((req, res) => {
+          res.setHeader('Content-Type', 'application/json');
+          res[method]({ name: 'Grüß' });
+        });
+
+        expect(response.headers['content-type']).toBe(
+          'application/json; charset=utf-8',
+        );
+        expect(response.body.toString()).toBe('{"name":"Grüß"}');
+      },
+    );
+
+    it('should send a Buffer with a Content-Type set through setHeader() as it is', async () => {
+      const response = await respond((req, res) => {
+        res.setHeader('Content-Type', 'text/html');
+        res.send(Buffer.from('<p>Hi</p>'));
+      });
+
+      expect(response.headers['content-type']).toBe('text/html');
+      expect(response.body.toString()).toBe('<p>Hi</p>');
+    });
 
     it.each([undefined, null])(
       'should end the response without a body for %s',
@@ -1038,6 +1476,17 @@ describe('NodeResponse', () => {
   });
 
   describe('json()', () => {
+    it('should leave out the Content-Length when the Transfer-Encoding is set', async () => {
+      const response = await respond((req, res) => {
+        res.setHeader('Transfer-Encoding', 'chunked');
+        res.json({});
+      });
+
+      expect(response.headers['transfer-encoding']).toBe('chunked');
+      expect(response.headers['content-length']).toBeUndefined();
+      expect(response.body.toString()).toBe('{}');
+    });
+
     it('should set no Content-Type when the body cannot be serialized', async () => {
       const contentType = await inspect((req, res) => {
         expect(() => res.json(1n)).toThrow(TypeError);
@@ -1083,6 +1532,27 @@ describe('NodeResponse', () => {
 
       expect(response.headers['content-type']).toBe('application/vnd.api+json');
       expect(response.body.toString()).toBe('{"data":[]}');
+    });
+
+    it('should send the JSON through a res.send() a middleware wrapped, as Express does', async () => {
+      const sent: unknown[] = [];
+      const response = await respond((req, res) => {
+        const send = res.send;
+        res.send = function (this: NodeResponse, body?: unknown) {
+          sent.push(body);
+          return send.call(this, `{"data":${body as string}}`);
+        };
+        res.json({ name: 'Grüß' });
+      });
+
+      expect(sent).toEqual(['{"name":"Grüß"}']);
+      expect(response.headers['content-type']).toBe(
+        'application/json; charset=utf-8',
+      );
+      expect(response.headers['content-length']).toBe(
+        String(Buffer.byteLength('{"data":{"name":"Grüß"}}')),
+      );
+      expect(response.body.toString()).toBe('{"data":{"name":"Grüß"}}');
     });
   });
 
@@ -1152,6 +1622,57 @@ describe('NodeResponse', () => {
 
       expect(values).toEqual(['3', ['1', 'two']]);
     });
+
+    it.each(['set', 'header'] as const)(
+      '%s() should add the charset to a Content-Type, as Express does',
+      async method => {
+        const response = await respond((req, res) => {
+          res[method]('Content-Type', 'text/html').end();
+        });
+
+        expect(response.headers['content-type']).toBe(
+          'text/html; charset=utf-8',
+        );
+      },
+    );
+
+    it('should add the charset to a Content-Type given in an object', async () => {
+      const response = await respond((req, res) => {
+        res.set({ 'content-type': 'application/json' }).end();
+      });
+
+      expect(response.headers['content-type']).toBe(
+        'application/json; charset=utf-8',
+      );
+    });
+
+    it.each([
+      ['text/html; charset=latin1', 'text/html; charset=latin1'],
+      ['application/vnd.api+json', 'application/vnd.api+json'],
+      ['image/png', 'image/png'],
+      ['unknown', 'unknown'],
+    ])(
+      'should leave the Content-Type "%s" as "%s"',
+      async (value, contentType) => {
+        const response = await respond((req, res) => {
+          res.set('Content-Type', value).end();
+        });
+
+        expect(response.headers['content-type']).toBe(contentType);
+      },
+    );
+
+    it('should reject an array as the Content-Type, as Express does', async () => {
+      const error = await inspect((req, res) => {
+        try {
+          res.set('Content-Type', ['text/html', 'text/plain']);
+        } catch (err) {
+          return err instanceof TypeError ? err.message : 'wrong error';
+        }
+      });
+
+      expect(error).toBe('Content-Type cannot be set to an Array');
+    });
   });
 
   describe('get()', () => {
@@ -1202,6 +1723,19 @@ describe('NodeResponse', () => {
         const response = await respond((req, res) => res.type(type).end());
 
         expect(response.headers['content-type']).toBe(type);
+      },
+    );
+
+    it.each([
+      ['text/html', 'text/html; charset=utf-8'],
+      ['application/json', 'application/json; charset=utf-8'],
+      ['text/html; charset=latin1', 'text/html; charset=latin1'],
+    ])(
+      'should add the charset to the full MIME type "%s" as Express does',
+      async (type, contentType) => {
+        const response = await respond((req, res) => res.type(type).end());
+
+        expect(response.headers['content-type']).toBe(contentType);
       },
     );
 

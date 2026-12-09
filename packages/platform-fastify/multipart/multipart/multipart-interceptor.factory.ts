@@ -19,10 +19,12 @@ import type {
   MultipartModuleOptions,
   MultipartOptions,
   MultipartStorageEngine,
+  UploadedMultipartFile,
 } from '../interfaces/index.js';
 import {
   MISSING_PLUGIN_MESSAGE,
   PLUGIN_NOT_REGISTERED_AT_STARTUP_MESSAGE,
+  UPLOAD_DISCARDED_MESSAGE,
   WRONG_ADAPTER_MESSAGE,
 } from './multipart.constants.js';
 import {
@@ -36,6 +38,7 @@ import {
 } from './multipart.parser.js';
 import { mergeMultipartOptions } from './multipart.utils.js';
 import type { FastifyAdapter } from '../../adapters/fastify-adapter.js';
+import { onResponseClose } from '../../adapters/utils/on-response-close.util.js';
 
 /**
  * Set on a request whose pipes rejected it, by the router of
@@ -55,6 +58,38 @@ function isRejectedByPipes(req: any): boolean {
     isRejectedByPipes?: (req: unknown) => boolean;
   };
   return core.isRejectedByPipes?.(req) === true;
+}
+
+/**
+ * Destroys the request if the response is sent while its body is still being
+ * received, e.g. by an interceptor bound earlier that timed out: the route
+ * handler would then never run, and nothing would remove the files stored
+ * meanwhile. `@fastify/multipart` fails the parts iterator of a destroyed
+ * request, and `processMultipart()` then removes what it stored. Returns a
+ * function that stops watching.
+ */
+function destroyWhenAnswered(req: FastifyRequest, reply: FastifyReply) {
+  const raw = req?.raw;
+  const response = reply?.raw;
+  // A stand-in for a reply (e.g. in a unit test) is not watched.
+  if (typeof response?.on !== 'function' || !raw) {
+    return () => undefined;
+  }
+  let isReceiving = true;
+  let stopWatching: () => void;
+  try {
+    stopWatching = finished(response, () => {
+      if (isReceiving && !raw.complete) {
+        raw.destroy();
+      }
+    });
+  } catch {
+    return () => undefined;
+  }
+  return () => {
+    isReceiving = false;
+    stopWatching();
+  };
 }
 
 const verifiedInstances = new WeakSet<object>();
@@ -159,23 +194,31 @@ export function createMultipartInterceptor(
     ): Promise<Observable<any>> {
       const ctx = context.switchToHttp();
       const req = ctx.getRequest<FastifyRequest>();
-      const stored = await processMultipart(
+      const stopWatching = destroyWhenAnswered(
         req,
-        spec,
-        this.options,
-        this.storage,
+        ctx.getResponse<FastifyReply>(),
       );
+      let stored: UploadedMultipartFile[];
+      try {
+        stored = await processMultipart(req, spec, this.options, this.storage);
+      } finally {
+        stopWatching();
+      }
       return next.handle().pipe(
         // When the route's pipes reject the request (e.g. `ParseFilePipe`),
         // the route handler never sees the files, and nothing else would
         // remove them. They are removed once the response has been sent, as
-        // an exception filter may still use (or remove) them.
+        // an exception filter may still use (or remove) them, or once the
+        // connection of the request has closed: the response of a pipelined
+        // request that waits behind others may never report that itself.
         catchError(err => {
-          if (isRejectedByPipes(req)) {
-            const reply = ctx.getResponse<FastifyReply>();
-            finished(reply.raw, () => {
-              removeFiles(this.storage, req, stored).catch(() => undefined);
-            });
+          if (isRejectedByPipes(req) && stored.length > 0) {
+            const response = ctx.getResponse<FastifyReply>()?.raw;
+            if (typeof response?.on === 'function') {
+              onResponseClose(response, () => {
+                removeFiles(this.storage, req, stored).catch(() => undefined);
+              });
+            }
           }
           return throwError(() => err);
         }),
@@ -212,7 +255,7 @@ export function createMultipartStreamInterceptor(
       const ctx = context.switchToHttp();
       const req = ctx.getRequest<FastifyRequest>();
       const reply = ctx.getResponse<FastifyReply>();
-      await processStream(req, fieldName, this.options);
+      const upload = await processStream(req, fieldName, this.options);
       // Whatever the handler leaves unread is discarded before the response
       // is sent, as multer does: responding while the client is still
       // uploading makes Node.js close the connection under it (EPIPE /
@@ -221,9 +264,31 @@ export function createMultipartStreamInterceptor(
       // response is the exception, as it may be the upload itself, which
       // only drains while the response is sent; what it leaves unread is
       // discarded once the response is out.
-      reply.raw.once('close', () => void drainRequest(req.raw));
+      //
+      // Discarding detaches the parser from the request, so the stream the
+      // handler was given would neither end nor fail any more: it is failed
+      // for whoever still reads it, e.g. a handler that a timeout bound
+      // earlier answered for, which would otherwise wait for good with the
+      // file it writes still open. A request that was read to its end or
+      // destroyed is left to the parser, which ends or fails the stream
+      // itself, with the actual reason.
+      const discardUpload = () => {
+        const isDiscarding = !req.raw.readableEnded && !req.raw.destroyed;
+        if (upload && !upload.readableEnded && isDiscarding) {
+          upload.destroy(new Error(UPLOAD_DISCARDED_MESSAGE));
+        }
+        return drainRequest(req.raw);
+      };
+      const response = reply?.raw;
+      if (response?.writableFinished || response?.destroyed) {
+        // Answered while the body was being parsed (e.g. by Fastify's
+        // `handlerTimeout`): 'close' may have been emitted already.
+        void discardUpload();
+      } else if (typeof response?.on === 'function') {
+        onResponseClose(response, () => void discardUpload());
+      }
       const drainBefore = <T>(result: T) =>
-        from(drainRequest(req.raw).then(() => result));
+        from(discardUpload().then(() => result));
       return next.handle().pipe(
         concatMap(result =>
           result instanceof StreamableFile ? [result] : drainBefore(result),

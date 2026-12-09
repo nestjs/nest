@@ -3,6 +3,8 @@ import request from 'supertest';
 import { adapters, createApp } from '../src/adapters.js';
 import {
   RootCatchAllModule,
+  RootOptionalGroupModule,
+  RouterModuleOptionalGroupModule,
   WildcardsModule,
 } from '../src/wildcards/wildcards.module.js';
 
@@ -114,6 +116,41 @@ describe.each(adapters('express', 'node'))(
         expect((await get('/api')).status).toBe(404);
         expect((await get('/api/')).text).toBe('catch-all');
         expect((await get('/api/x')).text).toBe('catch-all');
+      });
+    });
+
+    describe('an optional group at the root, with middleware applied to its controller', () => {
+      beforeEach(async () => {
+        app = await createApp(name, RootOptionalGroupModule);
+      });
+
+      it('should match "/" and one segment, but not "//", which its middleware does not match', async () => {
+        const root = await get('/');
+        const withLocale = await get('/en/');
+        const doubleSlash = await get('//');
+
+        expect(root.body).toEqual({ locale: null });
+        expect(root.headers['x-middleware']).toBe('ran');
+        expect(withLocale.body).toEqual({ locale: 'en' });
+        expect(withLocale.headers['x-middleware']).toBe('ran');
+        expect(doubleSlash.status).toBe(404);
+      });
+    });
+
+    describe('an optional group as the path of a RouterModule route', () => {
+      beforeEach(async () => {
+        app = await createApp(name, RouterModuleOptionalGroupModule);
+      });
+
+      it('should match the routes of the module with and without the group', async () => {
+        expect((await get('/cats')).body).toEqual({ lang: null });
+        expect((await get('/en/cats')).body).toEqual({ lang: 'en' });
+        expect((await get('//cats')).status).toBe(404);
+      });
+
+      it('should match the routes of a child module with and without the group', async () => {
+        expect((await get('/v1/dogs')).body).toEqual({ lang: null });
+        expect((await get('/v1/en/dogs')).body).toEqual({ lang: 'en' });
       });
     });
   },

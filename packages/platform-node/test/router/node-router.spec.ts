@@ -69,6 +69,21 @@ describe('NodeRouter', () => {
     expect(received![1]).toBeInstanceOf(NodeResponse);
   });
 
+  it('should link each request to its response, as Express does', () => {
+    router.use(() => undefined);
+
+    const { req, res } = dispatch('GET', '/');
+    expect(req.res).toBe(res);
+
+    const plainReq = Object.assign(Object.create(null), {
+      method: 'GET',
+      url: '/',
+    });
+    const plainRes = Object.create(null);
+    router(plainReq, plainRes);
+    expect(plainReq.res).toBe(plainRes);
+  });
+
   describe('stack order', () => {
     it('should run middleware and routes in registration order', () => {
       const calls: string[] = [];
@@ -120,6 +135,19 @@ describe('NodeRouter', () => {
       expect(calls).toEqual(['first', 'second']);
     });
 
+    it('should give each handler the params of its own route', () => {
+      const seen: Record<string, string>[] = [];
+      router.get('/a/:id', (req: any, _res: unknown, next: Next) => {
+        seen.push({ ...req.params });
+        next();
+      });
+      router.get('/a/:other', (req: any) => seen.push({ ...req.params }));
+
+      dispatch('GET', '/a/5');
+
+      expect(seen).toEqual([{ id: '5' }, { other: '5' }]);
+    });
+
     it('should call `done` instead of the final handler when given', () => {
       const done = vi.fn();
       const req = createRequest('GET', '/missing');
@@ -132,6 +160,35 @@ describe('NodeRouter', () => {
   });
 
   describe('routes', () => {
+    it('should set the route being run on the request, as Express does', () => {
+      const seen: unknown[] = [];
+      router.use((req: NodeRequest, _res: unknown, next: Next) => {
+        seen.push(req.route);
+        next();
+      });
+      router.get(
+        '/users/:id',
+        (req: NodeRequest, _res: unknown, next: Next) => {
+          seen.push(req.route);
+          next();
+        },
+      );
+      router.all('/users/:userId', (req: NodeRequest) => {
+        seen.push(req.route);
+      });
+
+      dispatch('GET', '/users/42');
+
+      expect(seen).toEqual([
+        undefined,
+        { path: '/users/:id', methods: { get: true } },
+        expect.objectContaining({
+          path: '/users/:userId',
+          methods: expect.objectContaining({ get: true, delete: true }),
+        }),
+      ]);
+    });
+
     it('should set the route parameters on the request', () => {
       let params: unknown;
       router.get('/users/:id', (req: NodeRequest) => {
@@ -231,6 +288,91 @@ describe('NodeRouter', () => {
     });
   });
 
+  describe("next('router')", () => {
+    it('should leave the router, as Express does', () => {
+      const calls: string[] = [];
+      router.use((req: NodeRequest, _res: unknown, next: Next) => {
+        calls.push('check');
+        next(req.headers['x-auth'] ? undefined : 'router');
+      });
+      router.get('/admin', () => calls.push('route'));
+      router.use((_req: unknown, _res: unknown, next: Next) => {
+        calls.push('after');
+        next();
+      });
+      router.use((_err: unknown, _req: unknown, _res: unknown, next: Next) => {
+        calls.push('error handler');
+        next();
+      });
+
+      dispatch('GET', '/admin');
+
+      expect(calls).toEqual(['check']);
+      expect(finalHandler).toHaveBeenCalledOnce();
+      expect(finalHandler.mock.calls[0][0]).toBeUndefined();
+    });
+
+    it('should leave the router from a route-bound middleware', () => {
+      const route = vi.fn();
+      router.useExact('GET', '/admin/:id', (_req, _res, next: Next) =>
+        next('router'),
+      );
+      router.get('/admin/:id', route);
+      router.get('/{*any}', route);
+
+      dispatch('GET', '/admin/1');
+
+      expect(route).not.toHaveBeenCalled();
+      expect(finalHandler).toHaveBeenCalledOnce();
+      expect(finalHandler.mock.calls[0][0]).toBeUndefined();
+    });
+
+    it('should leave the router from a route handler, skipping the other routes of the path', () => {
+      const calls: string[] = [];
+      router.get('/admin', (_req: unknown, _res: unknown, next: Next) => {
+        calls.push('first');
+        next('router');
+      });
+      router.get('/admin', () => calls.push('same path'));
+      router.get('/:any', () => calls.push('other route'));
+      router.use(() => calls.push('after'));
+
+      dispatch('GET', '/admin');
+
+      expect(calls).toEqual(['first']);
+      expect(finalHandler).toHaveBeenCalledOnce();
+      expect(finalHandler.mock.calls[0][0]).toBeUndefined();
+    });
+
+    it('should hand the request back to the parent of a mounted router, with its URL restored', () => {
+      const calls: string[] = [];
+      const admin = new NodeRouter(finalHandler);
+      admin.use('/users', (_req: unknown, _res: unknown, next: Next) =>
+        next('router'),
+      );
+      admin.get('/users/:id', () => calls.push('route'));
+      router.use('/admin', admin);
+      router.use((req: NodeRequest) => {
+        calls.push(`parent "${req.baseUrl}" ${req.url}`);
+      });
+
+      dispatch('GET', '/admin/users/42?page=1');
+
+      expect(calls).toEqual(['parent "" /admin/users/42?page=1']);
+      expect(finalHandler).not.toHaveBeenCalled();
+    });
+
+    it("should still go on with the next layer on next('route')", () => {
+      const route = vi.fn();
+      router.use((_req: unknown, _res: unknown, next: Next) => next('route'));
+      router.get('/users', route);
+
+      dispatch('GET', '/users');
+
+      expect(route).toHaveBeenCalledOnce();
+    });
+  });
+
   describe('use() mounts', () => {
     it('should strip the mount path from the URL while the middleware runs', () => {
       let seen: Record<string, string> | undefined;
@@ -264,6 +406,19 @@ describe('NodeRouter', () => {
       dispatch('GET', '/static');
 
       expect(url).toBe('/');
+    });
+
+    it('should keep the query of an absolute-form target without a path', () => {
+      const urls: string[] = [];
+      router.use('/{*path}', (req: NodeRequest, _res: unknown, next: Next) => {
+        urls.push(req.url!);
+        next();
+      });
+
+      dispatch('GET', 'http://example.com?a=/users');
+      dispatch('GET', 'http://example.com?a=b');
+
+      expect(urls).toEqual(['/?a=/users', '/?a=b']);
     });
 
     it('should match the mount path segment by segment', () => {
@@ -446,6 +601,82 @@ describe('NodeRouter', () => {
   });
 
   describe('useExact()', () => {
+    // find-my-way decodes the reserved characters of a segment before it
+    // matches the text that follows a parameter there, and it reaches a "%"
+    // of a route only as "%25"
+    describe('with a reserved character in the text of the path', () => {
+      it.each([
+        ['/avatars/:user-avatar@2x.png', '/avatars/alice-avatar@2x.png'],
+        ['/avatars/:user-avatar@2x.png', '/avatars/alice-avatar%402x.png'],
+        ['/skus/:sku-color=:color', '/skus/42-color%3Dred'],
+        ['/discounts/100%', '/discounts/100%25'],
+        ['/discounts/:id-100%', '/discounts/5-100%2525'],
+        ['/a%b/:id', '/a%25b/1'],
+      ])(
+        'should run the middleware of "%s" for "%s", which its route serves',
+        (path, url) => {
+          const calls: string[] = [];
+          router.useExact(
+            'GET',
+            path,
+            (_req: unknown, _res: unknown, next: Next) => {
+              calls.push('guard');
+              next();
+            },
+          );
+          router.get(path, () => calls.push('route'));
+
+          dispatch('GET', url);
+
+          expect(calls).toEqual(['guard', 'route']);
+        },
+      );
+
+      it.each([
+        [
+          '/avatars/:user-avatar@2x.png',
+          '/avatars/:user',
+          '/avatars/alice-avatar%403x.png',
+        ],
+        // The text of a segment without a parameter is compared as it is
+        ['/users/@me', '/users/:id', '/users/%40me'],
+      ])(
+        'should not run the middleware of "%s" for the route "%s"',
+        (path, routePath, url) => {
+          const calls: string[] = [];
+          router.useExact(
+            'GET',
+            path,
+            (_req: unknown, _res: unknown, next: Next) => {
+              calls.push('guard');
+              next();
+            },
+          );
+          router.get(path, () => calls.push('guarded route'));
+          router.get(routePath, () => calls.push('route'));
+
+          dispatch('GET', url);
+
+          expect(calls).toEqual(['route']);
+        },
+      );
+
+      it('should match a mount path in those forms too, and strip it from the URL', () => {
+        let seen: string | undefined;
+        router.use(
+          '/v/:name@:tag',
+          (req: NodeRequest, _res: unknown, next: Next) => {
+            seen = `${req.baseUrl} ${req.url}`;
+            next();
+          },
+        );
+
+        dispatch('GET', '/v/nest%4012/files?x=1');
+
+        expect(seen).toBe('/v/nest%4012 /files?x=1');
+      });
+    });
+
     it('should only run for requests whose whole path matches', () => {
       const middleware = vi.fn((_req: unknown, _res: unknown, next: Next) =>
         next(),
@@ -518,6 +749,27 @@ describe('NodeRouter', () => {
       expect(route).not.toHaveBeenCalled();
       expect(finalHandler).toHaveBeenCalledTimes(1);
     });
+
+    it.each(['{/:locale}', '{/admin}'])(
+      'should not match "//" with the route %s, as its middleware does not',
+      path => {
+        const guard = vi.fn((_req: unknown, _res: unknown, next: Next) =>
+          next(),
+        );
+        const route = vi.fn();
+        router.useExact(undefined, path, guard);
+        router.get(path, route);
+
+        dispatch('GET', '/');
+        expect(guard).toHaveBeenCalledOnce();
+        expect(route).toHaveBeenCalledOnce();
+
+        dispatch('GET', '//');
+        expect(guard).toHaveBeenCalledOnce();
+        expect(route).toHaveBeenCalledOnce();
+        expect(finalHandler).toHaveBeenCalledOnce();
+      },
+    );
   });
 
   describe('path prefixes', () => {
@@ -691,6 +943,20 @@ describe('NodeRouter', () => {
       expect(route).not.toHaveBeenCalled();
       expect(finalHandler.mock.calls[0][0]).toBeInstanceOf(URIError);
       expect(finalHandler.mock.calls[1][0]).toBeInstanceOf(URIError);
+      // The client's error, as the Express router marks it
+      expect(finalHandler.mock.calls[0][0].status).toBe(400);
+      expect(finalHandler.mock.calls[1][0].status).toBe(400);
+    });
+
+    it('should not mark the URIError a middleware throws as the one of a malformed URL', () => {
+      router.use(() => {
+        decodeURIComponent('%');
+      });
+
+      dispatch('GET', '/');
+
+      expect(finalHandler.mock.calls[0][0]).toBeInstanceOf(URIError);
+      expect(finalHandler.mock.calls[0][0].status).toBeUndefined();
     });
 
     it('should report a request target it cannot route to onRejectedTarget, before the error handlers', () => {

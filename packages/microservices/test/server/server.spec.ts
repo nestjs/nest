@@ -32,6 +32,34 @@ describe('Server', () => {
     vi.restoreAllMocks();
   });
 
+  describe('getOptionsProp', () => {
+    it('should return the value of the prop', () => {
+      expect(server.getOptionsProp({ host: 'localhost' } as any, 'host')).toBe(
+        'localhost',
+      );
+    });
+
+    it('should return defaultValue when prop does not exist', () => {
+      expect(server.getOptionsProp({} as any, 'host', 'default-host')).toBe(
+        'default-host',
+      );
+    });
+
+    it('should return defaultValue when prop is set to undefined', () => {
+      expect(
+        server.getOptionsProp({ host: undefined } as any, 'host', 'default'),
+      ).toBe('default');
+    });
+
+    it('should return a falsy value other than undefined', () => {
+      for (const value of [null, 0, '', false]) {
+        expect(
+          server.getOptionsProp({ host: value } as any, 'host', 'default'),
+        ).toBe(value);
+      }
+    });
+  });
+
   describe('addHandler', () => {
     it(`should add handler`, () => {
       const handlerRoute = 'hello';
@@ -165,6 +193,48 @@ describe('Server', () => {
           patterns,
         );
       });
+    });
+  });
+
+  describe('getPatternAsString', () => {
+    it('should return the json text of a pattern within the limits', () => {
+      expect(untypedServer.getPatternAsString({ cmd: 'sum' })).toBe(
+        '{"cmd":"sum"}',
+      );
+      expect(untypedServer.getPatternAsString('sum')).toBe('sum');
+    });
+    it('should return the route of a pattern over the limits without serializing it', () => {
+      const wideArray = Array(100_000).fill({});
+      const stringify = vi.spyOn(JSON, 'stringify');
+
+      expect(untypedServer.getPatternAsString(wideArray)).toBe(
+        '[TOO_MANY_KEYS]',
+      );
+      expect(
+        untypedServer.getPatternAsString({ cmd: '\\"'.repeat(10_000) }),
+      ).toBe('{"cmd":[VALUE_TOO_LONG]}');
+      expect(stringify).not.toHaveBeenCalled();
+    });
+    it('should find the handler of a pattern within the limits', () => {
+      const handler = vi.fn();
+      untypedServer.messageHandlers = new Map([['{"a":1,"b":2}', handler]]);
+
+      expect(
+        server.getHandlerByPattern(
+          untypedServer.getPatternAsString({ b: 2, a: 1 }),
+        ),
+      ).toBe(handler);
+    });
+  });
+
+  describe('getRouteFromPattern with a long json text', () => {
+    it('should not parse it', () => {
+      const text = JSON.stringify(Array(600_000).fill(0));
+      expect(text.length).toBeGreaterThan(1024 * 1024);
+      const parse = vi.spyOn(JSON, 'parse');
+
+      expect(untypedServer.getRouteFromPattern(text)).toBe(text);
+      expect(parse).not.toHaveBeenCalled();
     });
   });
 
@@ -486,6 +556,54 @@ describe('Server', () => {
     });
   });
 
+  describe('getHandlerByPattern (string patterns that read as json)', () => {
+    let realServer: TestServer;
+
+    beforeEach(() => {
+      realServer = new TestServer();
+    });
+
+    it.each(['1.0', '1e3', 'true', 'false', 'null', '[1]'])(
+      'should find the handler registered under the string "%s"',
+      jsonLike => {
+        const handler = async () => {};
+        realServer.addHandler(jsonLike, handler);
+
+        expect(realServer.getHandlerByPattern(jsonLike)).toBe(handler);
+      },
+    );
+
+    it('should still find an object pattern sent as json text', () => {
+      const handler = async () => {};
+      realServer.addHandler({ b: 2, a: 1 }, handler);
+
+      expect(realServer.getHandlerByPattern('{"a":1,"b":2}')).toBe(handler);
+      expect(realServer.getHandlerByPattern('{"b":2,"a":1}')).toBe(handler);
+    });
+
+    it('should prefer the handler of the exact string over the parsed one', () => {
+      const parsedHandler = async () => {};
+      const exactHandler = async () => {};
+      realServer.addHandler('x', parsedHandler);
+      realServer.addHandler('"x"', exactHandler);
+
+      expect(realServer.getHandlerByPattern('"x"')).toBe(exactHandler);
+    });
+
+    it('should still find the handler of a number pattern', () => {
+      const handler = async () => {};
+      realServer.addHandler(1, handler);
+
+      expect(realServer.getHandlerByPattern('1')).toBe(handler);
+    });
+
+    it('should return null when no handler matches', () => {
+      realServer.addHandler('1.0', async () => {});
+
+      expect(realServer.getHandlerByPattern('2.0')).toBeNull();
+    });
+  });
+
   describe('handleEvent', () => {
     const context = new BaseRpcContext([]);
     const eventPattern = 'test_event';
@@ -743,6 +861,245 @@ describe('Server', () => {
       untypedServer.warnIfEventHandlerReplies(async () => null, 'user.get');
 
       expect(warnSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('waitForHandlersInFlight', () => {
+    const context = new BaseRpcContext([]);
+    const eventPattern = 'test_event';
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    let server: TestServer;
+    let untypedServer: any;
+
+    beforeEach(() => {
+      // The count lives in the instance
+      server = new TestServer();
+      untypedServer = server as any;
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function handleEventWith(handler: () => unknown) {
+      untypedServer.messageHandlers = new Map([
+        [eventPattern, Object.assign(handler, { isEventHandler: true })],
+      ]);
+      return server.handleEvent(
+        eventPattern,
+        { pattern: eventPattern, data: null },
+        context,
+      );
+    }
+
+    function waitAndTrack(gracePeriod?: number) {
+      const state = { isOver: false };
+      const wait = untypedServer
+        .waitForHandlersInFlight(gracePeriod)
+        .then(() => (state.isOver = true));
+      return { state, wait };
+    }
+
+    it('should resolve at once when nothing is being handled', async () => {
+      await expect(
+        untypedServer.waitForHandlersInFlight(60_000),
+      ).resolves.toBeUndefined();
+    });
+
+    it('should wait for an event handler that is still running', async () => {
+      let finish!: () => void;
+      void handleEventWith(() => new Promise<void>(res => (finish = res)));
+      const { state, wait } = waitAndTrack();
+
+      await flush();
+      expect(state.isOver).toBe(false);
+
+      finish();
+      await wait;
+      expect(state.isOver).toBe(true);
+    });
+
+    it('should wait for the stream an event handler returned', async () => {
+      const stream$ = new Subject<string>();
+      await handleEventWith(async () => stream$);
+      const { state, wait } = waitAndTrack();
+
+      stream$.next('value');
+      await flush();
+      expect(state.isOver).toBe(false);
+
+      stream$.complete();
+      await wait;
+      expect(state.isOver).toBe(true);
+    });
+
+    it('should wait until the last reply of a request has been published', async () => {
+      const endHook = vi.fn();
+      untypedServer.onProcessingEndHook = endHook;
+      let publish!: () => void;
+      const respond = vi.fn(() => new Promise<void>(res => (publish = res)));
+
+      await untypedServer.handleRequest(
+        context,
+        async () => of('reply'),
+        respond,
+      );
+      const { state, wait } = waitAndTrack();
+      await flush();
+
+      // The handler is done, its reply is not out yet
+      expect(endHook).toHaveBeenCalledOnce();
+      expect(respond).toHaveBeenCalledExactlyOnceWith({
+        response: 'reply',
+        isDisposed: true,
+      });
+      expect(state.isOver).toBe(false);
+
+      publish();
+      await wait;
+      expect(state.isOver).toBe(true);
+    });
+
+    it('should stop counting a request whose reply cannot be published', async () => {
+      vi.spyOn(untypedServer.logger, 'error').mockImplementation(() => {});
+      const respond = vi.fn().mockRejectedValue(new Error('closed'));
+
+      await untypedServer.handleRequest(
+        context,
+        async () => of('reply'),
+        respond,
+      );
+
+      await expect(
+        untypedServer.waitForHandlersInFlight(60_000),
+      ).resolves.toBeUndefined();
+      // The reply, then the error that takes its place
+      expect(respond).toHaveBeenCalledTimes(2);
+    });
+
+    it('should stop counting an event handler that throws', async () => {
+      await expect(
+        handleEventWith(async () => {
+          throw new Error('failed');
+        }),
+      ).rejects.toThrow('failed');
+
+      await expect(
+        untypedServer.waitForHandlersInFlight(60_000),
+      ).resolves.toBeUndefined();
+    });
+
+    it('should wait for every handler in flight', async () => {
+      let finishFirst!: () => void;
+      let finishSecond!: () => void;
+      void handleEventWith(() => new Promise<void>(res => (finishFirst = res)));
+      void handleEventWith(
+        () => new Promise<void>(res => (finishSecond = res)),
+      );
+      const { state, wait } = waitAndTrack();
+
+      finishFirst();
+      await flush();
+      expect(state.isOver).toBe(false);
+
+      finishSecond();
+      await wait;
+      expect(state.isOver).toBe(true);
+    });
+
+    it('should stop waiting after the grace period', async () => {
+      vi.useFakeTimers();
+      void handleEventWith(() => new Promise<void>(() => {}));
+      const { state } = waitAndTrack(5000);
+
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(state.isOver).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.isOver).toBe(true);
+    });
+
+    it.each([
+      ['no period is given', undefined],
+      ['the period is not a number', Number(undefined)],
+    ])('should wait for 10 seconds when %s', async (_case, gracePeriod) => {
+      vi.useFakeTimers();
+      void handleEventWith(() => new Promise<void>(() => {}));
+      const { state } = waitAndTrack(gracePeriod);
+
+      await vi.advanceTimersByTimeAsync(9999);
+      expect(state.isOver).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.isOver).toBe(true);
+    });
+
+    it('should keep waiting when the grace period is longer than a timer supports', async () => {
+      vi.useFakeTimers();
+      let finish!: () => void;
+      void handleEventWith(() => new Promise<void>(res => (finish = res)));
+      const { state, wait } = waitAndTrack(Infinity);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(state.isOver).toBe(false);
+
+      finish();
+      await wait;
+      expect(state.isOver).toBe(true);
+    });
+
+    it('should take the whole grace period for an event handler whose stream stays open', async () => {
+      vi.useFakeTimers();
+      const stream$ = new Subject<string>();
+      await handleEventWith(async () => stream$);
+      const { state } = waitAndTrack(5000);
+
+      stream$.next('value');
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(state.isOver).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.isOver).toBe(true);
+    });
+
+    it('should take the whole grace period for a request whose response stream stays open', async () => {
+      vi.useFakeTimers();
+      const response$ = new Subject<string>();
+      const respond = vi.fn();
+      await untypedServer.handleRequest(
+        context,
+        async () => response$,
+        respond,
+      );
+      const { state } = waitAndTrack(5000);
+
+      response$.next('first');
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(respond).toHaveBeenCalledExactlyOnceWith({ response: 'first' });
+      expect(state.isOver).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.isOver).toBe(true);
+    });
+  });
+
+  describe('normalizeGracePeriod', () => {
+    it.each([
+      [undefined, 10000],
+      [null, 10000],
+      [NaN, 10000],
+      ['10s', 10000],
+      [{}, 10000],
+      [5000, 5000],
+      ['5000', 5000],
+      [0, 0],
+      ['', 0],
+      [[], 0],
+      [-1, -1],
+      [true, 1],
+      [Infinity, 2 ** 31 - 1],
+    ])('should read %o as %o', (gracePeriod, expected) => {
+      expect(untypedServer.normalizeGracePeriod(gracePeriod)).toBe(expected);
     });
   });
 

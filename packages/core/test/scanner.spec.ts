@@ -1,7 +1,8 @@
-import { Catch, Injectable } from '@nestjs/common';
+import { Catch, Injectable, Logger } from '@nestjs/common';
 import { GUARDS_METADATA } from '../../common/constants.js';
 import { Controller } from '../../common/decorators/core/controller.decorator.js';
 import { UseGuards } from '../../common/decorators/core/use-guards.decorator.js';
+import { Param } from '../../common/decorators/http/route-params.decorator.js';
 import { Module } from '../../common/decorators/modules/module.decorator.js';
 import { Scope } from '../../common/interfaces/index.js';
 import { ApplicationConfig } from '../application-config.js';
@@ -15,6 +16,7 @@ import { InvalidClassModuleException } from '../errors/exceptions/invalid-class-
 import { InvalidModuleException } from '../errors/exceptions/invalid-module.exception.js';
 import { RequestScopedGlobalEnhancerException } from '../errors/exceptions/request-scoped-global-enhancer.exception.js';
 import { UndefinedModuleException } from '../errors/exceptions/undefined-module.exception.js';
+import { InvalidEnhancerException } from '../errors/exceptions/invalid-enhancer.exception.js';
 import { UninstantiatedGlobalEnhancerException } from '../errors/exceptions/uninstantiated-global-enhancer.exception.js';
 import { NestContainer } from '../injector/container.js';
 import { InstanceWrapper } from '../injector/instance-wrapper.js';
@@ -314,6 +316,74 @@ describe('DependenciesScanner', () => {
       expect(
         moduleRef.providers.get('GUARDED')!.getEnhancersMetadata(),
       ).toEqual([enhancerWrapper]);
+    });
+  });
+
+  describe('reflectParamInjectables', () => {
+    class ParamPipe {
+      transform(value: unknown) {
+        return value;
+      }
+    }
+    class OwnPipe extends ParamPipe {}
+
+    class Routes {
+      public findOne(@Param('id', ParamPipe) id: unknown) {}
+    }
+    // What the TypeScript handbook's `applyMixins()` does
+    const applyRoutes = (host: Function) =>
+      Object.defineProperties(
+        host.prototype,
+        Object.getOwnPropertyDescriptors(Routes.prototype),
+      );
+
+    const getInjectables = async (controller: Function) => {
+      @Module({ controllers: [controller] })
+      class HostModule {}
+
+      await scanner.scan(HostModule);
+      return [...container.getModules().values()].find(
+        ({ metatype }) => metatype === HostModule,
+      )!.injectables;
+    };
+
+    it('should register the pipes of the parameters of an inherited handler', async () => {
+      @Controller()
+      class InheritedController extends Routes {}
+
+      const injectables = await getInjectables(InheritedController);
+      expect(injectables.get(ParamPipe)).toBeInstanceOf(InstanceWrapper);
+    });
+
+    it('should register the pipes of the parameters of handlers copied by a mixin helper and of the own ones', async () => {
+      @Controller()
+      class MixedInController {
+        public own(@Param('id', OwnPipe) id: unknown) {}
+      }
+      applyRoutes(MixedInController);
+
+      const injectables = await getInjectables(MixedInController);
+      expect(injectables.get(ParamPipe)).toBeInstanceOf(InstanceWrapper);
+      expect(injectables.get(OwnPipe)).toBeInstanceOf(InstanceWrapper);
+    });
+
+    it('should register the pipes of the parameters when a class decorator returned a proxy', async () => {
+      const Proxied = (): ClassDecorator => (target: any) => {
+        const proxy = new Proxy(target, {});
+        Reflect.getMetadataKeys(target).forEach(key =>
+          Reflect.defineMetadata(key, Reflect.getMetadata(key, target), proxy),
+        );
+        return proxy;
+      };
+
+      @Proxied()
+      @Controller()
+      class ProxiedController {
+        public findOne(@Param('id', OwnPipe) id: unknown) {}
+      }
+
+      const injectables = await getInjectables(ProxiedController);
+      expect(injectables.get(OwnPipe)).toBeInstanceOf(InstanceWrapper);
     });
   });
 
@@ -624,7 +694,7 @@ describe('DependenciesScanner', () => {
       };
       untypedScanner.applicationProvidersApplyMap = [provider];
 
-      const expectedInstance = {};
+      const expectedInstance = { canActivate: () => true };
       const instanceWrapper = {
         instance: expectedInstance,
         isDependencyTreeStatic: () => true,
@@ -743,6 +813,79 @@ describe('DependenciesScanner', () => {
 
         expect(() => scanner.applyApplicationProviders()).not.toThrow();
         expect(applySpy).toHaveBeenCalledWith(null);
+      });
+    });
+    describe('when a static provider does not give an enhancer', () => {
+      const mockInstance = (instance: unknown, metatype: unknown = null) => {
+        untypedScanner.applicationProvidersApplyMap = [
+          {
+            moduleKey: 'moduleToken',
+            providerKey: 'providerToken',
+            type: APP_GUARD,
+          },
+        ];
+        const wrapper = {
+          instance,
+          metatype,
+          isAlias: false,
+          inject: metatype ? [] : null,
+          isDependencyTreeStatic: () => true,
+          getInstanceByContextId: () => ({ instance, isResolved: true }),
+        };
+        vi.spyOn(container, 'getModules').mockImplementation(
+          () =>
+            ({
+              get: () => ({ providers: { get: () => wrapper } }),
+            }) as any,
+        );
+        vi.spyOn(graphInspector, 'insertAttachedEnhancer').mockImplementation(
+          () => {},
+        );
+      };
+
+      it('should throw for a value that is a class', () => {
+        // e.g., `{ provide: APP_GUARD, useValue: RoleGuard('admin') }`
+        class RoleGuard {
+          canActivate() {
+            return false;
+          }
+        }
+        mockInstance(RoleGuard);
+
+        expect(() => scanner.applyApplicationProviders()).toThrow(
+          InvalidEnhancerException,
+        );
+        expect(() => scanner.applyApplicationProviders()).toThrow(
+          /The guard \(APP_GUARD provider \(useValue\) gives class RoleGuard\)/,
+        );
+      });
+      it('should throw for a factory that returns an object without the method', () => {
+        mockInstance({}, () => ({}));
+
+        expect(() => scanner.applyApplicationProviders()).toThrow(
+          /APP_GUARD provider \(useFactory\) gives an object/,
+        );
+      });
+      it('should only warn for an exception filter, and apply it as before', () => {
+        class HttpExceptionFilter {
+          catch() {}
+        }
+        mockInstance(HttpExceptionFilter);
+        untypedScanner.applicationProvidersApplyMap[0].type = APP_FILTER;
+        const applySpy = vi.fn();
+        vi.spyOn(scanner, 'getApplyProvidersMap').mockImplementation(() => ({
+          [APP_FILTER]: applySpy,
+        }));
+        const warn = vi
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => {});
+
+        expect(() => scanner.applyApplicationProviders()).not.toThrow();
+        expect(warn).toHaveBeenCalledOnce();
+        expect(warn.mock.calls[0][0]).toContain(
+          'The exception filter (APP_FILTER provider (useValue) gives class HttpExceptionFilter)',
+        );
+        expect(applySpy).toHaveBeenCalledWith(HttpExceptionFilter);
       });
     });
     describe('when a static provider has never been instantiated', () => {

@@ -9,6 +9,7 @@ import {
   isEmptyArray,
   PARAMTYPES_METADATA,
 } from '@nestjs/common/internal';
+import type { ContextId } from '@nestjs/core';
 import {
   ContextUtils,
   type ExecutionContextHost,
@@ -35,8 +36,17 @@ type WsParamProperties = ParamProperties & { metatype?: any };
 export interface WsHandlerMetadata {
   argsLength: number;
   paramtypes: any[];
-  getParamsMetadata: (moduleKey: string) => WsParamProperties[];
+  getParamsMetadata: (
+    moduleKey: string,
+    contextId?: ContextId,
+    inquirerId?: string,
+  ) => WsParamProperties[];
 }
+
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  value !== null &&
+  (typeof value === 'object' || typeof value === 'function') &&
+  typeof (value as PromiseLike<unknown>).then === 'function';
 
 export class WsContextCreator {
   private readonly contextUtils = new ContextUtils();
@@ -98,10 +108,18 @@ export class WsContextCreator {
       inquirerId,
     );
 
-    const paramsMetadata = getParamsMetadata(moduleKey);
+    const paramsMetadata = getParamsMetadata(moduleKey, contextId, inquirerId);
     const paramsOptions = paramsMetadata
       ? this.contextUtils.mergeParamsMetatypes(paramsMetadata, paramtypes)
       : [];
+    // Optional call, as an older "@nestjs/core" may not implement it
+    this.contextUtils.warnOnMissingParamtypes?.(
+      instance,
+      methodName,
+      paramtypes,
+      pipes,
+      paramsOptions,
+    );
     const fnApplyPipes = this.createPipesFn(pipes, paramsOptions);
 
     const fnCanActivate = this.createGuardsFn(
@@ -113,7 +131,8 @@ export class WsContextCreator {
 
     const handler = (initialArgs: unknown[], args: unknown[]) => async () => {
       if (fnApplyPipes) {
-        await fnApplyPipes(initialArgs, ...args);
+        const pendingPipes = fnApplyPipes(initialArgs, ...args);
+        pendingPipes && (await pendingPipes);
         return callback.apply(instance, initialArgs);
       }
       return callback.apply(instance, args);
@@ -198,13 +217,19 @@ export class WsContextCreator {
       instance,
       instance[methodName],
     );
-    const getParamsMetadata = (moduleKey: string) =>
+    const getParamsMetadata = (
+      moduleKey: string,
+      contextId = STATIC_CONTEXT,
+      inquirerId?: string,
+    ) =>
       this.exchangeKeysForValues(
         keys,
         metadata,
         moduleKey,
         this.wsParamsFactory,
         contextFactory,
+        contextId,
+        inquirerId,
       );
 
     const handlerMetadata: WsHandlerMetadata = {
@@ -222,13 +247,18 @@ export class WsContextCreator {
     moduleContext: string,
     paramsFactory: WsParamsFactory,
     contextFactory: (args: unknown[]) => ExecutionContextHost,
+    contextId = STATIC_CONTEXT,
+    inquirerId?: string,
   ): ParamProperties[] {
     this.pipesContextCreator.setModuleContext(moduleContext);
 
     return keys.map(key => {
       const { index, data, pipes: pipesCollection, schema } = metadata[key];
-      const pipes =
-        this.pipesContextCreator.createConcreteContext(pipesCollection);
+      const pipes = this.pipesContextCreator.createConcreteContext(
+        pipesCollection,
+        contextId,
+        inquirerId,
+      );
       const type = this.contextUtils.mapParamType(key);
 
       if (key.includes(CUSTOM_ROUTE_ARGS_METADATA)) {
@@ -258,31 +288,77 @@ export class WsContextCreator {
   public createPipesFn(
     pipes: PipeTransform[],
     paramsOptions: (ParamProperties & { metatype?: unknown })[],
-  ) {
-    const pipesFn = async (args: unknown[], ...params: unknown[]) => {
-      const resolveParamValue = async (
-        param: ParamProperties & { metatype?: unknown },
-      ) => {
-        const {
-          index,
-          extractValue,
-          type,
-          data,
-          metatype,
-          pipes: paramPipes,
-          schema,
-        } = param;
-        const value = extractValue(...params);
+  ):
+    | ((args: unknown[], ...params: unknown[]) => Promise<unknown> | undefined)
+    | null {
+    if (!paramsOptions.length) {
+      return null;
+    }
+    // Which pipes a param runs through is fixed for the handler, so it is
+    // worked out once here rather than on every call.
+    const params = paramsOptions.map(
+      ({
+        index,
+        extractValue,
+        type,
+        data,
+        metatype,
+        pipes: paramPipes,
+        schema,
+      }) => ({
+        index,
+        extractValue,
+        metadata: { metatype, type, data, schema } as ArgumentMetadata,
+        pipes: pipes.concat(paramPipes),
+      }),
+    );
 
-        args[index] = await this.getParamValue(
-          value,
-          { metatype, type, data, schema } as ArgumentMetadata,
-          pipes.concat(paramPipes),
-        );
-      };
-      await Promise.all(paramsOptions.map(resolveParamValue));
+    const applyPipes = async (
+      args: unknown[],
+      param: (typeof params)[number],
+      value: unknown,
+    ) => {
+      args[param.index] = await this.getParamValue(
+        value,
+        param.metadata,
+        param.pipes,
+      );
     };
-    return paramsOptions.length ? pipesFn : null;
+
+    const settle = async (pending: Promise<void>[]) => {
+      try {
+        await Promise.all(pending);
+      } catch (err) {
+        // The pipes of the other parameters are still running. Answering now
+        // would free the message's slot (see "maxConcurrentMessages" of the
+        // adapters) while their work goes on, so a client could have any
+        // number of them running by sending messages that fail fast.
+        await Promise.allSettled(pending);
+        throw err;
+      }
+    };
+
+    return (args: unknown[], ...extractArgs: unknown[]) => {
+      // A value no pipe runs on is final once extracted and needs no promise,
+      // unless it is a thenable, which getParamValue() has always settled.
+      // The rest, and any extractor that throws, go through one
+      // Promise.all() in param order, as before.
+      let pending: Promise<void>[] | undefined;
+      for (let i = 0; i < params.length; i++) {
+        const param = params[i];
+        try {
+          const value = param.extractValue(...extractArgs);
+          if (param.pipes.length > 0 || isThenable(value)) {
+            (pending ??= []).push(applyPipes(args, param, value));
+          } else {
+            args[param.index] = value;
+          }
+        } catch (err) {
+          (pending ??= []).push(Promise.reject(err));
+        }
+      }
+      return pending && settle(pending);
+    };
   }
 
   public async getParamValue<T>(

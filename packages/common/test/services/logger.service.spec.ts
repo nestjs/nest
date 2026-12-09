@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util';
 import {
   ConsoleLogger,
   Logger,
@@ -134,9 +135,9 @@ describe('Logger', () => {
         expect(processStderrWriteSpy.mock.calls[0][0]).toContain(
           `Object(${Object.keys(error).length})`,
         );
-        expect(processStderrWriteSpy.mock.calls[0][0]).toContain(
-          `randomError: \x1b[33mtrue`,
-        );
+        expect(
+          stripVTControlCharacters(processStderrWriteSpy.mock.calls[0][0]),
+        ).toContain('randomError: true');
       });
 
       it('should print one error with stacktrace and context to the console', () => {
@@ -916,6 +917,50 @@ describe('Logger', () => {
       );
     });
 
+    it('should print every level when depth is null', () => {
+      const consoleLogger = new ConsoleLogger({
+        colors: false,
+        depth: null,
+      });
+
+      consoleLogger.log({
+        a: { b: { c: { d: { e: { f: { g: 'leaf' } } } } } },
+      });
+
+      expect(processStdoutWriteSpy).toHaveBeenCalledOnce();
+      expect(processStdoutWriteSpy.mock.calls[0][0]).toContain("g: 'leaf'");
+    });
+
+    it('should stop at 5 levels when depth is not set', () => {
+      const consoleLogger = new ConsoleLogger({ colors: false });
+
+      consoleLogger.log({
+        a: { b: { c: { d: { e: { f: { g: 'leaf' } } } } } },
+      });
+
+      expect(processStdoutWriteSpy).toHaveBeenCalledOnce();
+      expect(processStdoutWriteSpy.mock.calls[0][0]).toContain('f: [Object]');
+    });
+
+    it('should not mutate the options object passed to the constructor', () => {
+      const options = { json: true };
+      new ConsoleLogger(options);
+
+      expect(options).toEqual({ json: true });
+    });
+
+    it('should not share log levels between loggers created from one options object', () => {
+      const options = {};
+      const first = new ConsoleLogger(options);
+      const second = new ConsoleLogger(options);
+
+      first.setLogLevels(['error']);
+
+      expect(first.isLevelEnabled('log')).toBe(false);
+      expect(second.isLevelEnabled('log')).toBe(true);
+      expect(options).toEqual({});
+    });
+
     it('should support custom formatter', () => {
       class CustomConsoleLogger extends ConsoleLogger {
         protected formatMessage(
@@ -1145,6 +1190,20 @@ describe('Logger', () => {
         expect(json.params).toBeUndefined();
       });
 
+      it('should preserve Object.prototype key names when flattenParams is true', () => {
+        const logger = new ConsoleLogger({ json: true, flattenParams: true });
+        logger.log(
+          'Metadata',
+          { constructor: 'UserController', toString: 'custom', valueOf: 1 },
+          'Svc',
+        );
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.constructor).toBe('UserController');
+        expect(json.toString).toBe('custom');
+        expect(json.valueOf).toBe(1);
+      });
+
       it('should handle error with params but no stack', () => {
         const logger = new ConsoleLogger({ json: true });
         logger.error('fail', { reqId: 'abc' }, 'AppService');
@@ -1249,6 +1308,24 @@ describe('Logger', () => {
         expect(json.message).toEqual([1, { list: '[Circular]' }]);
       });
 
+      it('should replace circular references next to values with a toJSON()', () => {
+        const logger = new ConsoleLogger({ json: true });
+        const list: any[] = [new Date(0)];
+        list.push({ at: new Date(1), list, data: Buffer.from([1]) });
+
+        expect(() => logger.log(list)).not.toThrow();
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.message).toEqual([
+          '1970-01-01T00:00:00.000Z',
+          {
+            at: '1970-01-01T00:00:00.001Z',
+            list: '[Circular]',
+            data: { type: 'Buffer', data: [1] },
+          },
+        ]);
+      });
+
       it('should keep repeated (non-circular) references intact', () => {
         const logger = new ConsoleLogger({ json: true });
         const shared = { a: 1 };
@@ -1317,6 +1394,60 @@ describe('Logger', () => {
         expect(json.params.errors).toHaveLength(1_000);
         expect(json.params.errors[0]).toEqual({ target });
         expect(json.params.errors[999]).toBe('[Truncated]');
+      });
+
+      it('should cut a record short when the repeated values are empty strings', () => {
+        const logger = new ConsoleLogger({ json: true });
+        const tags = new Array(10_000).fill('');
+        const copies = new Array(1_000).fill(tags);
+
+        logger.log('message', { copies });
+
+        expect(processStdoutWriteSpy).toHaveBeenCalledOnce();
+        const output: string = processStdoutWriteSpy.mock.calls[0][0];
+        // In full, "copies" would be about 30 million characters long.
+        expect(output.length).toBeLessThan(3_100_000);
+        const json = JSON.parse(output);
+        expect(json.params.copies).toHaveLength(1_000);
+        expect(json.params.copies[0]).toEqual(tags);
+        expect(json.params.copies[999]).toBe('[Truncated]');
+      });
+
+      it('should not call toJSON() on the values past the limit', () => {
+        const logger = new ConsoleLogger({ json: true });
+        const toJSON = vi.fn(() => 'x'.repeat(100_000));
+        const items = new Array(1_000).fill({ toJSON });
+
+        logger.log('message', { items });
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.params.items).toHaveLength(1_000);
+        expect(json.params.items[0]).toBe('x'.repeat(100_000));
+        expect(json.params.items[999]).toBe('[Truncated]');
+        expect(toJSON).toHaveBeenCalledWith('0');
+        expect(toJSON.mock.calls.length).toBeLessThanOrEqual(11);
+      });
+
+      it('should not convert a Buffer for each reference past the limit', () => {
+        const logger = new ConsoleLogger({ json: true });
+        // A Buffer is written as an array of one number per byte.
+        const attachment = Buffer.alloc(100_000, 1);
+        const attachments = new Array(100).fill(attachment);
+        const toJSON = vi.spyOn(Buffer.prototype, 'toJSON');
+        let calls: number;
+
+        try {
+          logger.log('message', { attachments });
+        } finally {
+          calls = toJSON.mock.calls.length;
+          toJSON.mockRestore();
+        }
+
+        expect(calls).toBeLessThanOrEqual(10);
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.params.attachments).toHaveLength(100);
+        expect(json.params.attachments[0]).toEqual(attachment.toJSON());
+        expect(json.params.attachments[99]).toBe('[Truncated]');
       });
 
       it('should write a long record in full when nothing is repeated', () => {
@@ -1581,6 +1712,41 @@ describe('Logger', () => {
           { name: 'Error', message: 'first', stack: first.stack },
           'not an error',
         ]);
+      });
+
+      it('should serialize the errors of a SuppressedError', () => {
+        const logger = new ConsoleLogger({ json: true });
+        const error = new Error('dispose failed');
+        const suppressed = new Error('handler failed');
+
+        logger.error('Failed', createSuppressedError(error, suppressed));
+
+        const json = parseStderr();
+        expect(json.error.name).toBe('SuppressedError');
+        expect(json.error.error).toEqual({
+          name: 'Error',
+          message: 'dispose failed',
+          stack: error.stack,
+        });
+        expect(json.error.suppressed).toEqual({
+          name: 'Error',
+          message: 'handler failed',
+          stack: suppressed.stack,
+        });
+      });
+
+      it('should redact the errors of a SuppressedError', () => {
+        const logger = new ConsoleLogger({ json: true, redact: ['token'] });
+        const suppressedError = createSuppressedError(
+          Object.assign(new Error('dispose failed'), { token: 'a' }),
+          { token: 'b' },
+        );
+
+        logger.error('Failed', suppressedError);
+
+        const json = parseStderr();
+        expect(json.error.error.token).toBe('[REDACTED]');
+        expect(json.error.suppressed).toEqual({ token: '[REDACTED]' });
       });
 
       it('should keep the stack argument convention', () => {
@@ -1959,6 +2125,65 @@ describe('Logger', () => {
         expect(output).toContain("authorization: '[REDACTED]'");
         expect(output).not.toContain('Bearer abc');
       });
+
+      it('should mask the properties under symbol keys', () => {
+        const logger = new ConsoleLogger({
+          colors: false,
+          redact: ['authorization'],
+        });
+        // As an Axios error holds the Node.js request with its headers
+        const error = Object.assign(new Error('Request failed'), {
+          request: {
+            [Symbol('kOutHeaders')]: {
+              authorization: ['Authorization', 'Bearer abc'],
+            },
+          },
+        });
+
+        logger.error(error);
+
+        const output = processStderrWriteSpy.mock.calls[0][0];
+        expect(output).toContain('Request failed');
+        expect(output).toContain("authorization: '[REDACTED]'");
+        expect(output).not.toContain('Bearer abc');
+      });
+
+      it('should mask the entries of headers, search params and form data', () => {
+        const logger = new ConsoleLogger({
+          colors: false,
+          redact: ['authorization', 'token', 'password'],
+        });
+        const form = new FormData();
+        form.append('password', 'hunter2');
+
+        logger.log('Request', {
+          headers: new Headers({ authorization: 'Bearer abc' }),
+          query: new URLSearchParams('token=xyz'),
+          form,
+        });
+
+        const output = processStdoutWriteSpy.mock.calls[0][0];
+        expect(output).toContain("authorization: '[REDACTED]'");
+        expect(output).not.toContain('Bearer abc');
+        expect(output).not.toContain('xyz');
+        expect(output).not.toContain('hunter2');
+      });
+      it('should mask the credentials and search params of a url', () => {
+        const logger = new ConsoleLogger({
+          colors: false,
+          redact: ['token', 'password'],
+        });
+
+        logger.log('Callback', {
+          url: new URL('https://admin:hunter2@example.com/cb?token=xyz&page=1'),
+        });
+
+        const output = processStdoutWriteSpy.mock.calls[0][0];
+        expect(output).toContain("'token' => '[REDACTED]'");
+        expect(output).toContain("'page' => '1'");
+        expect(output).not.toContain('hunter2');
+        expect(output).not.toContain('xyz');
+      });
     });
 
     describe('JSON mode', () => {
@@ -1979,6 +2204,48 @@ describe('Logger', () => {
         });
       });
 
+      it('should still serialize headers, search params and form data', () => {
+        const logger = new ConsoleLogger({
+          json: true,
+          redact: ['authorization', 'token', 'password'],
+        });
+        const form = new FormData();
+        form.append('password', 'hunter2');
+
+        logger.log('Request', {
+          headers: new Headers({ authorization: 'Bearer abc' }),
+          query: new URLSearchParams('token=xyz'),
+          form,
+          id: 1,
+        });
+
+        const output = processStdoutWriteSpy.mock.calls[0][0];
+        expect(stdoutJson().params).toEqual({
+          headers: {},
+          query: {},
+          form: {},
+          id: 1,
+        });
+        expect(output).not.toContain('Bearer abc');
+        expect(output).not.toContain('xyz');
+        expect(output).not.toContain('hunter2');
+      });
+
+      it('should mask the credentials and search params of a url', () => {
+        const logger = new ConsoleLogger({
+          json: true,
+          redact: ['token', 'password'],
+        });
+
+        logger.log('Callback', {
+          url: new URL('https://admin:hunter2@example.com/cb?token=xyz&page=1'),
+        });
+
+        expect(stdoutJson().params).toEqual({
+          url: 'https://admin:%5BREDACTED%5D@example.com/cb?token=%5BREDACTED%5D&page=1',
+        });
+      });
+
       it('should mask flattened params', () => {
         const logger = new ConsoleLogger({
           json: true,
@@ -1992,6 +2259,25 @@ describe('Logger', () => {
           password: '[REDACTED]',
           userId: 1,
         });
+      });
+
+      it('should not spread the censor string as character indices when flattened params fail redaction', () => {
+        const logger = new ConsoleLogger({
+          json: true,
+          flattenParams: true,
+          redact: ['password'],
+        });
+        const broken = {
+          get password(): string {
+            throw new Error('getter');
+          },
+        };
+
+        logger.log('Login', { user: broken });
+
+        const record = stdoutJson();
+        expect(record.params).toBe('[REDACTED]');
+        expect(record['0']).toBeUndefined();
       });
 
       it('should mask the structured error and its cause', () => {
@@ -2273,4 +2559,25 @@ function convertInspectToJSON(inspectOutput: string) {
     console.error('Error parsing the modified inspect output:', error);
     throw error;
   }
+}
+
+/**
+ * A 'SuppressedError' (thrown by 'using' declarations), or an error of the
+ * same shape where Node.js does not have the class (before v24).
+ */
+function createSuppressedError(error: unknown, suppressed: unknown): Error {
+  const SuppressedErrorType = (globalThis as any).SuppressedError;
+  if (SuppressedErrorType) {
+    return new SuppressedErrorType(error, suppressed);
+  }
+  const suppressedError = new Error('An error was suppressed during disposal');
+  suppressedError.name = 'SuppressedError';
+  for (const [key, value] of Object.entries({ error, suppressed })) {
+    Object.defineProperty(suppressedError, key, {
+      value,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return suppressedError;
 }

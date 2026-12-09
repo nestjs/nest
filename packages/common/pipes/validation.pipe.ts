@@ -17,9 +17,20 @@ import {
   ErrorHttpStatusCode,
   HttpErrorByCode,
 } from '../utils/http-error-by-code.util.js';
+import { closeArrayGaps } from '../utils/close-array-gaps.util.js';
 import { loadPackage } from '../utils/load-package.util.js';
-import { isNil, isUndefined } from '../utils/shared.utils.js';
+import {
+  isFunction,
+  isNil,
+  isObject,
+  isString,
+  isUndefined,
+} from '../utils/shared.utils.js';
 import { stripProtoKeys } from '../utils/strip-proto-keys.util.js';
+import {
+  OMITTED_ERRORS_MESSAGE,
+  resolveMaxErrorMessagesLength,
+} from './validation-errors.constants.js';
 
 /**
  * @publicApi
@@ -63,11 +74,18 @@ export interface ValidationPipeOptions extends ValidatorOptions {
   maxErrorMessagesLength?: number;
 }
 
-const DEFAULT_MAX_ERROR_MESSAGES_LENGTH = 1_000_000;
-const OMITTED_ERRORS_MESSAGE = 'Further validation errors were omitted';
+// Metadata types of class-validator ("ValidationTypes")
+const NESTED_VALIDATION = 'nestedValidation';
+const CONDITIONAL_VALIDATION = 'conditionalValidation';
 
 let classValidator: any = {} as any;
 let classTransformer: any = {} as any;
+// The packages of the pipe created last, which may still be loading.
+// "transform()" resolves them into the variables above, so that a pipe
+// created while a value is validated (e.g. a request-scoped one) doesn't put
+// promises in place of the packages that validation uses.
+let pendingClassValidator: any;
+let pendingClassTransformer: any;
 
 /**
  * @see [Validation](https://docs.nestjs.com/techniques/validation)
@@ -114,12 +132,19 @@ export class ValidationPipe implements PipeTransform {
     this.errorHttpStatusCode = errorHttpStatusCode || HttpStatus.BAD_REQUEST;
     this.expectedType = expectedType;
     this.errorFormat = errorFormat || 'list';
-    this.maxErrorMessagesLength =
-      maxErrorMessagesLength ?? DEFAULT_MAX_ERROR_MESSAGES_LENGTH;
+    this.maxErrorMessagesLength = resolveMaxErrorMessagesLength(
+      maxErrorMessagesLength,
+    );
     this.exceptionFactory = exceptionFactory || this.createExceptionFactory();
 
-    classValidator = this.loadValidator(validatorPackage);
-    classTransformer = this.loadTransformer(transformerPackage);
+    pendingClassValidator = this.loadValidator(validatorPackage);
+    pendingClassTransformer = this.loadTransformer(transformerPackage);
+    if (!(pendingClassValidator instanceof Promise)) {
+      classValidator = pendingClassValidator;
+    }
+    if (!(pendingClassTransformer instanceof Promise)) {
+      classTransformer = pendingClassTransformer;
+    }
   }
 
   protected loadValidator(
@@ -160,14 +185,23 @@ export class ValidationPipe implements PipeTransform {
         : value;
     }
 
-    classValidator = (await classValidator) as ValidatorPackage;
-    classTransformer = (await classTransformer) as TransformerPackage;
+    classValidator = (await pendingClassValidator) as ValidatorPackage;
+    classTransformer = (await pendingClassTransformer) as TransformerPackage;
 
     const originalValue = value;
     value = this.toEmptyIfNil(value, metatype);
+    // class-transformer copies an array without its gaps, so the array of a
+    // sparse value would be validated without them and returned with them
+    // when the value is returned as it came. The gaps are closed first, in
+    // place, as the prototype keys are stripped below.
+    this.closeArrayGaps(value);
 
     const isNil = value !== originalValue;
     const isPrimitive = this.isPrimitive(value);
+    // class-transformer copies a binary value as it is, and class-validator
+    // would then look for the properties of the class among its bytes (and,
+    // with "whitelist", fail to delete them), so it gets a stand-in too.
+    const isStandIn = isPrimitive || this.isBinary(value);
     this.stripProtoKeys(value);
     let entity = classTransformer.plainToInstance(
       metatype,
@@ -178,36 +212,56 @@ export class ValidationPipe implements PipeTransform {
     const originalEntity = entity;
     const isCtorNotEqual = entity.constructor !== metatype;
 
-    if (isCtorNotEqual && !isPrimitive) {
+    if (isCtorNotEqual && !isStandIn) {
       entity.constructor = metatype;
     } else if (isCtorNotEqual) {
-      // when "entity" is a primitive value, we have to temporarily
-      // replace the entity to perform the validation against the original
-      // metatype defined inside the handler
+      // when "entity" is a primitive or a binary value, we have to
+      // temporarily replace the entity to perform the validation against the
+      // original metatype defined inside the handler
       entity = { constructor: metatype };
     }
 
-    const errors = await this.validate(entity, {
-      ...this.validatorOptions,
-      // The target of an error is the whole object it was found in, so an
-      // exception factory that sends the errors would repeat that object
-      // once per error.
-      validationError: {
-        target: false,
-        ...this.validatorOptions.validationError,
-      },
-    });
+    let errors: ValidationError[];
+    try {
+      // A binary value (e.g. an attachment of a socket.io message) is never
+      // an instance of a nested class: class-transformer copies it instead
+      // of building the class from it, and class-validator then looks for
+      // the rules of its own type (there are none), not those of the class.
+      errors = this.findNestedBinaryValues(entity);
+      if (errors.length === 0) {
+        errors = await this.validate(entity, {
+          ...this.validatorOptions,
+          // The target of an error is the whole object it was found in, so an
+          // exception factory that sends the errors would repeat that object
+          // once per error.
+          validationError: {
+            target: false,
+            ...this.validatorOptions.validationError,
+          },
+        });
+      }
+    } finally {
+      if (isCtorNotEqual && !isStandIn) {
+        // Left on the value, the stand-in would go wherever the value is
+        // copied (e.g. `{ ...dto }`), and class-transformer would then take
+        // the copy for an instance of the class.
+        delete entity.constructor;
+      }
+    }
     if (errors.length > 0) {
+      if (isUndefined(this.validatorOptions.validationError?.value)) {
+        this.stripParentErrorValues(errors);
+      }
       throw await this.exceptionFactory(errors);
     }
     if (
       isCtorNotEqual &&
-      (isPrimitive || Array.isArray(value)) &&
+      (isStandIn || Array.isArray(value)) &&
       (await this.hasValidationRules(metatype))
     ) {
-      // An array or a primitive is never an instance of the class: the
-      // validation above has only seen a stand-in without any property set,
-      // which passes when none of them is required.
+      // An array, a primitive or a binary value is never an instance of the
+      // class: the validation above has only seen a stand-in without any
+      // property set, which passes when none of them is required.
       throw await this.exceptionFactory([
         {
           property: metadata.data || metadata.type,
@@ -223,8 +277,8 @@ export class ValidationPipe implements PipeTransform {
       // @see [https://github.com/nestjs/nest/issues/14430](https://github.com/nestjs/nest/issues/14430)
       return originalValue;
     }
-    if (isPrimitive) {
-      // if the value is a primitive value and the validation process has been successfully completed
+    if (isStandIn) {
+      // if the value is a primitive (or binary) value and the validation process has been successfully completed
       // we have to revert the original value passed through the pipe
       entity = originalEntity;
     }
@@ -315,6 +369,26 @@ export class ValidationPipe implements PipeTransform {
     return isChanged ? limited : validationErrors;
   }
 
+  /**
+   * Removes the value of the errors that have children. That value is the
+   * object or array in which the children were found, so an exception
+   * factory that sends the errors would write a nested value once for each
+   * level above it. The values left are those of separate parts of the
+   * validated value.
+   */
+  protected stripParentErrorValues(validationErrors: ValidationError[]): void {
+    // Not recursive, since the validated value decides how deep errors go.
+    const pending = [validationErrors];
+    while (pending.length > 0) {
+      for (const error of pending.pop()!) {
+        if (error.children && error.children.length > 0) {
+          delete error.value;
+          pending.push(error.children);
+        }
+      }
+    }
+  }
+
   protected toValidate(metadata: ArgumentMetadata): boolean {
     const { metatype, type } = metadata;
     if (type === 'custom' && !this.validateCustomDecorators) {
@@ -378,8 +452,21 @@ export class ValidationPipe implements PipeTransform {
     return '';
   }
 
+  /**
+   * Closes the gaps of the sparse arrays in the value to validate, in place
+   * (`[, 'a']` becomes `['a']`), so that the arrays that are validated are
+   * the ones that are returned.
+   */
+  protected closeArrayGaps(value: unknown): void {
+    closeArrayGaps(value);
+  }
+
   protected isPrimitive(value: unknown): boolean {
     return ['number', 'boolean', 'string'].includes(typeof value);
+  }
+
+  protected isBinary(value: unknown): boolean {
+    return ArrayBuffer.isView(value) || value instanceof ArrayBuffer;
   }
 
   protected stripProtoKeys(value: any): void {
@@ -391,6 +478,135 @@ export class ValidationPipe implements PipeTransform {
     validatorOptions?: ValidatorOptions,
   ): Promise<ValidationError[]> | ValidationError[] {
     return classValidator.validate(object, validatorOptions);
+  }
+
+  /**
+   * Returns an error for each binary value (a Buffer, a typed array or an
+   * ArrayBuffer) that a property validated as a nested object holds, directly
+   * or as an item, in the shape of class-validator's error for a primitive in
+   * that place. The properties are read from class-validator's metadata
+   * storage, once per class: a validator package without one is not checked.
+   */
+  protected findNestedBinaryValues(
+    object: any,
+    metadataCache = new Map<unknown, any[]>(),
+    ancestors = new WeakSet<object>(),
+  ): ValidationError[] {
+    const metadataStorage = classValidator.getMetadataStorage?.();
+    if (
+      !metadataStorage ||
+      !isObject(object) ||
+      ancestors.has(object) ||
+      Array.isArray(object) ||
+      this.isBinary(object) ||
+      !isFunction((object as any).constructor) ||
+      // an object that holds nothing but primitives needs no look
+      !Object.values(object).some(isObject)
+    ) {
+      return [];
+    }
+    const target = object as Record<string, unknown>;
+    let metadatas = metadataCache.get(target.constructor);
+    if (!metadatas) {
+      const {
+        always = false,
+        strictGroups = false,
+        groups,
+      } = this.validatorOptions;
+      metadatas = metadataStorage.getTargetValidationMetadatas(
+        target.constructor,
+        undefined,
+        always,
+        strictGroups,
+        groups,
+      ) as any[];
+      metadataCache.set(target.constructor, metadatas);
+    }
+    const errors: ValidationError[] = [];
+    const checked = new Set<string>();
+    // Track the current path so cycles stop while shared objects are still checked.
+    ancestors.add(object);
+    try {
+      for (const metadata of metadatas) {
+        const property: string = metadata.propertyName;
+        if (metadata.type !== NESTED_VALIDATION || checked.has(property)) {
+          continue;
+        }
+        checked.add(property);
+        const value = target[property];
+        // class-validator does not look at a value that a condition of the
+        // property (e.g. "@ValidateIf()" or "@IsOptional()") rules out
+        const isValidated = () =>
+          metadatas.every(
+            item =>
+              item.type !== CONDITIONAL_VALIDATION ||
+              item.propertyName !== property ||
+              item.constraints[0](target, value),
+          );
+        const message = (
+          isString(metadata.message)
+            ? metadata.message
+            : `${metadata.each ? 'each value in ' : ''}nested property $property must be either object or array`
+        ).replace(/\$property/g, property);
+        const error = this.toNestedBinaryError(
+          property,
+          value,
+          message,
+          metadataCache,
+          ancestors,
+        );
+        if (error && isValidated()) {
+          errors.push(error);
+        }
+      }
+    } finally {
+      ancestors.delete(object);
+    }
+    return errors;
+  }
+
+  protected toNestedBinaryError(
+    property: string,
+    value: unknown,
+    message: string,
+    metadataCache: Map<unknown, any[]>,
+    ancestors = new WeakSet<object>(),
+  ): ValidationError | undefined {
+    if (this.isBinary(value)) {
+      return {
+        property,
+        constraints: { [NESTED_VALIDATION]: message },
+        children: [],
+      };
+    }
+    let children: ValidationError[] = [];
+    if (Array.isArray(value) || value instanceof Set || value instanceof Map) {
+      if (ancestors.has(value)) {
+        return;
+      }
+      ancestors.add(value);
+      try {
+        // class-validator validates each item, with or without "each"
+        const items: any = value instanceof Set ? Array.from(value) : value;
+        items.forEach((item: unknown, key: unknown) => {
+          const error = this.toNestedBinaryError(
+            String(key),
+            item,
+            message,
+            metadataCache,
+            ancestors,
+          );
+          if (error) {
+            children.push(error);
+          }
+        });
+      } finally {
+        ancestors.delete(value);
+      }
+    } else {
+      children = this.findNestedBinaryValues(value, metadataCache, ancestors);
+    }
+    return children.length > 0 ? { property, children } : undefined;
   }
 
   protected async hasValidationRules(

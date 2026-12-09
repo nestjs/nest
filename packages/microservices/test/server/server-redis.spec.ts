@@ -4,6 +4,7 @@ import { NO_MESSAGE_HANDLER } from '../../constants.js';
 import { BaseRpcContext } from '../../ctx-host/base-rpc.context.js';
 import { RedisContext } from '../../ctx-host/index.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
+import { MaxRedisChannelLengthExceededException } from '../../errors/max-redis-channel-length-exceeded.exception.js';
 import { ServerRedis } from '../../server/server-redis.js';
 import { objectToMap } from './utils/object-to-map.js';
 
@@ -100,6 +101,49 @@ describe('ServerRedis', () => {
 
       expect(statuses).not.toContain('disconnected');
     });
+    it('should disconnect the new clients when closed while creating them', async () => {
+      let resolveClient!: (value: any) => void;
+      const subClient = { disconnect: vi.fn(), quit: vi.fn(), on: vi.fn() };
+      const pubClient = { disconnect: vi.fn(), quit: vi.fn(), on: vi.fn() };
+      vi.spyOn(server, 'createRedisClient')
+        .mockImplementationOnce(
+          () =>
+            new Promise(resolve => {
+              resolveClient = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(pubClient as any);
+      const startSpy = vi.spyOn(server, 'start').mockImplementation(() => {});
+
+      const listenPromise = server.listen(callbackSpy);
+      await server.close();
+      resolveClient(subClient);
+      await listenPromise;
+
+      // "quit" would make a lazily connecting client connect first
+      expect(subClient.disconnect).toHaveBeenCalledOnce();
+      expect(pubClient.disconnect).toHaveBeenCalledOnce();
+      expect(subClient.quit).not.toHaveBeenCalled();
+      expect(pubClient.quit).not.toHaveBeenCalled();
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(untypedServer.subClient).toBeUndefined();
+      expect(untypedServer.pubClient).toBeUndefined();
+      expect(callbackSpy).toHaveBeenCalledExactlyOnceWith(
+        new Error('Connection closed'),
+      );
+    });
+    it('should disconnect the subscriber when the publisher cannot be created', async () => {
+      const error = new Error('random error');
+      const subClient = { disconnect: vi.fn(), on: vi.fn() };
+      vi.spyOn(server, 'createRedisClient')
+        .mockResolvedValueOnce(subClient as any)
+        .mockRejectedValueOnce(error);
+
+      await server.listen(callbackSpy);
+
+      expect(subClient.disconnect).toHaveBeenCalledOnce();
+      expect(callbackSpy).toHaveBeenCalledExactlyOnceWith(error);
+    });
     describe('when "start" throws an exception', () => {
       it('should call callback with a thrown error as an argument', async () => {
         const error = new Error('random error');
@@ -164,6 +208,116 @@ describe('ServerRedis', () => {
 
       expect(failingPub.disconnect).toHaveBeenCalledOnce();
       expect(sub.quit).toHaveBeenCalledOnce();
+    });
+    it('should not unsubscribe nor wait without "gracefulShutdown"', async () => {
+      const subscriber = { quit: vi.fn(), unsubscribe: vi.fn() };
+      untypedServer.subClient = subscriber;
+      const waitSpy = vi.spyOn(untypedServer, 'waitForHandlersInFlight');
+
+      await server.close();
+
+      expect(subscriber.unsubscribe).not.toHaveBeenCalled();
+      expect(waitSpy).not.toHaveBeenCalled();
+    });
+
+    describe('with "gracefulShutdown"', () => {
+      function createGracefulServer(options: Record<string, unknown> = {}) {
+        const gracefulServer = new ServerRedis({
+          gracefulShutdown: true,
+          ...options,
+        });
+        const publisher = { quit: vi.fn() };
+        const subscriber = {
+          quit: vi.fn(),
+          unsubscribe: vi.fn().mockResolvedValue(undefined),
+          punsubscribe: vi.fn().mockResolvedValue(undefined),
+        };
+        Object.assign(gracefulServer, {
+          pubClient: publisher,
+          subClient: subscriber,
+        });
+        const waitSpy = vi
+          .spyOn(gracefulServer as any, 'waitForHandlersInFlight')
+          .mockResolvedValue(undefined);
+        return { gracefulServer, publisher, subscriber, waitSpy };
+      }
+
+      it('should stop receiving messages, wait for the handlers in flight, then close', async () => {
+        const { gracefulServer, publisher, subscriber, waitSpy } =
+          createGracefulServer();
+
+        await gracefulServer.close();
+
+        const [unsubscribed] = subscriber.unsubscribe.mock.invocationCallOrder;
+        const [waited] = waitSpy.mock.invocationCallOrder;
+        const [publisherClosed] = publisher.quit.mock.invocationCallOrder;
+        const [subscriberClosed] = subscriber.quit.mock.invocationCallOrder;
+        expect(unsubscribed).toBeLessThan(waited);
+        expect(waited).toBeLessThan(publisherClosed);
+        expect(waited).toBeLessThan(subscriberClosed);
+        expect(subscriber.punsubscribe).not.toHaveBeenCalled();
+      });
+
+      it('should keep the connections open while handlers are in flight', async () => {
+        const { gracefulServer, publisher, subscriber, waitSpy } =
+          createGracefulServer();
+        let finish!: () => void;
+        waitSpy.mockReturnValue(new Promise<void>(res => (finish = res)));
+
+        const closing = gracefulServer.close();
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(publisher.quit).not.toHaveBeenCalled();
+        expect(subscriber.quit).not.toHaveBeenCalled();
+
+        finish();
+        await closing;
+
+        expect(publisher.quit).toHaveBeenCalledOnce();
+        expect(subscriber.quit).toHaveBeenCalledOnce();
+      });
+
+      it('should unsubscribe from the patterns with "wildcards"', async () => {
+        const { gracefulServer, subscriber } = createGracefulServer({
+          wildcards: true,
+        });
+
+        await gracefulServer.close();
+
+        expect(subscriber.punsubscribe).toHaveBeenCalledOnce();
+        expect(subscriber.unsubscribe).not.toHaveBeenCalled();
+      });
+
+      it('should wait for "gracePeriod" at most', async () => {
+        const { gracefulServer, waitSpy } = createGracefulServer({
+          gracePeriod: 500,
+        });
+
+        await gracefulServer.close();
+
+        expect(waitSpy).toHaveBeenCalledExactlyOnceWith(500);
+      });
+
+      it('should still close when the subscriber cannot unsubscribe', async () => {
+        const { gracefulServer, publisher, subscriber } =
+          createGracefulServer();
+        subscriber.unsubscribe.mockRejectedValue(
+          new Error(
+            "Stream isn't writeable and enableOfflineQueue options is false",
+          ),
+        );
+
+        await expect(gracefulServer.close()).resolves.toBeUndefined();
+
+        expect(publisher.quit).toHaveBeenCalledOnce();
+        expect(subscriber.quit).toHaveBeenCalledOnce();
+      });
+
+      it('should close a server that never listened', async () => {
+        const neverListened = new ServerRedis({ gracefulShutdown: true });
+
+        await expect(neverListened.close()).resolves.toBeUndefined();
+      });
     });
   });
   describe('start', () => {
@@ -425,6 +579,106 @@ describe('ServerRedis', () => {
         untypedServer.messageHandlers = objectToMap({
           'users.*': handler,
         });
+      });
+      describe('when a request arrives on a long channel', () => {
+        // Every reply is published on a copy of the channel, which the sender
+        // chooses among those that "users.*" matches
+        const request = (channel: string) =>
+          JSON.stringify({ id, pattern: channel, data });
+
+        it('should drop a request on a channel longer than 1024 characters', async () => {
+          const longChannel = 'users.'.padEnd(1025, 'a');
+
+          const error = await server
+            .handleMessage('users.*', request(longChannel), null, longChannel)
+            .catch(err => err);
+
+          expect(error).toBeInstanceOf(MaxRedisChannelLengthExceededException);
+          expect(handler).not.toHaveBeenCalled();
+          expect(server.getPublisher).not.toHaveBeenCalled();
+        });
+        it('should answer a request on a channel of 1024 characters', async () => {
+          const longestChannel = 'users.'.padEnd(1024, 'a');
+
+          await server.handleMessage(
+            'users.*',
+            request(longestChannel),
+            null,
+            longestChannel,
+          );
+
+          expect(handler).toHaveBeenCalledWith(data, expect.any(RedisContext));
+        });
+        it('should not limit the channel of a pattern without a wildcard', async () => {
+          // The channel is the handler's own pattern then
+          const longChannel = 'users.'.padEnd(1025, 'a');
+          const longHandler = vi.fn();
+          untypedServer.messageHandlers.set(longChannel, longHandler);
+
+          await server.handleMessage(
+            longChannel,
+            request(longChannel),
+            null,
+            longChannel,
+          );
+
+          expect(longHandler).toHaveBeenCalled();
+        });
+        it('should drop a request on a channel longer than a limit it is given', async () => {
+          untypedServer.options.maxWildcardChannelLength = 16;
+          const longChannel = 'users.'.padEnd(17, 'a');
+
+          const error = await server
+            .handleMessage('users.*', request(longChannel), null, longChannel)
+            .catch(err => err);
+
+          expect(error).toBeInstanceOf(MaxRedisChannelLengthExceededException);
+          expect(handler).not.toHaveBeenCalled();
+        });
+        it('should keep the default limit when given a value that is not a number', async () => {
+          // Such as Number(process.env.UNSET)
+          untypedServer.options.maxWildcardChannelLength = NaN;
+          const longChannel = 'users.'.padEnd(1025, 'a');
+
+          const error = await server
+            .handleMessage('users.*', request(longChannel), null, longChannel)
+            .catch(err => err);
+
+          expect(error).toBeInstanceOf(MaxRedisChannelLengthExceededException);
+          expect(handler).not.toHaveBeenCalled();
+        });
+        it('should dispatch an event on a long channel', async () => {
+          const longChannel = 'users.'.padEnd(1025, 'a');
+
+          await server.handleMessage(
+            'users.*',
+            JSON.stringify({ pattern: longChannel, data }),
+            null,
+            longChannel,
+          );
+
+          expect(handler).toHaveBeenCalledWith(data, expect.any(RedisContext));
+        });
+        it.each([
+          ['raised', 2048],
+          ['disabled', 0],
+        ])(
+          'should answer a request on a longer channel when the limit is %s',
+          async (_, maxWildcardChannelLength) => {
+            untypedServer.options.maxWildcardChannelLength =
+              maxWildcardChannelLength;
+            const longChannel = 'users.'.padEnd(2048, 'a');
+
+            await server.handleMessage(
+              'users.*',
+              request(longChannel),
+              null,
+              longChannel,
+            );
+
+            expect(handler).toHaveBeenCalled();
+          },
+        );
       });
       it.each([
         ['reply', { id, response: data, isDisposed: true }],

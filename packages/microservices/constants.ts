@@ -22,9 +22,12 @@ export const RMQ_DEFAULT_QUEUE_OPTIONS = {};
 export const RMQ_DEFAULT_NOACK = true;
 export const RMQ_DEFAULT_PERSISTENT = false;
 export const RMQ_DEFAULT_NO_ASSERT = false;
+export const RMQ_DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024; // 16 MiB
 export const RMQ_SEPARATOR = '.';
 export const RMQ_WILDCARD_SINGLE = '*';
 export const RMQ_WILDCARD_ALL = '#';
+// In bytes, for an AMQP short string such as a routing key or "correlationId"
+export const RMQ_MAX_SHORT_STRING_LENGTH = 255;
 
 export const ECONNREFUSED = 'ECONNREFUSED';
 export const CONN_ERR = 'CONN_ERR';
@@ -70,5 +73,9 @@ export const UNBLOCKED_RMQ_MESSAGE = 'RMQ broker has unblocked the connection.';
 export const CONSUMER_CANCELLED_RMQ_MESSAGE =
   'RMQ broker has cancelled the consumer. Trying to consume again.';
 
-export const NATS_DEFAULT_GRACE_PERIOD = 10000;
+export const DEFAULT_GRACE_PERIOD = 10000;
+export const NATS_DEFAULT_GRACE_PERIOD = DEFAULT_GRACE_PERIOD;
+// The longest delay setTimeout() supports: it fires a longer one (e.g.
+// Infinity) after 1 ms instead
+export const MAX_TIMEOUT = 2 ** 31 - 1;
 export const UNSERIALIZABLE_PATTERN = '[UNSERIALIZABLE_PATTERN]';

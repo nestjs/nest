@@ -1,11 +1,15 @@
 import multipart from '@fastify/multipart';
 import {
   Body,
+  type CallHandler,
   Controller,
+  type ExecutionContext,
   type INestApplication,
   Module,
+  type NestInterceptor,
   Post,
   Req,
+  RequestTimeoutException,
   StreamableFile,
   UploadedFile,
   UseInterceptors,
@@ -22,14 +26,47 @@ import {
   MultipartModule,
   NoFilesInterceptor,
 } from '@nestjs/platform-fastify/multipart';
+import { once } from 'events';
 import { mkdtempSync, readdirSync, rmSync } from 'fs';
 import { Agent } from 'http';
+import type { AddressInfo } from 'net';
+import { connect } from 'net';
+import { catchError, throwError, timeout } from 'rxjs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import request from 'supertest';
 import { createApp, txt } from './utils.js';
 
 const uploadDir = mkdtempSync(join(tmpdir(), 'nest-upload-custom-'));
+
+/** Answers with a 408 when the route has not answered within a second. */
+class TimeoutInterceptor implements NestInterceptor {
+  intercept(_context: ExecutionContext, next: CallHandler) {
+    return next.handle().pipe(
+      timeout({
+        first: 1000,
+        with: () => throwError(() => new RequestTimeoutException()),
+      }),
+    );
+  }
+}
+
+/** Records errors raised while parsing or handling `/stalled-stream`. */
+const stalledStreamErrors: string[] = [];
+
+class RecordErrorInterceptor implements NestInterceptor {
+  intercept(_context: ExecutionContext, next: CallHandler) {
+    return next.handle().pipe(
+      catchError(err => {
+        stalledStreamErrors.push(err.message);
+        return throwError(() => err);
+      }),
+    );
+  }
+}
+
+/** How the handler of `/slow-stream` finished reading its upload. */
+const slowStreamOutcomes: string[] = [];
 
 @Controller()
 class FastifyUploadController {
@@ -69,6 +106,13 @@ class FastifyUploadController {
     return { size: file.size };
   }
 
+  // As with `parts: Number(process.env.MAX_PARTS)` for a variable not set.
+  @Post('nan-limits')
+  @UseInterceptors(FileInterceptor('doc', { limits: { parts: NaN } }))
+  nanLimits(@UploadedFile() file: any) {
+    return { size: file.size };
+  }
+
   @Post('fields')
   @UseInterceptors(NoFilesInterceptor())
   fields(@Body() body: any) {
@@ -83,12 +127,32 @@ class FastifyUploadController {
     return { name: file.originalname };
   }
 
+  @Post('slow-stream')
+  @UseInterceptors(TimeoutInterceptor, FileStreamInterceptor('upload'))
+  async slowStream(@UploadedFile() file: any) {
+    try {
+      for await (const _chunk of file.stream) {
+        // Reads it all, as a handler writing it to disk would.
+      }
+      slowStreamOutcomes.push('end');
+    } catch (err) {
+      slowStreamOutcomes.push(err.message);
+    }
+    return {};
+  }
+
   @Post('echo')
   @UseInterceptors(
     FileStreamInterceptor('upload', { limits: { fileSize: 1024 } }),
   )
   echo(@UploadedFile() file: any) {
     return new StreamableFile(file.stream, { type: file.mimetype });
+  }
+
+  @Post('stalled-stream')
+  @UseInterceptors(RecordErrorInterceptor, FileStreamInterceptor('upload'))
+  stalledStream() {
+    return {};
   }
 }
 
@@ -198,6 +262,25 @@ describe('File upload (Fastify)', () => {
         .expect(413);
     });
 
+    it('should apply the plugin limits in place of a NaN parts limit', async () => {
+      await http()
+        .post('/nan-limits')
+        .attach('doc', Buffer.from('12345678'), txt('ok.txt'))
+        .expect(201, { size: 8 });
+      await http()
+        .post('/nan-limits')
+        .attach('doc', Buffer.from('123456789'), txt('big.txt'))
+        .expect(413);
+      // 1,000 fields and the file: one part over the plugin's default
+      const req = http().post('/nan-limits');
+      for (let i = 0; i < 1000; i++) {
+        req.field(`f${i}`, 'x');
+      }
+      const res = await req.attach('doc', Buffer.from('1'), txt('a.txt'));
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('Too many parts');
+    });
+
     it('should reject field names that would pollute a prototype', async () => {
       // multer accepts these (into a null-prototype body); @fastify/multipart
       // and this package reject them.
@@ -206,6 +289,107 @@ describe('File upload (Fastify)', () => {
         expect(res.status).toBe(400);
         expect(res.body.message).toMatch(/^Invalid field name/);
       }
+    });
+
+    it('should hand over JSON fields parsed, up to jsonFieldsSize in all', async () => {
+      const json = { contentType: 'application/json' };
+      const ok = await http()
+        .post('/fields')
+        .field('meta', '{"a":[1,2]}', json as any);
+      expect(ok.body).toEqual({ body: { meta: { a: [1, 2] } } });
+      const big = JSON.stringify({ s: 'x'.repeat(600 * 1024) });
+      const res = await http()
+        .post('/fields')
+        .field('a', big, json as any)
+        .field('b', big, json as any);
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('JSON field values too large - b');
+    });
+
+    it('should fail the stream of a handler still reading it when a timeout answers', async () => {
+      slowStreamOutcomes.length = 0;
+      const { port } = app.getHttpServer().address() as AddressInfo;
+      const socket = connect(port, '127.0.0.1');
+      await once(socket, 'connect');
+      const boundary = '----nestboundary';
+      socket.write(
+        'POST /slow-stream HTTP/1.1\r\nHost: 127.0.0.1\r\n' +
+          `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
+          'Content-Length: 1000000\r\n\r\n' +
+          `--${boundary}\r\n` +
+          'Content-Disposition: form-data; name="upload"; filename="a.bin"\r\n' +
+          'Content-Type: application/octet-stream\r\n\r\npart',
+      );
+      try {
+        const [response] = await once(socket, 'data');
+        expect(String(response)).toMatch(/^HTTP\/1\.1 408 /);
+        // The client stays connected and sends nothing more.
+        await vi.waitFor(() =>
+          expect(slowStreamOutcomes).toEqual([
+            'The rest of the upload was discarded, as it had not been read when the request was answered',
+          ]),
+        );
+      } finally {
+        socket.destroy();
+      }
+    });
+
+    it('should remove the stored file when the client leaves a form the parser never finishes', async () => {
+      const { port } = app.getHttpServer().address() as AddressInfo;
+      const socket = connect(port, '127.0.0.1');
+      await once(socket, 'connect');
+      const boundary = '----nestboundary';
+      // The second part has a header line but no empty line after it, so
+      // @fastify/busboy never emits it, nor finishes the form.
+      const body =
+        `--${boundary}\r\n` +
+        'Content-Disposition: form-data; name="doc"; filename="stall.txt"\r\n' +
+        'Content-Type: text/plain\r\n\r\n' +
+        'data\r\n' +
+        `--${boundary}\r\n` +
+        'Content-Disposition: form-data; name="x"\r\n' +
+        `--${boundary}--\r\n`;
+      socket.write(
+        'POST /custom-disk HTTP/1.1\r\nHost: 127.0.0.1\r\n' +
+          `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
+          `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
+          body,
+      );
+      const stored = () =>
+        readdirSync(uploadDir).filter(name => name === 'custom-stall.txt');
+      try {
+        await vi.waitFor(() => expect(stored()).toHaveLength(1));
+      } finally {
+        socket.destroy();
+      }
+      await vi.waitFor(() => expect(stored()).toEqual([]));
+    });
+
+    it('should fail a streamed upload when the client leaves a form the parser never finishes', async () => {
+      stalledStreamErrors.length = 0;
+      const { port } = app.getHttpServer().address() as AddressInfo;
+      const socket = connect(port, '127.0.0.1');
+      await once(socket, 'connect');
+      const boundary = '----nestboundary';
+      // Part headers with no empty line after them: @fastify/busboy stalls
+      // waiting for the header block to end.
+      const body =
+        `--${boundary}\r\n` +
+        'Content-Disposition: form-data; name="x"\r\n' +
+        `--${boundary}--\r\n`;
+      socket.write(
+        'POST /stalled-stream HTTP/1.1\r\nHost: 127.0.0.1\r\n' +
+          `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
+          `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
+          body,
+      );
+      await new Promise(resolve => setTimeout(resolve, 50));
+      socket.destroy();
+      await vi.waitFor(() =>
+        expect(stalledStreamErrors).toEqual([
+          'Multipart: Unexpected end of form',
+        ]),
+      );
     });
 
     const upload = (i: number) => ({

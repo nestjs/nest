@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'http';
+import { type IncomingMessage, METHODS, type ServerResponse } from 'http';
 import { match } from 'path-to-regexp';
 import { NodeRequest, NodeResponse } from '../adapters/node-request.js';
 import {
@@ -11,10 +11,12 @@ import {
 } from './route-table.js';
 import {
   getCommonPrefix,
+  getDecodedForms,
   getLiteralPrefix,
   getPrefixSkips,
   getRawPrefixEnd,
   getRoutingPath,
+  hasTextDecodedByRouter,
   loosen,
 } from './utils.js';
 
@@ -75,6 +77,66 @@ function decodeParam(value: string) {
   // decodeURIComponent() is a call into the runtime (about 80 ns), even for a
   // value without any "%" to decode
   return value.indexOf('%') === -1 ? value : decodeURIComponent(value);
+}
+
+/**
+ * The matcher of a middleware path (or list of paths matched as one), on the
+ * routing path. Where the routes match some text of a path in a decoded form
+ * of the routing path (see `hasTextDecodedByRouter()`), the path is matched
+ * in those forms too, so that the middleware runs for every request its
+ * route serves. Their parameters are not decoded again.
+ */
+function compileMiddlewareMatcher(
+  path: string | string[],
+  end: boolean,
+): PathMatcher {
+  const pattern = Array.isArray(path) ? path.map(loosen) : loosen(path);
+  const options = { end, sensitive: true };
+  const matcher = match(pattern, {
+    ...options,
+    decode: decodeParam,
+  }) as PathMatcher;
+  const paths = Array.isArray(path) ? path : [path];
+  if (!paths.some(hasTextDecodedByRouter)) {
+    return matcher;
+  }
+  const formMatcher = match(pattern, { ...options, decode: false });
+  return (routingPath: string) => {
+    const result = matcher(routingPath);
+    if (result) {
+      return result;
+    }
+    const [decoded, folded] = getDecodedForms(routingPath);
+    const formResult = formMatcher(decoded) || formMatcher(folded);
+    if (!formResult) {
+      return false;
+    }
+    // The forms have the segments of the routing path: the matched path (a
+    // mount path, see dispatch()) is given as it is there
+    const segments = formResult.path.split('/');
+    const trailingSlash = formResult.path.endsWith('/');
+    const matched = routingPath
+      .split('/')
+      .slice(0, trailingSlash ? segments.length - 1 : segments.length)
+      .join('/');
+    return {
+      path: trailingSlash ? `${matched}/` : matched,
+      params: formResult.params,
+    };
+  };
+}
+
+/**
+ * Marks the URIError of a request target the router cannot decode as the
+ * client's error, with a 400 status, as the Express router does for a
+ * malformed parameter. One a middleware throws has none: it comes from
+ * server code (see `NodeAdapter.mapException()`).
+ */
+function toClientError(error: unknown) {
+  if (error instanceof URIError) {
+    (error as URIError & { status?: number }).status = 400;
+  }
+  return error;
 }
 
 function invoke(
@@ -219,6 +281,7 @@ export class NodeRouter {
     if (!(res instanceof NodeResponse)) {
       Object.setPrototypeOf(res, NodeResponse.prototype);
     }
+    (req as NodeRequest).res = res as NodeResponse;
     this.dispatch(req as NodeRequest, res as NodeResponse, done);
   }
 
@@ -311,15 +374,8 @@ export class NodeRouter {
     const isRoot = !paths || args[0] === '/' || args[0] === '';
     const matchers = isRoot
       ? []
-      : paths.map(
-          path =>
-            match(Array.isArray(path) ? path.map(loosen) : loosen(path), {
-              decode: decodeParam,
-              end: false,
-              // Case-sensitive, as routes are (see RouteTable)
-              sensitive: true,
-            }) as PathMatcher,
-        );
+      : // Case-sensitive, as routes are (see RouteTable)
+        paths.map(path => compileMiddlewareMatcher(path, false));
     // With several paths, the first one that matches is the mount path and
     // the middleware runs once, as with Express
     const matcher: PathMatcher | null = isRoot
@@ -375,7 +431,17 @@ export class NodeRouter {
       this.skips = undefined;
       this.stack.push(last);
     }
-    last.table.add(method, path, handler);
+    // Express' req.route, which code that reports by route reads; as with
+    // Express' app.all(), a route for every method lists each of them
+    const methods = method === null ? METHODS : [method];
+    const route = {
+      path,
+      methods: Object.fromEntries(methods.map(m => [m.toLowerCase(), true])),
+    };
+    last.table.add(method, path, (req: NodeRequest, res, next) => {
+      req.route = route;
+      return handler(req, res, next);
+    });
     return this;
   }
 
@@ -387,11 +453,7 @@ export class NodeRouter {
   public useExact(method: string | undefined, path: string, handler: Function) {
     this.skips = undefined;
     this.stack.push({
-      matcher: match(loosen(path), {
-        decode: decodeParam,
-        end: true,
-        sensitive: true,
-      }) as PathMatcher,
+      matcher: compileMiddlewareMatcher(path, true),
       prefix: getLiteralPrefix(loosen(path)),
       isMount: false,
       method,
@@ -463,9 +525,13 @@ export class NodeRouter {
     const parentBaseUrl = req.baseUrl;
 
     const next: NextFunction = (err?: any) => {
+      // As with Express, next('router') leaves the router: nothing left on
+      // its stack runs (other routes and error handlers included), and a
+      // mounted router hands the request back to its parent
+      const leavesRouter = err === 'router';
       // As with Express, a falsy value is no error: callbacks commonly
       // pass on their "null" error ("cb(err => next(err))")
-      if (!err || err === 'route' || err === 'router') {
+      if (!err || err === 'route' || leavesRouter) {
         err = undefined;
       }
       if (removed) {
@@ -477,10 +543,18 @@ export class NodeRouter {
         req.baseUrl = parentBaseUrl;
         removed = '';
       }
+      if (leavesRouter) {
+        routeMatch = undefined;
+        restEntries = undefined;
+        index = stack.length;
+      }
       // Continue with the next handler registered for the matched route
       if (routeMatch !== undefined) {
         if (err === undefined) {
           if (routeIndex < routeMatch.handlers.length) {
+            if (routeMatch.paramsByHandler !== undefined) {
+              req.params = routeMatch.paramsByHandler[routeIndex];
+            }
             return invoke(routeMatch.handlers[routeIndex++], req, res, next);
           }
           // Every handler passed: on to the other routes matching the path,
@@ -517,7 +591,7 @@ export class NodeRouter {
             if (err === undefined) {
               this.onRejectedTarget?.(req, res);
             }
-            err ??= error;
+            err ??= toClientError(error);
           }
         }
 
@@ -529,7 +603,7 @@ export class NodeRouter {
           try {
             found = layer.table.lookup(method, cachedPath);
           } catch (error) {
-            err = error;
+            err = toClientError(error);
             continue;
           }
           if (found === null) {
@@ -568,7 +642,7 @@ export class NodeRouter {
           try {
             result = layer.matcher(cachedPath);
           } catch (error) {
-            err = error;
+            err = toClientError(error);
             continue;
           }
           if (!result) {

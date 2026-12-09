@@ -5,7 +5,7 @@ import {
   of,
   Subject,
 } from 'rxjs';
-import { distinctUntilChanged, mergeAll } from 'rxjs/operators';
+import { distinctUntilChanged, filter, mergeAll } from 'rxjs/operators';
 import {
   GATEWAY_OPTIONS,
   MESSAGE_METADATA,
@@ -53,6 +53,12 @@ export class WebSocketsController {
     new MetadataScanner(),
   );
   private readonly pendingDisconnects = new WeakMap<ContextId, number>();
+  // For each gateway resolved per connection, a promise per client that
+  // settles once its connection hook has been called
+  private readonly connectionHookCalls = new WeakMap<
+    InstanceWrapper<NestGateway>,
+    WeakMap<object, Promise<void>>
+  >();
 
   constructor(
     private readonly socketServerProvider: SocketServerProvider,
@@ -63,6 +69,7 @@ export class WebSocketsController {
     private readonly exceptionFiltersContext: ExceptionFiltersContext,
     private readonly graphInspector: GraphInspector,
     private readonly appOptions: NestApplicationContextOptions = {},
+    private readonly isAcceptingClients: () => boolean = () => true,
   ) {}
 
   public connectGatewayToServer(
@@ -108,7 +115,7 @@ export class WebSocketsController {
         } as InstanceWrapper<NestGateway>);
     const gatewayMetatype = metatype ?? instance.constructor;
     const options = Reflect.getMetadata(GATEWAY_OPTIONS, gatewayMetatype) || {};
-    const port = Reflect.getMetadata(PORT_METADATA, gatewayMetatype) || 0;
+    const port = Reflect.getMetadata(PORT_METADATA, gatewayMetatype) ?? 0;
 
     if (!Number.isInteger(port)) {
       throw new InvalidSocketPortException(port, gatewayMetatype);
@@ -196,6 +203,7 @@ export class WebSocketsController {
     const observableServer = this.socketServerProvider.scanForSocketServer<T>(
       options,
       port,
+      (instanceWrapper.metatype ?? instance.constructor)?.name,
     );
     this.assignServerToProperties(instance, observableServer.server);
     this.subscribeEvents(
@@ -203,7 +211,12 @@ export class WebSocketsController {
       messageHandlers,
       observableServer,
       isStatic
-        ? this.createStaticEventHandler(instance, moduleKey, 'handleConnection')
+        ? this.createStaticEventHandler(
+            instance,
+            moduleKey,
+            'handleConnection',
+            instanceWrapper.id,
+          )
         : this.createRequestScopedEventHandler(
             instanceWrapper,
             moduleRef,
@@ -212,7 +225,12 @@ export class WebSocketsController {
             observableServer.server,
           ),
       isStatic && !hasGlobalScopedEnhancers
-        ? this.createStaticEventHandler(instance, moduleKey, 'handleDisconnect')
+        ? this.createStaticEventHandler(
+            instance,
+            moduleKey,
+            'handleDisconnect',
+            instanceWrapper.id,
+          )
         : this.createRequestScopedEventHandler(
             instanceWrapper,
             moduleRef,
@@ -259,14 +277,38 @@ export class WebSocketsController {
     const adapter = this.config.getIoAdapter();
     return (...args: unknown[]) => {
       const [client] = args;
-      connection.next(args);
-      context.subscribeMessages(subscribersMap, client, instance);
-
+      if (!this.isAcceptingClients()) {
+        // The lifecycle hooks of the application are still running, so the
+        // providers that the gateway, its enhancers and its handlers depend on
+        // may not be initialized yet. The client is dropped before any of
+        // them runs, as if the server was not listening yet.
+        adapter.closeClient?.(client);
+        return;
+      }
+      // Bound before the connection hooks run, since socket.io emits the
+      // disconnect synchronously when one of them calls client.disconnect().
+      // Such a disconnect is held back until every gateway sharing this
+      // server has handled the connection.
+      let isConnecting = true;
+      let heldDisconnect: { reason?: string } | undefined;
       const disconnectHook = adapter.bindClientDisconnect;
       disconnectHook &&
-        disconnectHook.call(adapter, client, (reason?: string) =>
-          disconnect.next({ client, reason }),
-        );
+        disconnectHook.call(adapter, client, (reason?: string) => {
+          if (isConnecting) {
+            heldDisconnect = { reason };
+            return;
+          }
+          disconnect.next({ client, reason });
+        });
+
+      try {
+        connection.next(args);
+        context.subscribeMessages(subscribersMap, client, instance);
+      } finally {
+        isConnecting = false;
+        heldDisconnect &&
+          disconnect.next({ client, reason: heldDisconnect.reason });
+      }
     };
   }
 
@@ -302,12 +344,24 @@ export class WebSocketsController {
         ? handlerOrGateway
         : handlerOrGateway?.handleDisconnect?.bind(handlerOrGateway);
     if (handler) {
+      // Every gateway sharing the server reports each disconnect. A hook that
+      // disconnects other clients (socket.io emits "disconnect" synchronously)
+      // has theirs reported in between the reports of one client, so every
+      // client handled is remembered, not just the last one.
+      const handledClients = new WeakSet<object>();
+      let lastClient: unknown = handledClients;
       event
         .pipe(
-          distinctUntilChanged((prev, curr) => {
-            const prevClient = prev?.client || prev;
-            const currClient = curr?.client || curr;
-            return prevClient === currClient;
+          filter((data: any) => {
+            const client = data?.client ?? data;
+            const isRepeat =
+              client === lastClient ||
+              (canBeHeldWeakly(client) && handledClients.has(client));
+            lastClient = client;
+            if (canBeHeldWeakly(client)) {
+              handledClients.add(client);
+            }
+            return !isRepeat;
           }),
         )
         .subscribe((data: any) => {
@@ -441,7 +495,11 @@ export class WebSocketsController {
         // pattern, so add it here the same way.
         const host = new ExecutionContextHost([...args, pattern]);
         host.setType('ws');
-        exceptionFilter.handle(err as Error, host);
+        // Waited for, as WsProxy does for a message that failed later on
+        const pending = exceptionFilter.handle(err as Error, host);
+        if (pending) {
+          await pending;
+        }
       }
     };
   }
@@ -460,11 +518,13 @@ export class WebSocketsController {
       ? this.areGlobalScopedEnhancersDurable()
       : instanceWrapper.isDependencyTreeDurable();
     const targetCallback = instance[methodName];
+    const connectionHookCalls = this.getConnectionHookCalls(instanceWrapper);
 
     return async (...args: unknown[]) => {
       const [client] = args;
       let contextId: ContextId | undefined;
       let isResolved = false;
+      let markConnectionHookAsCalled: (() => void) | undefined;
 
       try {
         contextId = this.getContextId(
@@ -475,6 +535,20 @@ export class WebSocketsController {
           this.pendingDisconnects.set(
             contextId,
             (this.pendingDisconnects.get(contextId) ?? 0) + 1,
+          );
+          // The client can leave while the gateway is still being resolved
+          // for its connection hook. Nothing else orders the two handlers, and
+          // the injector could hand the pending instance to this one first.
+          const connectionHookCall = connectionHookCalls.get(client as object);
+          if (connectionHookCall) {
+            await connectionHookCall;
+          }
+        } else {
+          connectionHookCalls.set(
+            client as object,
+            new Promise<void>(resolve => {
+              markConnectionHookAsCalled = resolve;
+            }),
           );
         }
         const contextInstance = isStatic
@@ -491,7 +565,11 @@ export class WebSocketsController {
         }
         const scopedMethod = contextInstance[methodName] as
           ((...methodArgs: unknown[]) => unknown) | undefined;
-        return await scopedMethod?.apply(contextInstance, args);
+        const result = scopedMethod?.apply(contextInstance, args);
+        // Not waited for, as a default-scoped gateway does not wait for its
+        // connection hook to finish before it handles the disconnect either
+        markConnectionHookAsCalled?.();
+        return await result;
       } catch (err) {
         if (!targetCallback) {
           // The gateway failed to resolve and has no hook whose exception
@@ -517,16 +595,27 @@ export class WebSocketsController {
         }
         // Built for each connection: a request-scoped filter is only
         // constructed in the context of the connection, and the static one
-        // holds an empty placeholder
+        // holds an empty placeholder. The filters of a default-scoped gateway,
+        // resolved here for request-scoped global enhancers, are static, and a
+        // transient one is constructed for the gateway in the static context.
         const exceptionFilter = this.exceptionFiltersContext.create(
           instance,
           targetCallback,
           moduleKey,
-          contextId,
+          isStatic ? STATIC_CONTEXT : contextId,
           instanceWrapper.id,
         );
-        this.handleLifecycleHookError(exceptionFilter, methodName, args, err);
+        // A filter is not the hook: the disconnect hook does not wait for it
+        markConnectionHookAsCalled?.();
+        await this.handleLifecycleHookError(
+          exceptionFilter,
+          methodName,
+          args,
+          err,
+        );
       } finally {
+        // The hook threw, or is not going to be called at all
+        markConnectionHookAsCalled?.();
         if (methodName === 'handleDisconnect' && contextId) {
           this.cleanupRequestScopedContext(
             instanceWrapper,
@@ -536,6 +625,17 @@ export class WebSocketsController {
         }
       }
     };
+  }
+
+  private getConnectionHookCalls(
+    instanceWrapper: InstanceWrapper<NestGateway>,
+  ): WeakMap<object, Promise<void>> {
+    let connectionHookCalls = this.connectionHookCalls.get(instanceWrapper);
+    if (!connectionHookCalls) {
+      connectionHookCalls = new WeakMap();
+      this.connectionHookCalls.set(instanceWrapper, connectionHookCalls);
+    }
+    return connectionHookCalls;
   }
 
   private logResolutionError(
@@ -571,6 +671,7 @@ export class WebSocketsController {
     instance: NestGateway,
     moduleKey: string,
     methodName: 'handleConnection' | 'handleDisconnect',
+    instanceWrapperId?: string,
   ) {
     const hook = instance[methodName] as
       ((...args: unknown[]) => unknown) | undefined;
@@ -582,12 +683,21 @@ export class WebSocketsController {
     let exceptionFilter: WsExceptionsHandler | undefined;
     return (...args: unknown[]) => {
       const handleError = (err: unknown) => {
+        // With the gateway as the inquirer, as for its message handlers, so
+        // that a transient filter is the one constructed for the gateway
         exceptionFilter ??= this.exceptionFiltersContext.create(
           instance,
           hook,
           moduleKey,
+          STATIC_CONTEXT,
+          instanceWrapperId,
         );
-        this.handleLifecycleHookError(exceptionFilter, methodName, args, err);
+        return this.handleLifecycleHookError(
+          exceptionFilter,
+          methodName,
+          args,
+          err,
+        );
       };
       try {
         const result = hook.apply(instance, args);
@@ -595,7 +705,7 @@ export class WebSocketsController {
           ? (result as Promise<unknown>).catch(handleError)
           : result;
       } catch (err) {
-        handleError(err);
+        return handleError(err);
       }
     };
   }
@@ -616,7 +726,20 @@ export class WebSocketsController {
       methodName === 'handleDisconnect' ? disconnectReason : undefined;
     const host = new ExecutionContextHost([client, data, methodName]);
     host.setType('ws');
-    exceptionFilter.handle(err as Error, host);
+    // Nothing awaits a lifecycle hook, so an error leaving the filter, e.g.
+    // when its reply cannot be serialized, would end the process as an
+    // uncaught exception or an unhandled rejection. It is logged instead, as
+    // the adapters do for message handlers.
+    try {
+      const pending = exceptionFilter.handle(err as Error, host);
+      if (isFunction((pending as Promise<unknown>)?.then)) {
+        return Promise.resolve(pending).catch(filterError =>
+          this.logger.error(filterError),
+        );
+      }
+    } catch (filterError) {
+      this.logger.error(filterError);
+    }
   }
 
   private getGlobalScopedEnhancers(): InstanceWrapper[] {
@@ -691,4 +814,11 @@ export class WebSocketsController {
       ),
     );
   }
+}
+
+/** Whether a value can be put in a `WeakSet`. */
+function canBeHeldWeakly(value: unknown): value is object {
+  return (
+    (typeof value === 'object' && value !== null) || typeof value === 'function'
+  );
 }

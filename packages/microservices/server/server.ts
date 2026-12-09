@@ -18,7 +18,9 @@ import {
   mergeMap,
 } from 'rxjs/operators';
 import {
+  DEFAULT_GRACE_PERIOD,
   EVENT_HANDLER_REPLY_DEPRECATED,
+  MAX_TIMEOUT,
   NO_EVENT_HANDLER,
   UNSERIALIZABLE_PATTERN,
 } from '../constants.js';
@@ -43,9 +45,13 @@ import {
 } from '../interfaces/index.js';
 import { ConsumerSerializer } from '../interfaces/serializer.interface.js';
 import { IdentitySerializer } from '../serializers/identity.serializer.js';
-import { transformPatternToRoute } from '../utils/index.js';
+import {
+  exceedsPatternLimits,
+  transformPatternToRoute,
+} from '../utils/index.js';
 import { ITransportServer, Logger, type LoggerService } from '@nestjs/common';
 import {
+  isNil,
   isNumber,
   isString,
   loadPackage,
@@ -58,6 +64,9 @@ const MAX_PACKET_ID_LENGTH = 256;
 // Matches every text JSON.parse() accepts. A string pattern it does not match
 // (e.g. "user.created") is used as it is, as parsing it would only throw.
 const JSON_TEXT = /^\s*(?:[{["\-\d]|(?:true|false|null)\s*$)/;
+// Far longer than the route of any pattern within the limits of a route, and
+// short enough for parsing it to stay cheap
+const MAX_JSON_PATTERN_LENGTH = 1024 * 1024;
 
 /**
  * @publicApi
@@ -101,6 +110,12 @@ export abstract class Server<
     context: BaseRpcContext,
   ) => void;
   protected _status$ = new ReplaySubject<Status>(1);
+  /**
+   * Requests and events being handled. A request stays counted until its last
+   * reply has been published.
+   */
+  private handlersInFlight = 0;
+  private readonly handlersInFlightListeners = new Set<() => void>();
 
   /**
    * Returns an observable that emits status changes.
@@ -193,6 +208,11 @@ export abstract class Server<
   }
 
   public getHandlerByPattern(pattern: string): MessageHandler | null {
+    // A string pattern such as '1.0' or 'true' is stored as it is, but parsing
+    // it as json would turn it into another route, so it is tried first.
+    if (this.messageHandlers.has(pattern)) {
+      return this.messageHandlers.get(pattern)!;
+    }
     const route = this.getRouteFromPattern(pattern);
     return this.messageHandlers.has(route)
       ? this.messageHandlers.get(route)!
@@ -211,6 +231,9 @@ export abstract class Server<
     // The requester is answered with an error in place of a final reply that
     // cannot be published only once, as that error may fail to publish too
     let isFallbackQueued = false;
+    // The response stream has settled, so the queue holds its last reply
+    let isStreamSettled = false;
+    const settleHandlerInFlight = this.trackHandlerInFlight();
     const scheduleOnNextTick = (data: WritePacket) => {
       if (data.isDisposed && dataQueue.length > nextIndex) {
         dataQueue[dataQueue.length - 1].isDisposed = true;
@@ -244,6 +267,9 @@ export abstract class Server<
           dataQueue.length = 0;
           nextIndex = 0;
           isProcessing = false;
+          if (isStreamSettled) {
+            settleHandlerInFlight();
+          }
         });
       }
     };
@@ -253,17 +279,23 @@ export abstract class Server<
           scheduleOnNextTick({ err });
           return EMPTY;
         }),
-        finalize(() => scheduleOnNextTick({ isDisposed: true })),
+        finalize(() => {
+          isStreamSettled = true;
+          scheduleOnNextTick({ isDisposed: true });
+        }),
       )
       .subscribe((response: any) => scheduleOnNextTick({ response }));
   }
 
+  /**
+   * @param handler - the handler of `pattern`, if it was looked up already
+   */
   public async handleEvent(
     pattern: string,
     packet: ReadPacket,
     context: BaseRpcContext,
+    handler: MessageHandler | null = this.getHandlerByPattern(pattern),
   ): Promise<any> {
-    const handler = this.getHandlerByPattern(pattern);
     if (!handler) {
       return this.logger.error(NO_EVENT_HANDLER`${pattern}`);
     }
@@ -361,14 +393,85 @@ export abstract class Server<
     endHookContext: BaseRpcContext = context,
   ) {
     return this.onProcessingStartHook(this.transportId!, context, async () => {
+      const settleHandlerInFlight = this.trackHandlerInFlight();
       const runEndHook = this.createProcessingEndHookRunner(endHookContext);
-      try {
-        await fn(runEndHook);
-      } catch (err) {
+      const end = () => {
         runEndHook();
+        settleHandlerInFlight();
+      };
+      try {
+        await fn(end);
+      } catch (err) {
+        end();
         throw err;
       }
     });
+  }
+
+  /**
+   * Resolves once no request or event is being handled, or after
+   * `gracePeriod` milliseconds, whichever comes first. The period is 10
+   * seconds unless a number is given.
+   *
+   * A transport calls it from `close()`, after it has stopped receiving
+   * messages and before it closes its connection, so that the handlers in
+   * flight can finish and publish their replies. A handler whose stream never
+   * completes stays in flight, so the wait then lasts the whole period.
+   *
+   * A message counts from the moment its handling starts, once it has been
+   * deserialized. With an asynchronous deserializer, a message received right
+   * before `close()` may not be counted yet, so its handler can still run
+   * after the connection has been closed.
+   */
+  protected waitForHandlersInFlight(gracePeriod?: number): Promise<void> {
+    if (this.handlersInFlight === 0) {
+      return Promise.resolve();
+    }
+    const timeout = this.normalizeGracePeriod(gracePeriod);
+    return new Promise<void>(resolve => {
+      const stopWaiting = () => {
+        clearTimeout(timer);
+        this.handlersInFlightListeners.delete(stopWaiting);
+        resolve();
+      };
+      const timer = setTimeout(stopWaiting, timeout);
+      this.handlersInFlightListeners.add(stopWaiting);
+    });
+  }
+
+  /**
+   * Reads `gracePeriod` the same way for every transport: a value that is not
+   * a number (NaN, "10s") gets the default period rather than none, a string
+   * such as "5000" (e.g. from an environment variable) is a number, and a
+   * longer one than a timer supports (e.g. Infinity, to wait until the
+   * handlers are done) is capped.
+   */
+  protected normalizeGracePeriod(gracePeriod: unknown): number {
+    return Math.min(
+      isNil(gracePeriod) || isNaN(gracePeriod as number)
+        ? DEFAULT_GRACE_PERIOD
+        : Number(gracePeriod),
+      MAX_TIMEOUT,
+    );
+  }
+
+  /**
+   * Counts a handler as in flight until the returned function is called.
+   * Calling it again does nothing.
+   */
+  private trackHandlerInFlight(): () => void {
+    this.handlersInFlight++;
+    let isSettled = false;
+    return () => {
+      if (isSettled) {
+        return;
+      }
+      isSettled = true;
+      this.handlersInFlight--;
+      if (this.handlersInFlight === 0) {
+        this.handlersInFlightListeners.forEach(listener => listener());
+      }
+    };
   }
 
   /**
@@ -434,7 +537,10 @@ export abstract class Server<
     prop: Attribute,
     defaultValue: DefaultValue = undefined as DefaultValue,
   ) {
-    return obj && prop in obj ? (obj as any)[prop] : defaultValue;
+    // An option set to undefined (e.g. from an unset environment variable)
+    // takes the default, as an option that is left out does
+    const value = obj ? (obj as any)[prop] : undefined;
+    return value === undefined ? defaultValue : value;
   }
 
   protected handleError(error: string) {
@@ -493,7 +599,12 @@ export abstract class Server<
     let validPattern: MsPattern;
 
     try {
-      validPattern = JSON_TEXT.test(pattern) ? JSON.parse(pattern) : pattern;
+      // Parsing a longer one would cost many times its size, only for its
+      // route to say that it exceeds the limits of a route
+      validPattern =
+        pattern.length <= MAX_JSON_PATTERN_LENGTH && JSON_TEXT.test(pattern)
+          ? JSON.parse(pattern)
+          : pattern;
     } catch (error) {
       // Uses a fundamental object (`pattern` variable without any conversion)
       validPattern = pattern;
@@ -512,12 +623,20 @@ export abstract class Server<
    * `JSON.stringify` throw a `RangeError`, which must not escape the message
    * handler (as an unhandled promise rejection that terminates the process).
    *
+   * A pattern that exceeds the limits of a route is not serialized at all:
+   * its handler would be looked up by parsing the text again, at several
+   * times its size in memory, only for its route to say which limit it
+   * exceeds. That route is returned instead.
+   *
    * @param  {unknown} pattern - client pattern
    * @returns string
    */
   protected getPatternAsString(pattern: unknown): string {
     if (isString(pattern)) {
       return pattern;
+    }
+    if (exceedsPatternLimits(pattern)) {
+      return this.normalizePattern(pattern as MsPattern);
     }
     try {
       return JSON.stringify(pattern);

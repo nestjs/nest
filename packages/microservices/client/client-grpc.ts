@@ -1,17 +1,34 @@
 import { createRequire } from 'module';
-import { Observable, Subscription } from 'rxjs';
+import { Observable, Subscriber, Subscription } from 'rxjs';
 import { GRPC_DEFAULT_PROTO_LOADER, GRPC_DEFAULT_URL } from '../constants.js';
+import { GrpcStatus } from '../enums/index.js';
 import { InvalidGrpcPackageException } from '../errors/invalid-grpc-package.exception.js';
 import { InvalidGrpcServiceException } from '../errors/invalid-grpc-service.exception.js';
 import { InvalidProtoDefinitionException } from '../errors/invalid-proto-definition.exception.js';
 import { ChannelOptions } from '../external/grpc-options.interface.js';
 import { getGrpcPackageDefinition } from '../helpers/index.js';
 import { ClientGrpc, GrpcOptions } from '../interfaces/index.js';
+import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
-import { loadPackageSync, isFunction, isObject } from '@nestjs/common/internal';
+import {
+  loadPackageSync,
+  isFunction,
+  isNil,
+  isObject,
+} from '@nestjs/common/internal';
 
 const GRPC_CANCELLED = 'Cancelled';
+
+/**
+ * Values `@grpc/grpc-js` reads after the request: metadata, then call
+ * options. It does not skip a nil value: one before a `CallOptions` object
+ * hides that object, and one in front of the unary-response callback is
+ * taken as the call options and then read as `options.interceptors`.
+ */
+function getArgumentsAfterRequest(hookedArgs: any[]): any[] {
+  return hookedArgs.slice(1).filter(value => !isNil(value));
+}
 
 // To enable type safety for gRPC. This cant be uncommented by default
 // because it would require the user to install the @grpc/grpc-js package even if they dont use gRPC
@@ -93,10 +110,10 @@ export class ClientGrpcProxy
       throw new InvalidGrpcServiceException(name);
     }
 
-    const channelOptions: ChannelOptions =
-      this.options && this.options.channelOptions
-        ? this.options.channelOptions
-        : {};
+    // A copy, so the limits below never reach an object the caller may share
+    const channelOptions: ChannelOptions = {
+      ...this.options?.channelOptions,
+    };
     if (this.options && this.options.maxSendMessageLength) {
       channelOptions['grpc.max_send_message_length'] =
         this.options.maxSendMessageLength;
@@ -173,22 +190,25 @@ export class ClientGrpcProxy
         let isClientCanceled = false;
         let upstreamSubscription: Subscription | null = null;
 
-        const upstreamSubjectOrData = args[0];
-        const maybeMetadata = args[1];
+        const callArgs = this.applyDispatchHook(client, methodName, args);
+        const upstreamSubjectOrData = callArgs[0];
 
         const isUpstreamSubject =
           upstreamSubjectOrData && isFunction(upstreamSubjectOrData.subscribe);
 
         const call =
           isRequestStream && isUpstreamSubject
-            ? client![methodName](maybeMetadata)
-            : client![methodName](...args);
+            ? client![methodName](...getArgumentsAfterRequest(callArgs))
+            : client![methodName](
+                ...callArgs.slice(0, 1),
+                ...getArgumentsAfterRequest(callArgs),
+              );
 
         if (isRequestStream && isUpstreamSubject) {
-          upstreamSubscription = upstreamSubjectOrData.subscribe(
-            (val: unknown) => call.write(val),
-            (err: unknown) => observer.error(this.serializeError(err)),
-            () => call.end(),
+          upstreamSubscription = this.writeRequestStream(
+            call,
+            upstreamSubjectOrData,
+            observer,
           );
         }
         call.on('data', (data: any) => observer.next(data));
@@ -254,18 +274,18 @@ export class ClientGrpcProxy
               observer.complete();
             },
           ];
-          const maybeMetadata = args[1];
-          if (maybeMetadata) {
-            callArgs.unshift(maybeMetadata);
-          }
+          callArgs.unshift(
+            ...getArgumentsAfterRequest(
+              this.applyDispatchHook(client, methodName, args),
+            ),
+          );
           const call = client[methodName](...callArgs);
 
-          const upstreamSubscription: Subscription =
-            upstreamSubjectOrData.subscribe(
-              (val: unknown) => call.write(val),
-              (err: unknown) => observer.error(this.serializeError(err)),
-              () => call.end(),
-            );
+          const upstreamSubscription: Subscription = this.writeRequestStream(
+            call,
+            upstreamSubjectOrData,
+            observer,
+          );
 
           return () => {
             upstreamSubscription.unsubscribe();
@@ -277,13 +297,18 @@ export class ClientGrpcProxy
         });
       }
       return new Observable(observer => {
-        const call = client[methodName](...args, (error: any, data: any) => {
-          if (error) {
-            return observer.error(this.serializeError(error));
-          }
-          observer.next(data);
-          observer.complete();
-        });
+        const callArgs = this.applyDispatchHook(client, methodName, args);
+        const call = client[methodName](
+          ...callArgs.slice(0, 1),
+          ...getArgumentsAfterRequest(callArgs),
+          (error: any, data: any) => {
+            if (error) {
+              return observer.error(this.serializeError(error));
+            }
+            observer.next(data);
+            observer.complete();
+          },
+        );
 
         return () => {
           if (!call.finished) {
@@ -292,6 +317,87 @@ export class ClientGrpcProxy
         };
       });
     };
+  }
+
+  /**
+   * Writes the values of a request stream to the call, and ends the call once
+   * the stream completes.
+   *
+   * The call is an object mode stream, whose "write" throws on null where
+   * nothing catches it, so null fails the call instead, as a null response
+   * does on the server. What a request stream emits synchronously after the
+   * null, while it cannot be unsubscribed from yet, is not sent either, so
+   * the server cannot take the rest of the stream for all of it.
+   */
+  protected writeRequestStream(
+    call: any,
+    upstream: any,
+    observer: Subscriber<unknown>,
+  ): Subscription {
+    let isFailed = false;
+    return upstream.subscribe(
+      (val: unknown) => {
+        if (isFailed) {
+          return;
+        }
+        if (val === null) {
+          isFailed = true;
+          return observer.error(
+            this.serializeError(this.createNullRequestError()),
+          );
+        }
+        call.write(val);
+      },
+      (err: unknown) => observer.error(this.serializeError(err)),
+      () => !isFailed && call.end(),
+    );
+  }
+
+  private createNullRequestError() {
+    const details = 'The request stream emitted a null value';
+    return Object.assign(new Error(details), {
+      code: GrpcStatus.INTERNAL,
+      details,
+    });
+  }
+
+  /**
+   * Runs the dispatch hook for a call - gRPC calls do not go through `send()`
+   * or `emit()` - once per subscription, in the subscriber's context.
+   *
+   * Returns the arguments to make the call with: the caller's, with the
+   * metadata the hook attached added to the call's `Metadata` under every key
+   * the caller did not set. A `Metadata` the caller passed is cloned rather
+   * than changed, as it may be reused for other calls.
+   */
+  protected applyDispatchHook(
+    client: any,
+    methodName: string,
+    args: any[],
+  ): any[] {
+    if (!this.onDispatchHook) {
+      return args;
+    }
+    // A gRPC method is known by its path, e.g. "/hero.HeroesService/FindOne"
+    const pattern = client[methodName]?.path ?? methodName;
+    const packet = this.createPacket(pattern, args[0]);
+    if (!hasPacketMetadata(packet.metadata)) {
+      return args;
+    }
+    const [data, maybeMetadata, ...rest] = args;
+    const isMetadata = maybeMetadata instanceof grpcPackage.Metadata;
+    const metadata = isMetadata
+      ? maybeMetadata.clone()
+      : new grpcPackage.Metadata();
+    for (const [key, value] of Object.entries(packet.metadata)) {
+      if (metadata.get(key).length === 0) {
+        metadata.set(key, value);
+      }
+    }
+    // Call options passed in place of the metadata move one place along
+    return isMetadata || isNil(maybeMetadata)
+      ? [data, metadata, ...rest]
+      : [data, metadata, maybeMetadata, ...rest];
   }
 
   public createClients(): any[] {

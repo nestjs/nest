@@ -18,7 +18,13 @@ export class KafkaParser {
 
   constructor(config?: KafkaParserConfig) {
     this.keepBinary = (config && config.keepBinary) || false;
-    this.maxMessageSize = config?.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE;
+    // Not a number (e.g. NaN from "Number(process.env.UNSET)") gets the
+    // default as well: "messageSize > NaN" is never true
+    const maxMessageSize = config?.maxMessageSize;
+    this.maxMessageSize =
+      isNil(maxMessageSize) || isNaN(maxMessageSize)
+        ? DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
   }
 
   public parse<T = any>(data: any): T {
@@ -46,7 +52,7 @@ export class KafkaParser {
       for (const key of Object.keys(data.headers)) {
         result.headers[key] = TRANSPORT_HEADERS.includes(key)
           ? this.decodeAsString(data.headers[key])
-          : this.decode(data.headers[key]);
+          : this.decodeHeader(data.headers[key]);
       }
     } else {
       result.headers = {};
@@ -84,6 +90,16 @@ export class KafkaParser {
 
   protected decodeAsString(value: Buffer): string | null {
     return isNil(value) ? null : value.toString();
+  }
+
+  protected decodeHeader(
+    value: Buffer | Buffer[],
+  ): object | string | null | Buffer {
+    // kafkajs collects the values of a repeated header in an array. Decoded
+    // as one value, they would be joined into a single comma-separated string
+    return Array.isArray(value)
+      ? value.map(item => this.decode(item))
+      : this.decode(value);
   }
 
   protected getMessageSize(data: any): number {

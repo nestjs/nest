@@ -1,10 +1,11 @@
+import { isUtf8 } from 'buffer';
 import {
   defaultIfEmpty,
   finalize,
   isObservable,
   lastValueFrom,
   Observable,
-  ReplaySubject,
+  Subject,
 } from 'rxjs';
 import {
   KAFKA_DEFAULT_BROKER,
@@ -23,6 +24,7 @@ import {
   Consumer,
   ConsumerConfig,
   EachMessagePayload,
+  IHeaders,
   Kafka,
   KafkaConfig,
   KafkaMessage,
@@ -39,12 +41,21 @@ import {
   TransportId,
 } from '../interfaces/index.js';
 import { KafkaRequestSerializer } from '../serializers/kafka-request.serializer.js';
+import { toPacketMetadata } from '../utils/packet-metadata.utils.js';
 import { Server } from './server.js';
 import { Logger } from '@nestjs/common';
 import { isNil, isString } from '@nestjs/common/internal';
 
 // Topic names the broker accepts
 const KAFKA_TOPIC_NAME_REGEX = /^[a-zA-Z0-9._-]{1,249}$/;
+// The errors kafkajs tells by their name and never retries: a message handler
+// that rejects with one of them stops the consumer, which is not restarted
+const KAFKA_UNRECOVERABLE_ERRORS = [
+  'RangeError',
+  'ReferenceError',
+  'SyntaxError',
+  'TypeError',
+];
 
 /**
  * @publicApi
@@ -63,6 +74,7 @@ export class ServerKafka extends Server<never, KafkaStatus> {
   protected brokers: string[] | BrokersFunction;
   protected clientId: string;
   protected groupId: string;
+  private closeCount = 0;
 
   constructor(protected readonly options: Required<KafkaOptions>['options']) {
     super();
@@ -110,8 +122,16 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     callback.isEventHandler = isEventHandler;
     callback.extras = extras;
 
-    if (messageHandlers.has(pattern) && isEventHandler) {
-      const headRef = messageHandlers.get(pattern)!;
+    const key =
+      [...messageHandlers.keys()].find(
+        registered =>
+          registered instanceof RegExp &&
+          registered.source === pattern.source &&
+          registered.flags === pattern.flags,
+      ) ?? pattern;
+
+    if (messageHandlers.has(key) && isEventHandler) {
+      const headRef = messageHandlers.get(key)!;
       const getTail = (handler: MessageHandler) =>
         handler?.next ? getTail(handler.next) : handler;
 
@@ -125,8 +145,15 @@ export class ServerKafka extends Server<never, KafkaStatus> {
   public async listen(
     callback: (err?: unknown, ...optionalParams: unknown[]) => void,
   ): Promise<void> {
+    const closeCount = this.closeCount;
     try {
-      this.client = await this.createClient();
+      const client = await this.createClient<Kafka>();
+      // The client holds no connection until its consumer and producer connect
+      if (this.closeCount !== closeCount) {
+        callback(new Error('Connection closed'));
+        return;
+      }
+      this.client = client;
       await this.start(callback);
     } catch (err) {
       callback(err);
@@ -134,26 +161,70 @@ export class ServerKafka extends Server<never, KafkaStatus> {
   }
 
   public async close(): Promise<void> {
-    this.consumer && (await this.consumer.disconnect());
-    this.producer && (await this.producer.disconnect());
-    this.consumer = null;
-    this.producer = null;
-    this.client = null;
+    this.closeCount++;
+    // The consumer goes first. Its callbacks can finish before the response
+    // streams and queued publishes, so allow those to drain, for "gracePeriod"
+    // at most, before closing the producer. The producer is disconnected even
+    // if the consumer fails.
+    let consumerFailed = false;
+    let consumerError: unknown;
+    try {
+      await this.consumer?.disconnect();
+      if (this.producer) {
+        await this.waitForHandlersInFlight(
+          this.getOptionsProp(this.options, 'gracePeriod'),
+        );
+      }
+    } catch (err) {
+      consumerFailed = true;
+      consumerError = err;
+    }
+    try {
+      await this.producer?.disconnect();
+    } catch (err) {
+      if (!consumerFailed) {
+        throw err;
+      }
+      this.logger.error(err);
+    } finally {
+      this.consumer = null;
+      this.producer = null;
+      this.client = null;
+    }
+    if (consumerFailed) {
+      throw consumerError;
+    }
   }
 
   public async start(callback: () => void): Promise<void> {
+    const closeCount = this.closeCount;
     const consumerOptions = {
       ...(this.options.consumer || {}),
       groupId: this.groupId,
     };
-    this.consumer = this.client!.consumer(consumerOptions);
-    this.producer = this.client!.producer(this.options.producer);
+    const consumer = (this.consumer = this.client!.consumer(consumerOptions));
+    const producer = (this.producer = this.client!.producer(
+      this.options.producer,
+    ));
     this.registerConsumerEventListeners();
     this.registerProducerEventListeners();
 
-    await this.consumer.connect();
-    await this.producer.connect();
-    await this.bindEvents(this.consumer);
+    // `close()` may run while these connect. It disconnects them, but a
+    // connect (or "run", which joins the group) already under way can still
+    // finish afterwards.
+    const stopIfClosed = async () => {
+      if (this.closeCount === closeCount) {
+        return;
+      }
+      await Promise.allSettled([consumer.disconnect(), producer.disconnect()]);
+      throw new Error('Connection closed');
+    };
+    await consumer.connect();
+    await stopIfClosed();
+    await producer.connect();
+    await stopIfClosed();
+    await this.bindEvents(consumer);
+    await stopIfClosed();
     callback();
   }
 
@@ -245,6 +316,54 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     return null;
   }
 
+  /**
+   * A regex pattern also matches the topic this server replies on
+   * ("orders.created.reply"), so the server consumes its own replies. Those
+   * are skipped unless the regex that matches them targets reply topics only.
+   */
+  private isOwnReply(
+    topic: string,
+    correlationId: unknown,
+    replyTopic: unknown,
+  ) {
+    const replySuffix = '.reply';
+    if (
+      !topic.endsWith(replySuffix) ||
+      isNil(correlationId) ||
+      !isNil(replyTopic) ||
+      super.getHandlerByPattern(topic)
+    ) {
+      return false;
+    }
+    const patterns = [...this.messageHandlers.keys()] as (string | RegExp)[];
+    const pattern = patterns.find(
+      key => key instanceof RegExp && this.isPatternMatch(key, topic),
+    );
+    return (
+      pattern instanceof RegExp &&
+      this.isPatternMatch(pattern, topic.slice(0, -replySuffix.length))
+    );
+  }
+
+  /**
+   * Whether a request may be answered on the reply topic it names. A reply is
+   * published with the credentials of this server and has no envelope, so on
+   * a topic this server handles it would run that topic's handlers as an
+   * event (unless it is skipped as one of the server's own replies, see
+   * `isOwnReply`). kafkajs also keeps state per topic in plain objects, which
+   * a topic named after an `Object.prototype` property (`__proto__`) reaches
+   * through their prototype.
+   */
+  protected canReplyOn(replyTopic: string, correlationId: unknown): boolean {
+    if (replyTopic in {}) {
+      return false;
+    }
+    return (
+      !this.getHandlerByPattern(replyTopic) ||
+      this.isOwnReply(replyTopic, correlationId, undefined)
+    );
+  }
+
   private isPatternMatch(pattern: RegExp, route: string): boolean {
     pattern.lastIndex = 0;
     const isMatch = pattern.test(route);
@@ -253,7 +372,35 @@ export class ServerKafka extends Server<never, KafkaStatus> {
   }
 
   public getMessageHandler() {
-    return async (payload: EachMessagePayload) => this.handleMessage(payload);
+    return async (payload: EachMessagePayload) => {
+      try {
+        return await this.handleMessage(payload);
+      } catch (err) {
+        throw this.toRetriableError(err);
+      }
+    };
+  }
+
+  /**
+   * Returns what the `eachMessage` callback rejects with when handling a
+   * message failed with `err`.
+   *
+   * kafkajs delivers a message again when its handler rejects, and restarts
+   * the consumer once the retries are exhausted, except for the errors it
+   * takes for a bug in its own code: one message failing with one of those
+   * would leave the consumer stopped, for every topic. An exception filter
+   * that throws (as one written for HTTP does when given an RPC context) or
+   * that passes on the handler's own error rejects with such an error, so it
+   * reaches kafkajs as a plain error with the same message and stack, and the
+   * original error as its cause.
+   */
+  private toRetriableError(err: any): unknown {
+    if (!KAFKA_UNRECOVERABLE_ERRORS.includes(err?.name)) {
+      return err;
+    }
+    const retriableError = new Error(err.message, { cause: err });
+    retriableError.stack = err.stack;
+    return retriableError;
   }
 
   public getPublisher(
@@ -280,7 +427,8 @@ export class ServerKafka extends Server<never, KafkaStatus> {
    * with, an error included, is published to the reply topic. Any other
    * message is handled as an event (see `handleEvent`), also when its
    * handler is a `@MessagePattern()` one, so that such handlers can consume
-   * topics written by producers that do not add these headers.
+   * topics written by producers that do not add these headers. The server's
+   * own replies that a regex pattern matches are skipped (see `isOwnReply`).
    */
   public async handleMessage(payload: EachMessagePayload) {
     const channel = payload.topic;
@@ -302,6 +450,9 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     const correlationId = headers[KafkaHeaders.CORRELATION_ID];
     const replyTopic = headers[KafkaHeaders.REPLY_TOPIC];
     const replyPartition = headers[KafkaHeaders.REPLY_PARTITION];
+    if (this.isOwnReply(channel, correlationId, replyTopic)) {
+      return;
+    }
 
     const packet = await this.deserializer.deserialize(rawMessage, { channel });
     const kafkaContext = new KafkaContext([
@@ -311,6 +462,7 @@ export class ServerKafka extends Server<never, KafkaStatus> {
       this.consumer!,
       payload.heartbeat,
       this.producer!,
+      this.readMetadata(payload.message.headers),
     ]);
     const handler = this.getHandlerByPattern(packet.pattern);
     // if the correlation id or reply topic is not set
@@ -318,12 +470,27 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     if (handler?.isEventHandler || !correlationId || !replyTopic) {
       return this.handleEvent(packet.pattern, packet, kafkaContext);
     }
+    // The sender picks the correlation id too, and every reply carries a copy
+    // of it, so it is held to the limit the other transports put on an id
+    try {
+      this.assertValidPacketId(correlationId);
+    } catch (err) {
+      // A rejection would make kafkajs redeliver the message forever
+      return this.logger.error(
+        `The correlation id of the message is not valid (${err.message}), so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
+      );
+    }
     // The sender picks the reply topic. kafkajs keeps every topic a producer
     // is asked to send to, so one it cannot encode (such as a name longer
     // than a Kafka string) would fail every later reply of the producer too.
     if (!isString(replyTopic) || !KAFKA_TOPIC_NAME_REGEX.test(replyTopic)) {
       return this.logger.error(
         `The reply topic of the message is not a valid topic name, so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
+      );
+    }
+    if (!this.canReplyOn(replyTopic, correlationId)) {
+      return this.logger.error(
+        `The reply topic of the message is one this server does not reply on, so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
       );
     }
 
@@ -347,13 +514,28 @@ export class ServerKafka extends Server<never, KafkaStatus> {
           handler(packet.data, kafkaContext),
         );
 
-        const replayStream$ = new ReplaySubject();
-        await this.combineStreamsAndThrowIfRetriable(response$, replayStream$);
+        const replyStream$ =
+          await this.combineStreamsAndThrowIfRetriable(response$);
         // Requesters have always received null for a stream that completes
         // without emitting, so it still replies with an undefined response
-        return replayStream$.pipe(defaultIfEmpty(undefined));
+        return replyStream$.pipe(defaultIfEmpty(undefined));
       },
       publish,
+    );
+  }
+
+  /**
+   * Reads the packet metadata off the headers of a message as the broker
+   * delivered them, before the parser decodes them: every header with a
+   * single value that is UTF-8 text. A repeated header (an array) or one with
+   * binary content has no `PacketMetadata` form.
+   */
+  protected readMetadata(headers: IHeaders | undefined) {
+    return toPacketMetadata(
+      Object.entries(headers ?? {}).map(([key, value]) => [
+        key,
+        Buffer.isBuffer(value) && isUtf8(value) ? value.toString() : value,
+      ]),
     );
   }
 
@@ -379,37 +561,60 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     throw new Error('Method is not supported for Kafka server');
   }
 
-  private combineStreamsAndThrowIfRetriable(
-    response$: Observable<any>,
-    replayStream$: ReplaySubject<unknown>,
-  ) {
-    return new Promise<void>((resolve, reject) => {
+  /**
+   * Subscribes to the response of a request and settles once it emits, fails
+   * or completes. A retriable exception that comes before any value rejects,
+   * which makes kafkajs deliver the message again; otherwise it resolves with
+   * the stream to reply with.
+   *
+   * That stream is subscribed to after the response, so it replays what the
+   * response emitted until then, once. Later values are only passed on: a
+   * long stream is not kept in memory until it completes.
+   */
+  private combineStreamsAndThrowIfRetriable(response$: Observable<any>) {
+    return new Promise<Observable<unknown>>((resolve, reject) => {
       let isPromiseResolved = false;
+      let pendingValues: unknown[] | null = [];
+      const stream$ = new Subject<unknown>();
+      const replyStream$ = new Observable<unknown>(subscriber => {
+        const values = pendingValues ?? [];
+        // A value emitted while these are replayed is appended to them
+        for (let i = 0; i < values.length && !subscriber.closed; i++) {
+          subscriber.next(values[i]);
+        }
+        pendingValues = null;
+        // A subject that has failed or completed tells a late subscriber so
+        return stream$.subscribe(subscriber);
+      });
+      const settle = () => {
+        if (!isPromiseResolved) {
+          isPromiseResolved = true;
+          resolve(replyStream$);
+        }
+      };
       response$.subscribe({
         next: val => {
-          replayStream$.next(val);
-          if (!isPromiseResolved) {
-            isPromiseResolved = true;
-            resolve();
+          if (pendingValues) {
+            pendingValues.push(val);
+          } else {
+            stream$.next(val);
           }
+          settle();
         },
         error: err => {
           if (err instanceof KafkaRetriableException && !isPromiseResolved) {
             isPromiseResolved = true;
             reject(err);
           } else {
-            resolve();
+            settle();
           }
-          replayStream$.error(err);
+          stream$.error(err);
         },
         complete: () => {
-          replayStream$.complete();
+          stream$.complete();
           // A stream that completes without emitting must still settle the
           // promise, or the handler never publishes and the span never closes.
-          if (!isPromiseResolved) {
-            isPromiseResolved = true;
-            resolve();
-          }
+          settle();
         },
       });
     });
@@ -423,6 +628,11 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     context: KafkaContext,
   ): Promise<RecordMetadata[]> {
     const outgoingMessage = await this.serializer.serialize(message.response);
+    // The headers of a reply can come from the request (as with a handler
+    // that returns what it received), and a reply topic among them would make
+    // the reply read as a request to whoever consumes it
+    delete outgoingMessage.headers?.[KafkaHeaders.REPLY_TOPIC];
+    delete outgoingMessage.headers?.[KafkaHeaders.REPLY_PARTITION];
     this.assignReplyPartition(replyPartition, outgoingMessage);
     this.assignCorrelationIdHeader(correlationId, outgoingMessage);
     this.assignErrorHeader(message, outgoingMessage);

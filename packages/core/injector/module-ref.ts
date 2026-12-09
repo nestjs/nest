@@ -1,4 +1,5 @@
 import { type IntrospectionResult, Scope, type Type } from '@nestjs/common';
+import { randomStringGenerator } from '@nestjs/common/internal';
 import { RequestScopedCreateException } from '../errors/exceptions/request-scoped-create.exception.js';
 import { getClassScope } from '../helpers/get-class-scope.js';
 import { isDurable } from '../helpers/is-durable.js';
@@ -7,7 +8,11 @@ import { STATIC_CONTEXT } from './constants.js';
 import { NestContainer } from './container.js';
 import { Injector } from './injector.js';
 import { InstanceLinksHost } from './instance-links-host.js';
-import { ContextId, InstanceWrapper } from './instance-wrapper.js';
+import {
+  ContextId,
+  INSTANCE_ID_SYMBOL,
+  InstanceWrapper,
+} from './instance-wrapper.js';
 import { Module } from './module.js';
 
 export interface ModuleRefGetOrResolveOpts {
@@ -146,7 +151,11 @@ export abstract class ModuleRef extends AbstractInstanceResolver {
   public introspect<T = any>(
     token: Type<T> | string | symbol,
   ): IntrospectionResult {
-    const { wrapperRef } = this.instanceLinksHost.get(token);
+    const { wrapperRef: wrapper } = this.instanceLinksHost.get(token);
+    // An alias (`useExisting`) has the scope of the provider it stands for
+    const wrapperRef = wrapper.isAlias
+      ? this.injector.getAliasedWrapper(wrapper)
+      : wrapper;
 
     let scope = Scope.DEFAULT;
     if (!wrapperRef.isDependencyTreeStatic()) {
@@ -173,6 +182,10 @@ export abstract class ModuleRef extends AbstractInstanceResolver {
       scope: getClassScope(type),
       durable: isDurable(type),
       host: moduleRef,
+      // Thrown away once the instance is created, and never a node of the
+      // serialized graph, so it takes no deterministic id (snapshot mode)
+      // from a registry that would grow with every call
+      [INSTANCE_ID_SYMBOL]: randomStringGenerator(),
     });
 
     if (type?.prototype) {
@@ -196,6 +209,19 @@ export abstract class ModuleRef extends AbstractInstanceResolver {
               inquirer: wrapper,
             },
           );
+          // In the static context, a request-scoped provider is a placeholder
+          // that is never constructed and is shared by every caller. Unlike a
+          // constructor parameter, one injected into a property (of the class
+          // or of one of its dependencies) does not skip this callback, so
+          // return without creating the instance, and create() rejects below
+          if (
+            (contextId ?? STATIC_CONTEXT) === STATIC_CONTEXT &&
+            wrapper.introspectDepsAttribute(dependencies =>
+              dependencies.some(item => !item.isDependencyTreeStatic()),
+            )
+          ) {
+            return;
+          }
           await this.injector.waitForDeferredLoads(contextId ?? STATIC_CONTEXT);
           const instance = new type(...instances);
           this.injector.applyProperties(instance, properties);

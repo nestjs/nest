@@ -5,8 +5,11 @@ import {
   StreamableFile,
 } from '@nestjs/common';
 import { EventEmitter } from 'events';
+import { PassThrough, Readable } from 'stream';
 import { lastValueFrom, of, throwError } from 'rxjs';
 import { FileStreamInterceptor } from '../../../multipart/interceptors/file-stream.interceptor.js';
+import { UPLOAD_DISCARDED_MESSAGE } from '../../../multipart/multipart/multipart.constants.js';
+import { MultipartError } from '../../../multipart/multipart/multipart.error.js';
 import {
   createContext,
   createFakeRequest,
@@ -16,7 +19,7 @@ import {
 
 describe('FileStreamInterceptor', () => {
   const handler: CallHandler = { handle: () => of('test') };
-  const createReply = () => ({ raw: new EventEmitter() });
+  const createReply = () => ({ raw: new PassThrough() });
 
   it('should return metatype with expected structure', () => {
     const targetClass = FileStreamInterceptor('file');
@@ -44,6 +47,27 @@ describe('FileStreamInterceptor', () => {
     expect(Buffer.concat(chunks).toString()).toBe('streamed');
   });
 
+  it('should close the gaps that array indexes leave in req.body', async () => {
+    const target = new (FileStreamInterceptor('upload'))();
+    const req = createFakeRequest([
+      field('tags[3]', 'b'),
+      field('tags[1]', 'a'),
+      file('upload'),
+    ]);
+    await target.intercept(createContext(req, createReply()), handler);
+    expect(req.body.tags).toEqual(['a', 'b']);
+    req.file.stream.resume();
+  });
+
+  it('should stop parsing once the file has been read', async () => {
+    const target = new (FileStreamInterceptor('upload'))();
+    const req = createFakeRequest([file('upload', 'streamed')]);
+    await target.intercept(createContext(req, createReply()), handler);
+    expect(req.raw.unpipe).not.toHaveBeenCalled();
+    req.file.stream.resume();
+    await vi.waitFor(() => expect(req.raw.unpipe).toHaveBeenCalled());
+  });
+
   it('should leave req.files undefined', async () => {
     const target = new (FileStreamInterceptor('upload'))();
     const req = createFakeRequest([file('upload')]);
@@ -68,7 +92,11 @@ describe('FileStreamInterceptor', () => {
       for await (const _ of req.file.stream) {
         // consume
       }
-    }).rejects.toEqual(new PayloadTooLargeException('File too large'));
+    }).rejects.toEqual(
+      new PayloadTooLargeException('File too large', {
+        cause: new MultipartError('LIMIT_FILE_SIZE', 'upload'),
+      }),
+    );
   });
 
   it('should fail the stream once the file goes over fileSize', async () => {
@@ -83,7 +111,11 @@ describe('FileStreamInterceptor', () => {
       for await (const _ of req.file.stream) {
         // consume
       }
-    }).rejects.toEqual(new PayloadTooLargeException('File too large'));
+    }).rejects.toEqual(
+      new PayloadTooLargeException('File too large', {
+        cause: new MultipartError('LIMIT_FILE_SIZE', 'upload'),
+      }),
+    );
   });
 
   it('should apply the field name limits to the fields before the file', async () => {
@@ -99,7 +131,9 @@ describe('FileStreamInterceptor', () => {
         handler,
       ),
     ).rejects.toEqual(
-      new BadRequestException('Field name nesting too deep - a[b][c]'),
+      new BadRequestException('Field name nesting too deep - a[b][c]', {
+        cause: new MultipartError('LIMIT_FIELD_NESTING', 'a[b][c]'),
+      }),
     );
     await expect(
       target.intercept(
@@ -110,7 +144,9 @@ describe('FileStreamInterceptor', () => {
         handler,
       ),
     ).rejects.toEqual(
-      new BadRequestException('Field name array index too large - a[3]'),
+      new BadRequestException('Field name array index too large - a[3]', {
+        cause: new MultipartError('LIMIT_FIELD_ARRAY_INDEX', 'a[3]'),
+      }),
     );
   });
 
@@ -125,7 +161,9 @@ describe('FileStreamInterceptor', () => {
         handler,
       ),
     ).rejects.toEqual(
-      new BadRequestException('Field name array index too large - a[1001]'),
+      new BadRequestException('Field name array index too large - a[1001]', {
+        cause: new MultipartError('LIMIT_FIELD_ARRAY_INDEX', 'a[1001]'),
+      }),
     );
   });
 
@@ -134,7 +172,67 @@ describe('FileStreamInterceptor', () => {
     const req = createFakeRequest([file('other')]);
     await expect(
       target.intercept(createContext(req, createReply()), handler),
-    ).rejects.toEqual(new BadRequestException('Unexpected file field - other'));
+    ).rejects.toEqual(
+      new BadRequestException('Unexpected file field - other', {
+        cause: new MultipartError('LIMIT_UNEXPECTED_FILE', 'other'),
+      }),
+    );
+  });
+
+  describe('when the parser never finishes the form', () => {
+    it('should fail once the client disconnects', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([]);
+      const socket = new EventEmitter();
+      req.raw.socket = socket;
+      req.parts = () =>
+        (async function* () {
+          yield {
+            type: 'field',
+            fieldname: 'note',
+            value: 'before',
+            mimetype: 'text/plain',
+            encoding: '7bit',
+            fieldnameTruncated: false,
+            valueTruncated: false,
+          };
+          // A part whose headers never end: busboy never emits it.
+          await new Promise(() => undefined);
+        })();
+
+      const result = target.intercept(
+        createContext(req, createReply()),
+        handler,
+      );
+      await new Promise(resolve => setImmediate(resolve));
+
+      socket.emit('close');
+      await expect(result).rejects.toEqual(
+        new BadRequestException('Multipart: Unexpected end of form'),
+      );
+      expect(socket.listenerCount('close')).toBe(0);
+    });
+
+    it('should stop watching the connection once the file stream is handed over', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([file('upload')]);
+      const socket = new EventEmitter();
+      req.raw.socket = socket;
+
+      await target.intercept(createContext(req, createReply()), handler);
+      expect(socket.listenerCount('close')).toBe(0);
+      req.file.stream.resume();
+    });
+
+    it('should stop watching the connection when the form has no matching file', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([field('note', 'only-text')]);
+      const socket = new EventEmitter();
+      req.raw.socket = socket;
+
+      await target.intercept(createContext(req, createReply()), handler);
+      expect(socket.listenerCount('close')).toBe(0);
+    });
   });
 
   describe('when the handler leaves the stream unread', () => {
@@ -178,6 +276,108 @@ describe('FileStreamInterceptor', () => {
       expect(req.raw.unpipe).not.toHaveBeenCalled();
       reply.raw.emit('close');
       expect(req.raw.unpipe).toHaveBeenCalled();
+    });
+  });
+
+  describe('when the rest of the upload is discarded while the handler reads it', () => {
+    /** A request whose file is still arriving: its stream does not end. */
+    const createUploadingRequest = () => {
+      const req = createFakeRequest([]);
+      const stream = new Readable({ read() {} });
+      stream.push('first chunk');
+      // @fastify/multipart always listens for file stream errors.
+      stream.on('error', () => undefined);
+      req.parts = () =>
+        (async function* () {
+          yield {
+            type: 'file',
+            fieldname: 'upload',
+            filename: 'a.bin',
+            encoding: '7bit',
+            mimetype: 'application/octet-stream',
+            file: stream,
+          };
+        })();
+      return { req, stream };
+    };
+
+    it('should fail the stream once the response is sent', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const { req, stream } = createUploadingRequest();
+      const reply = createReply();
+      await target.intercept(createContext(req, reply), handler);
+      expect(stream.destroyed).toBe(false);
+
+      reply.raw.emit('close');
+      expect(stream.destroyed).toBe(true);
+      expect(stream.errored?.message).toBe(UPLOAD_DISCARDED_MESSAGE);
+      expect(req.raw.unpipe).toHaveBeenCalled();
+    });
+
+    it('should fail the stream when the connection of a pipelined request closes', async () => {
+      // A response queued behind an unread one on the same connection: it has
+      // no socket of its own, and may never be closed itself
+      const connection = Object.assign(new EventEmitter(), {
+        destroyed: false,
+      });
+      const target = new (FileStreamInterceptor('upload'))();
+      const { req, stream } = createUploadingRequest();
+      req.raw.socket = connection;
+      const reply = {
+        raw: Object.assign(new PassThrough(), { req: req.raw }),
+      };
+      await target.intercept(createContext(req, reply), handler);
+      expect(stream.destroyed).toBe(false);
+
+      connection.emit('close');
+      expect(stream.destroyed).toBe(true);
+      expect(stream.errored?.message).toBe(UPLOAD_DISCARDED_MESSAGE);
+      expect(req.raw.unpipe).toHaveBeenCalled();
+    });
+
+    it('should fail the stream before the result of the handler is sent', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const { req, stream } = createUploadingRequest();
+      const result$ = await target.intercept(
+        createContext(req, createReply()),
+        handler,
+      );
+      expect(await lastValueFrom(result$)).toBe('test');
+      expect(stream.errored?.message).toBe(UPLOAD_DISCARDED_MESSAGE);
+    });
+
+    it('should fail the stream at once when the response was sent already', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const { req, stream } = createUploadingRequest();
+      const reply = {
+        raw: Object.assign(new EventEmitter(), { writableFinished: true }),
+      };
+      await target.intercept(createContext(req, reply), handler);
+      expect(stream.errored?.message).toBe(UPLOAD_DISCARDED_MESSAGE);
+    });
+
+    it('should leave a stream that was read to its end', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([file('upload', 'streamed')]);
+      const reply = createReply();
+      await target.intercept(createContext(req, reply), handler);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req.file.stream) {
+        chunks.push(chunk);
+      }
+      reply.raw.emit('close');
+      expect(req.file.stream.errored).toBeNull();
+      expect(Buffer.concat(chunks).toString()).toBe('streamed');
+    });
+
+    it('should leave the stream of a request that was destroyed', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const { req, stream } = createUploadingRequest();
+      const reply = createReply();
+      await target.intercept(createContext(req, reply), handler);
+      req.raw.destroy();
+      reply.raw.emit('close');
+      expect(stream.destroyed).toBe(false);
     });
   });
 });

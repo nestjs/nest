@@ -25,6 +25,13 @@ describe.each(adapters('express', 'node'))(
       await app.close();
     });
 
+    it('should let a request-scoped provider reach the response through req.res', async () => {
+      const res = await request(app.getHttpServer()).get('/request-scoped');
+
+      expect(res.status).toBe(200);
+      expect(res.headers['x-from-provider']).toBe('yes');
+    });
+
     it('should send @Redirect() with an encoded Location, a short note and "Vary: Accept"', async () => {
       const res = await request(app.getHttpServer()).get('/redirect');
 
@@ -60,6 +67,13 @@ describe.each(adapters('express', 'node'))(
       expect(res.status).toBe(302);
       expect(res.headers.location).toBe('/target?from=a%20b');
       expect(res.text ?? '').toBe('');
+    });
+
+    it('should add the charset to a Content-Type set with @Header()', async () => {
+      const res = await request(app.getHttpServer()).get('/html-header');
+
+      expect(res.headers['content-type']).toBe('text/html; charset=utf-8');
+      expect(res.text).toBe('<p>zażółć</p>');
     });
 
     it.each([

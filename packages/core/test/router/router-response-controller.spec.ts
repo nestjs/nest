@@ -3,6 +3,7 @@ import { IncomingMessage, ServerResponse } from 'http';
 import {
   concat,
   EMPTY,
+  from,
   NEVER,
   Observable,
   of,
@@ -13,15 +14,22 @@ import { EventEmitter } from 'events';
 import { PassThrough, Writable } from 'stream';
 import {
   BadRequestException,
+  HttpException,
   HttpStatus,
+  InternalServerErrorException,
   IntrinsicException,
   Logger,
+  NotFoundException,
   type MessageEvent,
   RequestMethod,
   SSE_ABORT_CONTROLLER,
+  StreamableFile,
 } from '../../../common/index.js';
 import { InterceptorsConsumer } from '../../interceptors/interceptors-consumer.js';
-import { RouterResponseController } from '../../router/router-response-controller.js';
+import {
+  onceClosed,
+  RouterResponseController,
+} from '../../router/router-response-controller.js';
 import { SseStream } from '../../router/sse-stream.js';
 import { NoopHttpAdapter } from '../utils/noop-adapter.js';
 
@@ -82,6 +90,443 @@ describe('RouterResponseController', () => {
           expect(response.json).toHaveBeenCalledWith(value);
         });
       });
+    });
+  });
+
+  describe('stream', () => {
+    let reply: ReturnType<typeof vi.fn>;
+    let setHeader: ReturnType<typeof vi.fn>;
+    let appendHeader: ReturnType<typeof vi.fn>;
+    const response = {};
+    const request = { method: 'GET', socket: new PassThrough() };
+
+    beforeEach(() => {
+      reply = vi.spyOn(adapter, 'reply').mockReturnValue(undefined) as any;
+      setHeader = vi.spyOn(adapter, 'setHeader') as any;
+      appendHeader = vi.spyOn(adapter, 'appendHeader') as any;
+    });
+
+    const repliedFile = (): StreamableFile => reply.mock.calls[0][1];
+
+    async function* generator(...values: unknown[]) {
+      yield* values;
+    }
+
+    it('should reply with a file of the body, and the status of the handler', async () => {
+      await routerResponseController.stream(
+        generator('a', 'b'),
+        response,
+        request,
+        { statusCode: 203 },
+      );
+
+      expect(reply).toHaveBeenCalledWith(
+        response,
+        expect.any(StreamableFile),
+        203,
+      );
+      const chunks: unknown[] = [];
+      for await (const chunk of repliedFile().getStream()) {
+        chunks.push(chunk);
+      }
+      expect(chunks).toEqual(['a', 'b']);
+    });
+
+    it.each<[string, unknown, string]>([
+      ['strings', 'a', 'text/plain; charset=utf-8'],
+      ['binary data', new Uint8Array(1), 'application/octet-stream'],
+      ['objects', { a: 1 }, 'application/x-ndjson'],
+    ])('should pick the Content-Type of %s', async (_, chunk, type) => {
+      await routerResponseController.stream(
+        generator(chunk),
+        response,
+        request,
+      );
+
+      expect(repliedFile().getHeaders().type).toBe(type);
+      repliedFile().getStream().destroy();
+    });
+
+    it('should use the status and headers of a Response', async () => {
+      const headers = new Headers({ 'x-custom': 'yes' });
+      headers.append('set-cookie', 'a=1');
+      headers.append('set-cookie', 'b=2');
+
+      await routerResponseController.stream(
+        new Response('body', { status: 202, headers }),
+        response,
+        request,
+        { statusCode: 200 },
+      );
+
+      expect(reply).toHaveBeenCalledWith(
+        response,
+        expect.any(StreamableFile),
+        202,
+      );
+      expect(setHeader).toHaveBeenCalledWith(response, 'x-custom', 'yes');
+      expect(setHeader).not.toHaveBeenCalledWith(
+        response,
+        'set-cookie',
+        expect.anything(),
+      );
+      expect(appendHeader.mock.calls).toEqual([
+        [response, 'Set-Cookie', 'a=1'],
+        [response, 'Set-Cookie', 'b=2'],
+      ]);
+      repliedFile().getStream().destroy();
+    });
+
+    it('should reply with no body for a null body', async () => {
+      await routerResponseController.stream(
+        new Response(null, { status: 204, headers: { 'x-custom': 'yes' } }),
+        response,
+        request,
+      );
+
+      expect(reply).toHaveBeenCalledWith(response, undefined, 204);
+      expect(setHeader).toHaveBeenCalledWith(response, 'x-custom', 'yes');
+    });
+
+    it('should reply with no body for a body with nothing to send', async () => {
+      await routerResponseController.stream(generator(), response, request, {
+        statusCode: 200,
+      });
+
+      expect(reply).toHaveBeenCalledWith(response, undefined, 200);
+    });
+
+    it('should keep the status and headers of a Response with nothing to send', async () => {
+      await routerResponseController.stream(
+        new Response(new ReadableStream({ start: c => c.close() }), {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer' },
+        }),
+        response,
+        request,
+        { statusCode: 200 },
+      );
+
+      expect(reply).toHaveBeenCalledWith(response, undefined, 401);
+      expect(setHeader).toHaveBeenCalledWith(
+        response,
+        'www-authenticate',
+        'Bearer',
+      );
+    });
+
+    it('should reject and reply nothing for a body that was read', async () => {
+      const body = new Response('body');
+      await body.text();
+
+      await expect(
+        routerResponseController.stream(body, response, request),
+      ).rejects.toThrow('has been read already');
+      expect(reply).not.toHaveBeenCalled();
+    });
+
+    it('should reject and set nothing when the body fails before the first chunk', async () => {
+      const failure = new BadRequestException();
+
+      await expect(
+        routerResponseController.stream(
+          new Response(new ReadableStream({ start: c => c.error(failure) }), {
+            headers: { 'x-custom': 'yes' },
+          }),
+          response,
+          request,
+        ),
+      ).rejects.toBe(failure);
+      expect(reply).not.toHaveBeenCalled();
+      expect(setHeader).not.toHaveBeenCalled();
+    });
+
+    it('should reject and stop the body when the first chunk cannot be serialized', async () => {
+      const onFinally = vi.fn();
+
+      await expect(
+        routerResponseController.stream(
+          (async function* () {
+            try {
+              yield 1n;
+            } finally {
+              onFinally();
+            }
+          })(),
+          response,
+          request,
+        ),
+      ).rejects.toThrow(TypeError);
+      expect(reply).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(onFinally).toHaveBeenCalledTimes(1));
+    });
+
+    it('should stop the body and reject when the adapter refuses a header', async () => {
+      const failure = new Error('Invalid character in header content');
+      setHeader.mockImplementation(() => {
+        throw failure;
+      });
+      const onCancel = vi.fn();
+
+      await expect(
+        routerResponseController.stream(
+          new Response(
+            new ReadableStream({
+              start: controller => controller.enqueue(new Uint8Array(1)),
+              cancel: onCancel,
+            }),
+            { headers: { 'x-custom': 'yes' } },
+          ),
+          response,
+          request,
+        ),
+      ).rejects.toBe(failure);
+      expect(reply).not.toHaveBeenCalled();
+      expect(onCancel).toHaveBeenCalledTimes(1);
+    });
+
+    it('should stop the body and reject when the adapter cannot reply', async () => {
+      const failure = new Error('Invalid character in header content');
+      reply.mockImplementation(() => {
+        throw failure;
+      });
+      const onFinally = vi.fn();
+
+      await expect(
+        routerResponseController.stream(
+          (async function* () {
+            try {
+              yield 'a';
+              yield 'b';
+            } finally {
+              onFinally();
+            }
+          })(),
+          response,
+          request,
+        ),
+      ).rejects.toBe(failure);
+      await vi.waitFor(() => expect(onFinally).toHaveBeenCalledTimes(1));
+    });
+
+    describe('for HEAD', () => {
+      const head = { method: 'HEAD', socket: new PassThrough() };
+
+      it('should reply with an empty file, without starting the body', async () => {
+        const onStart = vi.fn();
+
+        await routerResponseController.stream(
+          (async function* () {
+            onStart();
+            yield 'a';
+          })(),
+          response,
+          head,
+          { statusCode: 200 },
+        );
+
+        expect(reply).toHaveBeenCalledWith(
+          response,
+          expect.any(StreamableFile),
+          200,
+        );
+        expect(onStart).not.toHaveBeenCalled();
+        const chunks: unknown[] = [];
+        for await (const chunk of repliedFile().getStream()) {
+          chunks.push(chunk);
+        }
+        expect(chunks).toEqual([]);
+      });
+
+      it('should cancel the body of a Response, and send its headers', async () => {
+        const onCancel = vi.fn();
+
+        await routerResponseController.stream(
+          new Response(new ReadableStream({ cancel: onCancel }), {
+            headers: { 'content-length': '5' },
+          }),
+          response,
+          head,
+        );
+
+        expect(setHeader).toHaveBeenCalledWith(response, 'content-length', '5');
+        await vi.waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+      });
+
+      it('should read the method of the request a platform wraps', async () => {
+        const onStart = vi.fn();
+
+        await routerResponseController.stream(
+          (async function* () {
+            onStart();
+            yield 'a';
+          })(),
+          response,
+          { raw: head },
+        );
+
+        expect(onStart).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('when the client goes away', () => {
+      it('should stop waiting for the first chunk, and reply nothing', async () => {
+        const socket = new PassThrough();
+        const onCancel = vi.fn();
+        const sending = routerResponseController.stream(
+          new ReadableStream({
+            pull: () => new Promise<void>(() => undefined),
+            cancel: onCancel,
+          }),
+          response,
+          { method: 'GET', socket },
+        );
+
+        socket.destroy();
+        await sending;
+
+        expect(reply).not.toHaveBeenCalled();
+        expect(onCancel).toHaveBeenCalledTimes(1);
+      });
+
+      it('should not start a body for a client that already left', async () => {
+        const socket = new PassThrough();
+        socket.destroy();
+        const onStart = vi.fn();
+
+        await routerResponseController.stream(
+          (async function* () {
+            onStart();
+            yield 'a';
+          })(),
+          response,
+          { method: 'GET', socket },
+        );
+
+        expect(onStart).not.toHaveBeenCalled();
+        expect(reply).not.toHaveBeenCalled();
+      });
+
+      it('should stop listening once the first chunk is there', async () => {
+        const socket = new PassThrough();
+
+        await routerResponseController.stream(generator('a'), response, {
+          method: 'GET',
+          socket,
+        });
+
+        expect(socket.listenerCount('close')).toBeLessThanOrEqual(
+          new PassThrough().listenerCount('close'),
+        );
+        repliedFile().getStream().destroy();
+      });
+    });
+
+    it('should log a failure after the first chunk once', async () => {
+      const logged = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      const failure = new Error('upstream failed');
+
+      await routerResponseController.stream(
+        (async function* () {
+          yield 'a';
+          throw failure;
+        })(),
+        response,
+        request,
+      );
+      const stream = repliedFile().getStream();
+      stream.on('data', () => undefined);
+      await new Promise(resolve => stream.once('close', resolve));
+
+      expect(logged.mock.calls).toEqual([[failure]]);
+      repliedFile().errorLogger(failure);
+      expect(logged).toHaveBeenCalledTimes(1);
+    });
+
+    it('should not log an IntrinsicException', async () => {
+      const logged = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      await routerResponseController.stream(
+        (async function* () {
+          yield 'a';
+          throw new IntrinsicException('expected');
+        })(),
+        response,
+        request,
+      );
+      const stream = repliedFile().getStream();
+      stream.on('data', () => undefined);
+      await new Promise(resolve => stream.once('close', resolve));
+
+      expect(logged).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('onceClosed', () => {
+    let source: EventEmitter;
+
+    beforeEach(() => {
+      source = new EventEmitter();
+    });
+
+    it('should call every callback once the source closes, through one listener', () => {
+      const callbacks = [vi.fn(), vi.fn(), vi.fn()];
+
+      callbacks.forEach(callback => onceClosed(source, callback));
+      expect(source.listenerCount('close')).toBe(1);
+
+      source.emit('close');
+      source.emit('close');
+
+      callbacks.forEach(callback => expect(callback).toHaveBeenCalledTimes(1));
+      expect(source.listenerCount('close')).toBe(0);
+    });
+
+    it('should not call a callback that stopped waiting', () => {
+      const first = vi.fn();
+      const second = vi.fn();
+
+      const stopWaiting = onceClosed(source, first);
+      onceClosed(source, second);
+      stopWaiting();
+      stopWaiting();
+      expect(source.listenerCount('close')).toBe(1);
+
+      source.emit('close');
+
+      expect(first).not.toHaveBeenCalled();
+      expect(second).toHaveBeenCalledTimes(1);
+    });
+
+    it('should leave no listener behind once nothing is waiting', () => {
+      const stopWaiting = [vi.fn(), vi.fn()].map(callback =>
+        onceClosed(source, callback),
+      );
+
+      stopWaiting.forEach(stop => stop());
+      expect(source.listenerCount('close')).toBe(0);
+
+      // And wait again for a later request on the same connection
+      const callback = vi.fn();
+      onceClosed(source, callback);
+      source.emit('close');
+
+      expect(callback).toHaveBeenCalledTimes(1);
+    });
+
+    it('should let a callback stop waiting while the source closes', () => {
+      const stops: Array<() => void> = [];
+      const callbacks = [0, 1, 2].map(index => vi.fn(() => stops[index]()));
+      callbacks.forEach(callback => stops.push(onceClosed(source, callback)));
+
+      source.emit('close');
+
+      callbacks.forEach(callback => expect(callback).toHaveBeenCalledTimes(1));
+      expect(source.listenerCount('close')).toBe(0);
     });
   });
 
@@ -1236,6 +1681,61 @@ data: test
         request.destroy();
       });
 
+      it.each<MessageEvent>([
+        { type: 'changed', data: '' },
+        { type: 'changed' },
+        { data: '' },
+        { comment: '' },
+        { retry: 1000 },
+        {},
+      ])(
+        'should drop the connection once too many events without data (%j) wait for it',
+        async event => {
+          const producer = new Subject<MessageEvent>();
+          const response = new StalledSink();
+          const request = new PassThrough();
+
+          const lifecycle = routerResponseController.sse(
+            producer,
+            response as unknown as ServerResponse,
+            request as unknown as IncomingMessage,
+            { maxPendingDataLength: 1024 },
+          );
+          for (let i = 0; i < 256; i++) {
+            producer.next({ ...event });
+            await new Promise(resolve => setImmediate(resolve));
+          }
+
+          expect(response.destroyed).toBe(true);
+          await lifecycle;
+          expect(producer.observed).toBe(false);
+          request.destroy();
+        },
+      );
+
+      it('should keep the connection while fewer events without data wait for it', async () => {
+        const producer = new Subject<MessageEvent>();
+        const response = new StalledSink();
+        const request = new PassThrough();
+
+        const lifecycle = routerResponseController.sse(
+          producer,
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+          { maxPendingDataLength: 1024 },
+        );
+        for (let i = 0; i < 48; i++) {
+          producer.next({ type: 'changed', data: '' });
+          await new Promise(resolve => setImmediate(resolve));
+        }
+
+        expect(response.destroyed).toBe(false);
+        expect(producer.observed).toBe(true);
+        response.destroy();
+        await lifecycle;
+        request.destroy();
+      });
+
       // Events replayed at once, before the live ones, as a producer does
       // to resume from the id sent on reconnect
       const replayThenEmit = (producer: Subject<MessageEvent>, count: number) =>
@@ -1287,6 +1787,26 @@ data: test
         request.destroy();
       });
 
+      it('should use the default limit for a "maxPendingDataLength" that is not a number', async () => {
+        const producer = new Subject<MessageEvent>();
+        const response = new StalledSink();
+        const request = new PassThrough();
+
+        const lifecycle = routerResponseController.sse(
+          producer,
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+          { maxPendingDataLength: NaN },
+        );
+        // Dropped under the default limit
+        await emitOnSeparateTurns(producer, 128);
+
+        expect(response.destroyed).toBe(true);
+        await lifecycle;
+        expect(producer.observed).toBe(false);
+        request.destroy();
+      });
+
       it.each([0, Infinity])(
         'should keep the connection when the route lifts the limit with %s',
         async maxPendingDataLength => {
@@ -1310,6 +1830,126 @@ data: test
           request.destroy();
         },
       );
+    });
+
+    describe('when many events wait to be written', () => {
+      class Sink extends Writable {
+        readonly chunks: string[] = [];
+
+        _write(
+          chunk: any,
+          encoding: string,
+          callback: (error?: Error | null) => void,
+        ): void {
+          this.chunks.push(chunk.toString());
+          callback();
+        }
+      }
+
+      // More than are written in one turn of the event loop
+      const count = 5000;
+      const replay = () =>
+        from(Array.from({ length: count }, (_, i) => ({ data: String(i) })));
+      const turn = () => new Promise(resolve => setImmediate(resolve));
+
+      it('should write them in order', async () => {
+        const response = new Sink();
+        const request = new PassThrough();
+
+        await routerResponseController.sse(
+          replay(),
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+        );
+        await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+        expect(response.chunks.join('')).toBe(
+          '\n' +
+            Array.from(
+              { length: count },
+              (_, i) => `id: ${i + 1}\ndata: ${i}\n\n`,
+            ).join(''),
+        );
+        request.destroy();
+      });
+
+      it('should not shift each of them off a queue', async () => {
+        // Each shift() moves the events queued behind the one it removes, so
+        // writing n events that way takes time quadratic in n.
+        // Patched by hand, as vi.spyOn() calls shift() itself
+        const events = Array.from({ length: 3 }, (_, i) => ({
+          data: String(i),
+        }));
+        const shift = Array.prototype.shift;
+        const shifted: unknown[] = [];
+        Array.prototype.shift = function (this: unknown[]) {
+          const item = shift.call(this);
+          shifted.push(item);
+          return item;
+        };
+        const response = new Sink();
+        const request = new PassThrough();
+        try {
+          await routerResponseController.sse(
+            from(events),
+            response as unknown as ServerResponse,
+            request as unknown as IncomingMessage,
+          );
+          await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+        } finally {
+          Array.prototype.shift = shift;
+        }
+
+        expect(response.chunks.join('')).toContain('data: 2\n\n');
+        expect(shifted.filter(item => events.includes(item as any))).toEqual(
+          [],
+        );
+        request.destroy();
+      });
+
+      it('should let the event loop run before the last one is written', async () => {
+        const response = new Sink();
+        const request = new PassThrough();
+
+        const lifecycle = routerResponseController.sse(
+          replay(),
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+        );
+        await turn();
+        const writtenInFirstTurn = response.chunks.length;
+
+        expect(writtenInFirstTurn).toBeGreaterThan(0);
+        expect(writtenInFirstTurn).toBeLessThan(count);
+        await lifecycle;
+        request.destroy();
+      });
+
+      it('should not fall behind a producer that emits as many on every turn', async () => {
+        const producer = new Subject<MessageEvent>();
+        const response = new Sink();
+        const request = new PassThrough();
+
+        const lifecycle = routerResponseController.sse(
+          producer,
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+        );
+        let emitted = 0;
+        for (let i = 0; i < 16; i++) {
+          for (let j = 0; j < count; j++) {
+            producer.next({ data: String(emitted++) });
+          }
+          await turn();
+        }
+        // The first chunk is the line that follows the headers
+        const waiting = emitted - (response.chunks.length - 1);
+
+        expect(waiting).toBeLessThanOrEqual(count);
+        producer.complete();
+        await lifecycle;
+        request.destroy();
+      });
     });
 
     it('should commit headers on next tick without waiting for first emission', async () => {
@@ -1455,6 +2095,139 @@ data: test
       request.destroy();
     });
 
+    describe('when the socket is no longer read from', () => {
+      // Node.js does not notice that a client has left while it is not reading
+      // from its socket, so "close" never comes on its own
+      const openStream = async (
+        socket: { paused: boolean },
+        {
+          result = NEVER,
+          httpVersionMajor = 1,
+        }: {
+          result?: Observable<unknown> | Promise<Observable<unknown>>;
+          httpVersionMajor?: number;
+        } = {},
+      ) => {
+        const chunks: string[] = [];
+        const response = new Writable({
+          write(chunk, _encoding, cb) {
+            chunks.push(chunk.toString());
+            cb();
+          },
+        });
+        const request = Object.assign(attachSocket(new PassThrough()), {
+          httpVersionMajor,
+        });
+        Object.assign(request.socket, { isPaused: () => socket.paused });
+        const lifecycle = routerResponseController.sse(
+          result,
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+        );
+        // The headers are committed on the next macrotask
+        await vi.advanceTimersByTimeAsync(0);
+        return { chunks, request, lifecycle };
+      };
+
+      const nextProbe = async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+        await new Promise(resolve => setImmediate(resolve));
+      };
+
+      beforeEach(() => {
+        vi.useFakeTimers({
+          toFake: [
+            'setTimeout',
+            'clearTimeout',
+            'setInterval',
+            'clearInterval',
+          ],
+        });
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('should write a comment from time to time, to find out whether the client is still there', async () => {
+        const socket = { paused: true };
+        const { chunks, request, lifecycle } = await openStream(socket);
+
+        await nextProbe();
+        expect(chunks).toEqual(['\n', ': \n\n']);
+        await nextProbe();
+        expect(chunks).toEqual(['\n', ': \n\n', ': \n\n']);
+
+        socket.paused = false;
+        await nextProbe();
+        expect(chunks).toHaveLength(3);
+
+        request.socket.emit('close');
+        await lifecycle;
+        request.destroy();
+      });
+
+      it('should write nothing to a socket that is read from', async () => {
+        const { chunks, request, lifecycle } = await openStream({
+          paused: false,
+        });
+
+        await nextProbe();
+        expect(chunks).toEqual(['\n']);
+
+        request.socket.emit('close');
+        await lifecycle;
+        request.destroy();
+      });
+
+      it('should write nothing before the headers are sent, while a filter can still answer', async () => {
+        let resolveResult!: (result: Observable<unknown>) => void;
+        const { chunks, request, lifecycle } = await openStream(
+          { paused: true },
+          { result: new Promise(resolve => (resolveResult = resolve)) },
+        );
+
+        await nextProbe();
+        expect(chunks).toEqual([]);
+
+        resolveResult(NEVER);
+        await vi.advanceTimersByTimeAsync(0);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(chunks).toEqual(['\n']);
+
+        request.socket.emit('close');
+        await lifecycle;
+        request.destroy();
+      });
+
+      it('should write nothing under HTTP/2, where the socket is that of the whole session', async () => {
+        const { chunks, request, lifecycle } = await openStream(
+          { paused: true },
+          { httpVersionMajor: 2 },
+        );
+
+        await nextProbe();
+        expect(chunks).toEqual(['\n']);
+
+        request.socket.emit('close');
+        await lifecycle;
+        request.destroy();
+      });
+
+      it('should stop once the stream is over', async () => {
+        const { chunks, request, lifecycle } = await openStream({
+          paused: true,
+        });
+
+        request.socket.emit('close');
+        await lifecycle;
+        expect(vi.getTimerCount()).toBe(0);
+        await nextProbe();
+        expect(chunks).toEqual(['\n']);
+        request.destroy();
+      });
+    });
+
     describe('when there is an error', () => {
       let loggerErrorSpy: ReturnType<typeof vi.spyOn>;
 
@@ -1581,6 +2354,21 @@ data: test
           'an HttpException',
           new BadRequestException('Some error'),
           'Some error',
+        ],
+        [
+          'an HttpException that wraps an Error',
+          new InternalServerErrorException(new Error('10.1.2.3:5432')),
+          'Internal Server Error',
+        ],
+        [
+          'an HttpException with a status of its own that wraps an Error',
+          new HttpException(new Error('/srv/orders/404.json'), 599),
+          'Error',
+        ],
+        [
+          'an HttpException that wraps an Error as its cause',
+          new NotFoundException('No such job', { cause: new Error('cause') }),
+          'No such job',
         ],
         [
           'an "http-errors" error',
@@ -1794,6 +2582,115 @@ data: test
           ),
         ).rejects.toThrow(TypeError);
         request.destroy();
+      });
+
+      describe('when the teardown of the producer throws', () => {
+        // Unsubscribing rethrows what the teardown throws, in a socket event
+        // or a timer, where nothing but the process would catch it.
+        const teardownError = new Error('Teardown error');
+        const createResponse = () =>
+          new Writable({
+            write(_chunk, _encoding, callback) {
+              callback();
+            },
+          });
+
+        it('should log the error and end the response when the client disconnects', async () => {
+          const response = createResponse();
+          const request = attachSocket(new PassThrough());
+          const result = new Observable<string>(() => () => {
+            throw teardownError;
+          });
+
+          const ssePromise = routerResponseController.sse(
+            result,
+            response as unknown as ServerResponse,
+            request as unknown as IncomingMessage,
+          );
+          // Once the producer is subscribed to
+          await new Promise(resolve => setImmediate(resolve));
+
+          expect(() => request.socket.emit('close')).not.toThrow();
+          await ssePromise;
+
+          expect(response.writableEnded).toBe(true);
+          expect(loggerErrorSpy).toHaveBeenCalledOnce();
+          expect(loggerErrorSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ errors: [teardownError] }),
+          );
+        });
+
+        it('should log the error and end the response to a HEAD request', async () => {
+          const response = createResponse();
+          const request = Object.assign(attachSocket(new PassThrough()), {
+            method: 'HEAD',
+          });
+          const result = new Observable<string>(() => () => {
+            throw teardownError;
+          });
+
+          await routerResponseController.sse(
+            result,
+            response as unknown as ServerResponse,
+            request as unknown as IncomingMessage,
+          );
+
+          expect(response.writableEnded).toBe(true);
+          expect(loggerErrorSpy).toHaveBeenCalledOnce();
+          expect(loggerErrorSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ errors: [teardownError] }),
+          );
+        });
+
+        it('should log the error and reject with the error of the producer', async () => {
+          const response = createResponse();
+          const request = new PassThrough();
+          const result = new Observable<string>(subscriber => {
+            queueMicrotask(() => subscriber.error(new Error('Some error')));
+            return () => {
+              throw teardownError;
+            };
+          });
+
+          await expect(
+            routerResponseController.sse(
+              result,
+              response as unknown as ServerResponse,
+              request as unknown as IncomingMessage,
+            ),
+          ).rejects.toThrow('Some error');
+
+          expect(loggerErrorSpy).toHaveBeenCalledOnce();
+          expect(loggerErrorSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ errors: [teardownError] }),
+          );
+          request.destroy();
+        });
+
+        it('should log the error when the client disconnects synchronously during subscription', async () => {
+          const response = createResponse();
+          const request = attachSocket(new PassThrough());
+          const result = new Observable<string>(() => {
+            request.socket.emit('close');
+            return () => {
+              throw teardownError;
+            };
+          });
+
+          await routerResponseController.sse(
+            result,
+            response as unknown as ServerResponse,
+            request as unknown as IncomingMessage,
+          );
+          // Once the producer is subscribed to
+          await new Promise(resolve => setImmediate(resolve));
+
+          expect(response.writableEnded).toBe(true);
+          expect(loggerErrorSpy).toHaveBeenCalledOnce();
+          expect(loggerErrorSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ errors: [teardownError] }),
+          );
+        });
       });
     });
   });

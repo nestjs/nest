@@ -166,34 +166,81 @@ describe('RouteTable', () => {
       expect(table.lookup('GET', '/posts/')).toBeNull();
     });
 
-    it('should try the other routes when the most specific one leaves a parameter empty', () => {
-      const docs = handler();
-      const all = handler();
+    // As with Fastify, rather than the next route in registration order (as
+    // Express would try them), which may be less specific
+    it('should not match when the most specific route leaves a parameter of a mixed segment empty', () => {
       table.add('GET', '/docs/:name.:ext', handler());
-      table.add('GET', '/docs/*path', docs);
+      table.add('GET', '/docs/*path', handler());
       table.add('GET', '/files/:name.:ext', handler());
-      table.add(null, '/{*path}', all);
+      table.add(null, '/{*path}', handler());
+      table.add('GET', '/ext/:file', handler());
+      table.add('GET', '/ext/:file.:ext', handler());
 
-      // As Express, which tries the routes in registration order
-      expect(table.lookup('GET', '/docs/.env')).toEqual({
-        handlers: [docs],
-        params: { path: ['.env'] },
-        seqs: [1],
-      });
-      expect(table.lookup('GET', '/files/.env')?.handlers).toEqual([all]);
+      expect(table.lookup('GET', '/docs/.env')).toBeNull();
+      expect(table.lookup('GET', '/files/.env')).toBeNull();
+      expect(table.lookup('GET', '/ext/.b')).toBeNull();
+      expect(table.lookup('GET', '/ext/a')?.seqs).toEqual([4]);
     });
 
-    it('should try the routes with a wildcard for a path with an empty segment', () => {
+    it('should match the most specific route without its optional group when it would leave a parameter empty', () => {
+      const catchAll = handler();
+      const page = handler();
+      table.add('GET', '/docs/*path', catchAll);
+      table.add('GET', '/docs/:page{.:format}', page);
+
+      expect(table.lookup('GET', '/docs/.env')).toEqual({
+        handlers: [page],
+        params: { page: '.env' },
+        seqs: [1],
+      });
+      expect(table.lookup('GET', '/docs/plan.')?.params).toEqual({
+        page: 'plan.',
+      });
+      expect(table.lookup('GET', '/docs/drafts/plan.md')?.handlers).toEqual([
+        catchAll,
+      ]);
+    });
+
+    it('should not match a route matched with path-to-regexp only instead', () => {
+      // "{*any}" does not start with "/" (see toFindMyWayPath())
+      table.add(null, '{*any}', handler());
+      table.add('GET', '/docs/:name.:ext', handler());
+
+      expect(table.lookup('GET', '/docs/.env')).toBeNull();
+      expect(table.lookup('GET', '/docs/a.b')?.seqs).toEqual([1]);
+    });
+
+    // As with Fastify: Express would try "/users/*rest" next
+    it('should not match when the most specific route leaves a whole segment empty', () => {
       const rest = handler();
       table.add('GET', '/users/:id/profile', handler());
       table.add('GET', '/users/*rest', rest);
 
-      expect(table.lookup('GET', '/users//profile')).toEqual({
+      expect(table.lookup('GET', '/users//profile')).toBeNull();
+      expect(table.lookup('GET', '/users/1/profile')?.seqs).toEqual([0]);
+      expect(table.lookup('GET', '/users//other')).toEqual({
         handlers: [rest],
-        params: { rest: ['', 'profile'] },
+        params: { rest: ['', 'other'] },
         seqs: [1],
       });
-      expect(table.lookup('GET', '/users/1/profile')?.seqs).toEqual([0]);
+    });
+
+    it('should not match a less specific route registered before for a path with an empty segment', () => {
+      table.add('GET', '/{*path}', handler());
+      table.add('GET', '/docs/*rest', handler());
+      table.add('GET', '/docs/:id/edit', handler());
+
+      expect(table.lookup('GET', '/docs//edit')).toBeNull();
+    });
+
+    it('should match "//" with a "/" route sharing its record with a root optional group', () => {
+      const root = handler();
+      // Not in the record of "/": "/*path" needs a character after the "/"
+      table.add('GET', '/*path', handler());
+      table.add('GET', '{/:locale}', handler());
+      table.add('GET', '/', root);
+
+      expect(table.lookup('GET', '//')?.handlers).toEqual([root]);
     });
 
     it('should only try the routes that can match an empty segment', () => {
@@ -496,6 +543,42 @@ describe('RouteTable', () => {
         ext: 'b',
       });
     });
+
+    it.each(['{/:id}', '{/:a}{/:b}', '{/admin}'])(
+      'should not match %s on "//", as Express does not',
+      path => {
+        table.add('GET', path, handler());
+
+        // Without its groups, the route is "/" for find-my-way, which also
+        // serves "//" with it, while path-to-regexp (and so the middleware
+        // of the route) does not match that path
+        expect(table.lookup('GET', '/')?.params).toEqual({});
+        expect(table.lookup('GET', '//')).toBeNull();
+        expect(table.lookup('HEAD', '//')).toBeNull();
+      },
+    );
+
+    it('should still match "//" with a "/" route registered next to such a route', () => {
+      const optional = handler();
+      const root = handler();
+      table.add('GET', '{/:id}', optional);
+      table.add('GET', '/', root);
+
+      expect(table.lookup('GET', '/')?.handlers).toEqual([optional, root]);
+      expect(table.lookup('GET', '/5/')?.handlers).toEqual([optional]);
+      // As with Express, whose "/" matches "//" as well
+      expect(table.lookup('GET', '//')).toEqual({
+        handlers: [root],
+        params: {},
+        seqs: [1],
+      });
+    });
+
+    it('should match "//" with a route whose own path matches it', () => {
+      table.add('GET', '/{:id}', handler());
+
+      expect(table.lookup('GET', '//')).not.toBeNull();
+    });
   });
 
   describe('paths find-my-way cannot express', () => {
@@ -563,9 +646,143 @@ describe('RouteTable', () => {
 
       expect(table.lookup('GET', '/users/1')).toEqual({
         handlers: [v1, v2],
-        params: { id: '1', userId: '1' },
+        params: { id: '1' },
+        paramsByHandler: [{ id: '1' }, { userId: '1' }],
         seqs: [0, 1],
       });
+    });
+
+    it('should give each handler only the parameters of its own route', () => {
+      table.add('GET', '/a/:id/b/:name', handler());
+      table.add('GET', '/a/:other/b/:title', handler());
+      table.add('GET', '/a/:id/b/:name', handler());
+
+      expect(table.lookup('GET', '/a/1/b/x')?.paramsByHandler).toEqual([
+        { id: '1', name: 'x' },
+        { other: '1', title: 'x' },
+        { id: '1', name: 'x' },
+      ]);
+    });
+
+    it.each(['GET', 'HEAD'])(
+      'should keep the optional captures of each shared route on %s',
+      method => {
+        const v1 = handler();
+        const v2 = handler();
+        table.add('GET', '/reports/:name.:ext', v1);
+        table.add('GET', '/reports/:name{.:locale}.:ext', v2);
+
+        for (const path of [
+          '/reports/report.en.json',
+          '/reports/report.en.json/',
+        ]) {
+          const found = table.lookup(method, path);
+          expect(found?.handlers).toEqual([v1, v2]);
+          expect(found?.params).toEqual({ name: 'report.en', ext: 'json' });
+          expect(found?.paramsByHandler).toEqual([
+            { name: 'report.en', ext: 'json' },
+            { name: 'report', locale: 'en', ext: 'json' },
+          ]);
+        }
+      },
+    );
+
+    it('should keep the optional captures of a route when an earlier route has the shape of a shorter variant', () => {
+      table.add('GET', '/reports/:name.:ext/meta', handler());
+      const optional = handler();
+      table.add('GET', '/reports/:name{.:locale}.:ext', optional);
+
+      const found = table.lookup('GET', '/reports/report.en.json');
+      expect(found?.handlers).toEqual([optional]);
+      expect(found?.params).toEqual({
+        name: 'report',
+        locale: 'en',
+        ext: 'json',
+      });
+    });
+
+    it('should keep optional captures when the shared routes name their parameters differently', () => {
+      table.add('GET', '/reports/:file.:format', handler());
+      table.add('GET', '/reports/:name{.:locale}.:ext', handler());
+
+      expect(
+        table.lookup('GET', '/reports/report.en.json')?.paramsByHandler,
+      ).toEqual([
+        { file: 'report.en', format: 'json' },
+        { name: 'report', locale: 'en', ext: 'json' },
+      ]);
+      expect(
+        table.lookup('GET', '/reports/report.json')?.paramsByHandler,
+      ).toEqual([
+        { file: 'report', format: 'json' },
+        { name: 'report', ext: 'json' },
+      ]);
+    });
+
+    it('should still omit a trailing slash from a shared optional wildcard', () => {
+      table.add('GET', '/files/:name/*rest', handler());
+      table.add('GET', '/files/:name{/*remaining}', handler());
+
+      expect(
+        table.lookup('GET', '/files/report/en/json/')?.paramsByHandler,
+      ).toEqual([
+        { name: 'report', rest: ['en', 'json'] },
+        { name: 'report', remaining: ['en', 'json'] },
+      ]);
+    });
+
+    it('should preserve encoded text and parameter values when rematching optional captures', () => {
+      table.add('GET', '/rates%/:name.:ext', handler());
+      table.add('GET', '/rates%/:name{.:locale}.:ext', handler());
+
+      expect(
+        table.lookup('GET', '/rates%25/report%252Fen.en.json')?.paramsByHandler,
+      ).toEqual([
+        { name: 'report%2Fen.en', ext: 'json' },
+        { name: 'report%2Fen', locale: 'en', ext: 'json' },
+      ]);
+    });
+
+    it('should retain optional captures before a repeated parameter name', () => {
+      table.add('GET', '/reports/:id.:ext/:id', handler());
+      table.add('GET', '/reports/:id{.:locale}.:ext/:id', handler());
+
+      expect(
+        table.lookup('GET', '/reports/report.en.json/42')?.paramsByHandler,
+      ).toEqual([
+        { id: '42', ext: 'json' },
+        { id: '42', locale: 'en', ext: 'json' },
+      ]);
+    });
+
+    it('should give each handler its own parameters for a HEAD request', () => {
+      table.add('GET', '/a/:id', handler());
+      table.add('GET', '/a/:other', handler());
+
+      expect(table.lookup('HEAD', '/a/1')?.paramsByHandler).toEqual([
+        { id: '1' },
+        { other: '1' },
+      ]);
+    });
+
+    it('should give each handler its own parameters for a path ending with "/"', () => {
+      table.add('GET', '/a/:id{/}', handler());
+      table.add('GET', '/a/:other{/}', handler());
+
+      expect(table.lookup('GET', '/a/1/')?.paramsByHandler).toEqual([
+        { id: '1' },
+        { other: '1' },
+      ]);
+    });
+
+    it('should share one params object when every handler uses the same names', () => {
+      table.add('GET', '/users/:id', handler());
+      table.add('GET', '/users/:id', handler());
+
+      const found = table.lookup('GET', '/users/1');
+
+      expect(found?.paramsByHandler).toBeUndefined();
+      expect(found?.params).toEqual({ id: '1' });
     });
 
     it('should chain wildcard routes that only differ by the wildcard name', () => {
@@ -576,7 +793,8 @@ describe('RouteTable', () => {
 
       expect(table.lookup('GET', '/files/a/b')).toEqual({
         handlers: [v1, v2],
-        params: { path: ['a', 'b'], rest: ['a', 'b'] },
+        params: { path: ['a', 'b'] },
+        paramsByHandler: [{ path: ['a', 'b'] }, { rest: ['a', 'b'] }],
         seqs: [0, 1],
       });
     });

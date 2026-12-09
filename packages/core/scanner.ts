@@ -15,6 +15,13 @@ import { RequestScopedGlobalEnhancerException } from './errors/exceptions/reques
 import { UndefinedModuleEntryException } from './errors/exceptions/undefined-module-entry.exception.js';
 import { UndefinedModuleException } from './errors/exceptions/undefined-module.exception.js';
 import { UninstantiatedGlobalEnhancerException } from './errors/exceptions/uninstantiated-global-enhancer.exception.js';
+import {
+  assertEnhancer,
+  describeEnhancer,
+  type EnhancerKind,
+  warnOnInvalidFilter,
+} from './helpers/assert-enhancer.js';
+import { getParamsHost } from './helpers/class-ref-registry.js';
 import { getClassScope } from './helpers/get-class-scope.js';
 import { STATIC_CONTEXT } from './injector/constants.js';
 import { NestContainer } from './injector/container.js';
@@ -72,7 +79,14 @@ interface ModulesScanParameters {
   ctxRegistry?: (ForwardReference | DynamicModule | Type<unknown>)[];
   overrides?: ModuleOverride[];
   lazy?: boolean;
+  insertedModules?: Module[];
 }
+
+const ENHANCER_KIND_BY_TOKEN: Record<string, EnhancerKind> = {
+  [APP_GUARD]: 'guard',
+  [APP_INTERCEPTOR]: 'interceptor',
+  [APP_PIPE]: 'pipe',
+};
 
 export class DependenciesScanner {
   private readonly applicationProvidersApplyMap: ApplicationProviderWrapper[] =
@@ -111,10 +125,15 @@ export class DependenciesScanner {
     scope = [],
     ctxRegistry = [],
     overrides = [],
+    insertedModules,
   }: ModulesScanParameters): Promise<Module[]> {
     const { moduleRef: moduleInstance, inserted: moduleInserted } =
-      (await this.insertOrOverrideModule(moduleDefinition, overrides, scope)) ??
-      {};
+      (await this.insertOrOverrideModule(
+        moduleDefinition,
+        overrides,
+        scope,
+        insertedModules,
+      )) ?? {};
 
     if (lazy && !moduleInserted && moduleInstance?.isInstantiated) {
       return [];
@@ -132,7 +151,9 @@ export class DependenciesScanner {
     ctxRegistry.push(moduleDefinition);
 
     if (this.isForwardReference(moduleDefinition)) {
-      moduleDefinition = (moduleDefinition as ForwardReference).forwardRef();
+      moduleDefinition = this.resolveForwardReference(
+        moduleDefinition as ForwardReference,
+      );
     }
     const modules = !this.isDynamicModule(
       moduleDefinition as Type<any> | DynamicModule,
@@ -172,6 +193,7 @@ export class DependenciesScanner {
         ctxRegistry,
         overrides,
         lazy,
+        insertedModules,
       });
       registeredModuleRefs = registeredModuleRefs.concat(moduleRefs);
     }
@@ -188,6 +210,7 @@ export class DependenciesScanner {
   public async insertModule(
     moduleDefinition: any,
     scope: Type<unknown>[],
+    insertedModules?: Module[],
   ): Promise<
     | {
         moduleRef: Module;
@@ -196,7 +219,7 @@ export class DependenciesScanner {
     | undefined
   > {
     const moduleToAdd = this.isForwardReference(moduleDefinition)
-      ? moduleDefinition.forwardRef()
+      ? this.resolveForwardReference(moduleDefinition)
       : moduleDefinition;
 
     if (this.isInjectable(moduleToAdd)) {
@@ -217,7 +240,11 @@ export class DependenciesScanner {
       throw new InvalidClassModuleException(moduleDefinition, scope, 'filter');
     }
 
-    return this.container.addModule(moduleToAdd, scope);
+    return this.container.addModule(moduleToAdd, scope, insertedModules);
+  }
+
+  public removeModules(modules: Iterable<Module>) {
+    this.container.removeModules(modules);
   }
 
   public async scanModulesForDependencies(
@@ -393,7 +420,11 @@ export class DependenciesScanner {
           data: unknown;
           pipes: Array<Type<PipeTransform> | PipeTransform>;
         }
-      > = Reflect.getMetadata(metadataKey, component, methodKey);
+      > = Reflect.getMetadata(
+        metadataKey,
+        getParamsHost(component, methodKey),
+        methodKey,
+      );
 
       if (!metadata) {
         return;
@@ -465,7 +496,10 @@ export class DependenciesScanner {
       throw new CircularDependencyException(context);
     }
     if (this.isForwardReference(related)) {
-      return this.container.addImport(related.forwardRef(), token);
+      return this.container.addImport(
+        this.resolveForwardReference(related),
+        token,
+      );
     }
     await this.container.addImport(related, token);
   }
@@ -572,7 +606,7 @@ export class DependenciesScanner {
     token: string,
   ) {
     const fulfilledProvider = this.isForwardReference(toExport)
-      ? toExport.forwardRef()
+      ? this.resolveForwardReference(toExport)
       : toExport;
     this.container.addExportedProviderOrModule(fulfilledProvider, token);
   }
@@ -585,6 +619,7 @@ export class DependenciesScanner {
     moduleDefinition: ModuleDefinition,
     overrides: ModuleOverride[],
     scope: Type<unknown>[],
+    insertedModules?: Module[],
   ): Promise<
     | {
         moduleRef: Module;
@@ -601,10 +636,11 @@ export class DependenciesScanner {
         moduleDefinition,
         overrideModule.newModule,
         scope,
+        insertedModules,
       );
     }
 
-    return this.insertModule(moduleDefinition, scope);
+    return this.insertModule(moduleDefinition, scope, insertedModules);
   }
 
   private getOverrideModuleByModule(
@@ -612,12 +648,12 @@ export class DependenciesScanner {
     overrides: ModuleOverride[],
   ): ModuleOverride | undefined {
     if (this.isForwardReference(module)) {
-      return overrides.find(moduleToOverride => {
+      const moduleRef = this.resolveForwardReference(module);
+      return overrides.find(({ moduleToReplace }) => {
         return (
-          moduleToOverride.moduleToReplace === module.forwardRef() ||
-          (
-            moduleToOverride.moduleToReplace as ForwardReference
-          ).forwardRef?.() === module.forwardRef()
+          moduleToReplace === moduleRef ||
+          (this.isForwardReference(moduleToReplace) &&
+            this.resolveForwardReference(moduleToReplace) === moduleRef)
         );
       });
     }
@@ -631,6 +667,7 @@ export class DependenciesScanner {
     moduleToOverride: ModuleDefinition,
     newModule: ModuleDefinition,
     scope: Type<unknown>[],
+    insertedModules?: Module[],
   ): Promise<
     | {
         moduleRef: Module;
@@ -640,10 +677,13 @@ export class DependenciesScanner {
   > {
     return this.container.replaceModule(
       this.isForwardReference(moduleToOverride)
-        ? moduleToOverride.forwardRef()
+        ? this.resolveForwardReference(moduleToOverride)
         : moduleToOverride,
-      this.isForwardReference(newModule) ? newModule.forwardRef() : newModule,
+      this.isForwardReference(newModule)
+        ? this.resolveForwardReference(newModule)
+        : newModule,
       scope,
+      insertedModules,
     );
   }
 
@@ -754,7 +794,21 @@ export class DependenciesScanner {
             provider,
           );
         }
-        applyProvidersMap[type as string](instanceWrapper.instance);
+        const instance = instanceWrapper.instance;
+        // A static factory that returns nothing on purpose is skipped
+        if (!isNil(instance)) {
+          const provider = instanceWrapper.metatype
+            ? this.describeEnhancerProvider(instanceWrapper)[1]
+            : 'useValue';
+          const description = `${type as string} provider (${provider}) gives ${describeEnhancer(instance)}`;
+          const kind = ENHANCER_KIND_BY_TOKEN[type as string];
+          if (kind) {
+            assertEnhancer(instance, kind, description);
+          } else if (type === APP_FILTER) {
+            warnOnInvalidFilter(instance, description);
+          }
+        }
+        applyProvidersMap[type as string](instance);
       },
     );
   }
@@ -833,6 +887,17 @@ export class DependenciesScanner {
     module: ModuleDefinition,
   ): module is ForwardReference {
     return module && !!(module as ForwardReference).forwardRef;
+  }
+
+  /**
+   * Resolves a forward reference once per container (see `ModuleCompiler`),
+   * so that the module that is scanned and imported is the one that was
+   * registered.
+   */
+  private resolveForwardReference(reference: ForwardReference) {
+    return this.container
+      .getModuleCompiler()
+      .resolveForwardReference(reference);
   }
 
   private isRequestOrTransient(scope: Scope): boolean {

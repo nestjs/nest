@@ -3,7 +3,11 @@ import {
   BadRequestException,
   ConflictException,
 } from '../../../exceptions/index.js';
-import { FileValidator, ParseFilePipe } from '../../../pipes/index.js';
+import {
+  FileValidator,
+  MaxFileSizeValidator,
+  ParseFilePipe,
+} from '../../../pipes/index.js';
 
 class AlwaysValidValidator extends FileValidator {
   isValid(): boolean {
@@ -211,6 +215,75 @@ describe('ParseFilePipe', () => {
 
         await expect(parseFilePipe.transform(requestFile)).rejects.toThrow(
           BadRequestException,
+        );
+      });
+    });
+
+    describe('when an array of files is validated', () => {
+      class TrackingValidator extends FileValidator<{ id: number }> {
+        active = 0;
+        maxActive = 0;
+        readonly seen: number[] = [];
+
+        async isValid(file: { id: number; valid?: boolean }) {
+          this.seen.push(file.id);
+          this.active++;
+          this.maxActive = Math.max(this.maxActive, this.active);
+          await new Promise(resolve => setImmediate(resolve));
+          this.active--;
+          return file.valid !== false;
+        }
+        buildErrorMessage(file: { id: number }): string {
+          return `file ${file.id} is invalid`;
+        }
+      }
+
+      it('should validate one file at a time', async () => {
+        const validator = new TrackingValidator({});
+        parseFilePipe = new ParseFilePipe({ validators: [validator] });
+        const files = [{ id: 1 }, { id: 2 }, { id: 3 }];
+
+        await expect(parseFilePipe.transform(files)).resolves.toBe(files);
+        expect(validator.maxActive).toBe(1);
+        expect(validator.seen).toEqual([1, 2, 3]);
+      });
+
+      it('should stop at the first invalid file', async () => {
+        const validator = new TrackingValidator({});
+        parseFilePipe = new ParseFilePipe({ validators: [validator] });
+        const files = [{ id: 1 }, { id: 2, valid: false }, { id: 3 }];
+
+        await expect(parseFilePipe.transform(files)).rejects.toThrow(
+          'file 2 is invalid',
+        );
+        expect(validator.seen).toEqual([1, 2]);
+      });
+    });
+
+    describe('when files grouped by field are validated (FileFieldsInterceptor)', () => {
+      beforeEach(() => {
+        parseFilePipe = new ParseFilePipe({
+          validators: [new MaxFileSizeValidator({ maxSize: 100 })],
+        });
+      });
+
+      it('should return the files when every file is valid', async () => {
+        const files = {
+          avatar: [{ size: 10 }],
+          documents: [{ size: 20 }, { size: 30 }],
+        };
+
+        await expect(parseFilePipe.transform(files)).resolves.toBe(files);
+      });
+
+      it('should throw when a file of any field is invalid', async () => {
+        const files = {
+          avatar: [{ size: 10 }],
+          documents: [{ size: 20 }, { size: 1000 }],
+        };
+
+        await expect(parseFilePipe.transform(files)).rejects.toThrow(
+          'current file size is 1000',
         );
       });
     });

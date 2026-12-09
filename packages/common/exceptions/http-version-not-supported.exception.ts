@@ -36,8 +36,7 @@ export class HttpVersionNotSupportedException extends HttpException {
   constructor(
     objectOrError?: any,
     descriptionOrOptions:
-      | string
-      | HttpExceptionOptions = 'HTTP Version Not Supported',
+      string | HttpExceptionOptions = 'HTTP Version Not Supported',
   ) {
     const { description = 'HTTP Version Not Supported', httpExceptionOptions } =
       HttpException.extractDescriptionAndOptionsFrom(descriptionOrOptions);

@@ -1,5 +1,6 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import { lastValueFrom, of } from 'rxjs';
+import { from, lastValueFrom, of, Subject, toArray } from 'rxjs';
+import { Readable } from 'stream';
 import { StreamableFile } from '../../file-stream/index.js';
 import { CallHandler, ExecutionContext } from '../../interfaces/index.js';
 import { StandardSchemaSerializerInterceptor } from '../../serializer/standard-schema-serializer.interceptor.js';
@@ -214,6 +215,119 @@ describe('StandardSchemaSerializerInterceptor', () => {
       });
     });
 
+    describe('when response is a stream', () => {
+      it.each<[string, () => unknown]>([
+        ['a Response', () => new Response('test')],
+        ['a ReadableStream', () => new ReadableStream()],
+        ['an async generator', () => (async function* () {})()],
+      ])('should return %s unchanged', async (_, create) => {
+        const schema = createSchema(() => ({
+          issues: [{ message: 'should not be called' }],
+        }));
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema,
+        });
+        const stream = create();
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of(stream),
+        );
+
+        const result$ = interceptor.intercept(
+          mockExecutionContext,
+          mockCallHandler,
+        );
+
+        expect(await lastValueFrom(result$)).toBe(stream);
+      });
+    });
+
+    describe('when the handler streams over HTTP', () => {
+      const collect = async (stream: unknown) => {
+        const chunks: unknown[] = [];
+        for await (const chunk of stream as AsyncIterable<unknown>) {
+          chunks.push(chunk);
+        }
+        return chunks;
+      };
+
+      beforeEach(() => {
+        (mockExecutionContext as any).getType = () => 'http';
+      });
+
+      it.each<[string, (chunks: unknown[]) => unknown]>([
+        ['a Readable in object mode', chunks => Readable.from(chunks)],
+        ['a ReadableStream', chunks => ReadableStream.from(chunks)],
+        [
+          'an async generator',
+          chunks =>
+            (async function* () {
+              yield* chunks;
+            })(),
+        ],
+      ])('should serialize the objects %s yields', async (_, create) => {
+        const validateOptions = { libraryOptions: { strip: true } };
+        const validate = vi.fn((value: any) => ({ value: { id: value.id } }));
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: createSchema(validate),
+          validateOptions,
+        });
+        const entity = { id: 1, password: 'secret' };
+        const bytes = Buffer.from('bytes');
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of(create([entity, [entity], 'text', bytes])),
+        );
+
+        const result = await lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        );
+
+        expect(await collect(result)).toEqual([
+          { id: 1 },
+          [{ id: 1 }],
+          'text',
+          bytes,
+        ]);
+        expect(validate).toHaveBeenCalledWith(entity, validateOptions);
+      });
+
+      it('should fail the stream with the issues of an object it yields', async () => {
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: createSchema(() => ({
+            issues: [{ message: 'id is required' }],
+          })),
+        });
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of(
+            (async function* () {
+              yield { password: 'secret' };
+            })(),
+          ),
+        );
+
+        const result = await lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        );
+
+        await expect((result as AsyncIterator<unknown>).next()).rejects.toThrow(
+          'Serialization failed: id is required',
+        );
+      });
+
+      it('should leave a stream alone without a schema', async () => {
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector);
+        const stream = Readable.from([{ id: 1 }]);
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of(stream),
+        );
+
+        const result = await lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        );
+
+        expect(result).toBe(stream);
+      });
+    });
+
     describe('when response is a StreamableFile', () => {
       it('should return the streamable file unchanged', async () => {
         const schema = createSchema(() => ({
@@ -282,6 +396,134 @@ describe('StandardSchemaSerializerInterceptor', () => {
         const result = await lastValueFrom(result$);
         expect(result).toEqual({ id: 1, async: true });
       });
+    });
+  });
+
+  describe('when the handler emits many values', () => {
+    const schema = createSchema(value => ({
+      value: { id: (value as { id: number }).id },
+    }));
+
+    beforeEach(() => {
+      interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+        schema,
+      });
+    });
+
+    it('should serialize them in order, without shifting each off a queue', async () => {
+      // Each shift() moves the values queued behind the one it removes, so
+      // serializing n values that way takes time quadratic in n.
+      // Patched by hand, as vi.spyOn() calls shift() itself
+      const values = Array.from({ length: 3 }, (_, id) => ({
+        id,
+        secret: 'x',
+      }));
+      (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+        from(values),
+      );
+      const shift = Array.prototype.shift;
+      const shifted: unknown[] = [];
+      Array.prototype.shift = function (this: unknown[]) {
+        const item = shift.call(this);
+        shifted.push(item);
+        return item;
+      };
+      let results: unknown[];
+      try {
+        results = await lastValueFrom(
+          interceptor
+            .intercept(mockExecutionContext, mockCallHandler)
+            .pipe(toArray()),
+        );
+      } finally {
+        Array.prototype.shift = shift;
+      }
+
+      expect(results).toEqual([{ id: 0 }, { id: 1 }, { id: 2 }]);
+      expect(shifted.filter(item => values.includes(item as any))).toEqual([]);
+    });
+
+    it('should serialize one value at a time', async () => {
+      const pending: Array<() => void> = [];
+      const validate = vi.fn(
+        (value: unknown) =>
+          new Promise<StandardSchemaV1.Result<any>>(resolve =>
+            pending.push(() => resolve({ value })),
+          ),
+      );
+      interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+        schema: createSchema(validate),
+      });
+      const source = new Subject<{ id: number }>();
+      (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+        source,
+      );
+      const results: unknown[] = [];
+      let isComplete = false;
+      interceptor.intercept(mockExecutionContext, mockCallHandler).subscribe({
+        next: value => results.push(value),
+        complete: () => (isComplete = true),
+      });
+
+      source.next({ id: 1 });
+      source.next({ id: 2 });
+      source.complete();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(validate).toHaveBeenCalledTimes(1);
+
+      pending.shift()!();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(results).toEqual([{ id: 1 }]);
+      expect(validate).toHaveBeenCalledTimes(2);
+      expect(isComplete).toBe(false);
+
+      pending.shift()!();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(results).toEqual([{ id: 1 }, { id: 2 }]);
+      expect(isComplete).toBe(true);
+    });
+
+    it('should fail with the first value that fails, and serialize no other', async () => {
+      const validate = vi.fn((value: unknown) =>
+        (value as { id: number }).id === 1
+          ? { issues: [{ message: 'Invalid' }] }
+          : { value },
+      );
+      interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+        schema: createSchema(validate),
+      });
+      (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+        from([{ id: 0 }, { id: 1 }, { id: 2 }]),
+      );
+
+      await expect(
+        lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        ),
+      ).rejects.toThrow('Serialization failed: Invalid');
+      expect(validate).toHaveBeenCalledTimes(2);
+    });
+
+    it('should stop serializing once unsubscribed', async () => {
+      const validate = vi.fn((value: unknown) => ({ value }));
+      interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+        schema: createSchema(validate),
+      });
+      const source = new Subject<{ id: number }>();
+      (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+        source,
+      );
+
+      const subscription = interceptor
+        .intercept(mockExecutionContext, mockCallHandler)
+        .subscribe();
+      source.next({ id: 1 });
+      source.next({ id: 2 });
+      subscription.unsubscribe();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(source.observed).toBe(false);
+      expect(validate).toHaveBeenCalledTimes(1);
     });
   });
 

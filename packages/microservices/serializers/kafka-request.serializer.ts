@@ -1,6 +1,7 @@
 import { MaxKafkaHeadersExceededException } from '../errors/max-kafka-headers-exceeded.exception.js';
 import { Serializer } from '../interfaces/serializer.interface.js';
 import {
+  isFunction,
   isNil,
   isObject,
   isPlainObject,
@@ -11,6 +12,17 @@ import {
 // kafkajs encodes each value of the headers (a repeated header has several)
 // as a header of its own, at about 1 kB apiece
 const MAX_HEADER_VALUES = 10_000;
+
+// The fields of a Kafka message. An object with any other property of its own
+// is data: an object that an application forwards (`{ ...body, user }`) does
+// not become a message because the sender of the body added a "value" to it.
+const KAFKA_MESSAGE_FIELDS = [
+  'key',
+  'value',
+  'headers',
+  'partition',
+  'timestamp',
+];
 
 export interface KafkaRequest<T = any> {
   key: Buffer | string | null;
@@ -29,7 +41,8 @@ export class KafkaRequestSerializer implements Serializer<
     const isNotKafkaMessage =
       isNil(value) ||
       !isObject(value) ||
-      (!('key' in value) && !('value' in value));
+      (!('key' in value) && !('value' in value)) ||
+      Object.keys(value).some(field => !KAFKA_MESSAGE_FIELDS.includes(field));
 
     // Serialize a copy, headers included: ClientKafka and ServerKafka write
     // correlation metadata into the returned headers, and the caller's record
@@ -65,11 +78,17 @@ export class KafkaRequestSerializer implements Serializer<
       !isNil(value) && !isString(value) && !Buffer.isBuffer(value);
 
     if (isObjectOrArray) {
-      return isPlainObject(value) ||
+      if (
+        isPlainObject(value) ||
         Array.isArray(value) ||
+        // No "toString" to call, as for a body Fastify parses from a form
+        !isFunction(value.toString) ||
         value.toString == Object.prototype.toString // Prevent default [object Object] behavior
-        ? JSON.stringify(value)
-        : value.toString();
+      ) {
+        return JSON.stringify(value);
+      }
+      const json = isFunction(value.toJSON) ? value.toJSON('') : undefined;
+      return isObject(json) ? JSON.stringify(json) : value.toString();
     } else if (isUndefined(value)) {
       return null;
     }

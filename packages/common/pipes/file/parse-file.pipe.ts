@@ -53,10 +53,29 @@ export class ParseFilePipe implements PipeTransform {
 
   private async validateFilesOrFile(value: unknown): Promise<void> {
     if (Array.isArray(value)) {
-      await Promise.all(value.map(f => this.validate(f)));
+      // One file at a time, up to the first that fails: validating them all
+      // at once kept the work of every file (e.g. `FileTypeValidator`
+      // inspecting its content) alive together, however many files were
+      // uploaded.
+      for (const file of value) {
+        await this.validate(file);
+      }
+    } else if (this.isFilesByField(value)) {
+      // Files grouped by field name, as `FileFieldsInterceptor` sets them
+      // (`{ avatar: [file], documents: [file, file] }`).
+      for (const files of Object.values(value)) {
+        for (const file of files) {
+          await this.validate(file);
+        }
+      }
     } else {
       await this.validate(value);
     }
+  }
+
+  private isFilesByField(value: unknown): value is Record<string, unknown[]> {
+    // A file always has non-array properties (e.g. `fieldname`, `size`).
+    return isObject(value) && Object.values(value).every(Array.isArray);
   }
 
   private thereAreNoFilesIn(value: unknown): boolean {

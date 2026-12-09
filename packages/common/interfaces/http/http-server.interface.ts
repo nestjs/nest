@@ -86,6 +86,34 @@ export interface RouteMatchingOptions {
    * Whether `/users/` is served by the `/users` route.
    */
   ignoreTrailingSlash: boolean;
+  /**
+   * Whether the router removes a trailing slash from the request path before
+   * it looks for a route (e.g. Fastify), so that `/users/` is always served
+   * by the `/users` route. When `false` or not set, the router serves
+   * `/users/` with the first route that matches it (e.g. Express), which may
+   * be a route that matches `/users/` itself, such as `users/{*path}`. Only
+   * read when `ignoreTrailingSlash` is `true`.
+   */
+  removesTrailingSlash?: boolean;
+  /**
+   * Longest (percent-decoded) value a route parameter such as `:id` matches,
+   * when the router has such a limit: it serves a request whose parameter is
+   * longer with another matching route (a wildcard, for instance), if any.
+   * Wildcards are not limited. Not set when parameters are not limited.
+   */
+  maxParamLength?: number;
+  /**
+   * Whether the path ends at a `;` as it does at the `?`, so that
+   * `/users;a=1` is served by the `/users` route. Defaults to `false`.
+   */
+  useSemicolonDelimiter?: boolean;
+  /**
+   * Whether the text that follows a parameter in its path segment (`.png` in
+   * `/reports/:id.png`) is matched as written even when `caseSensitive` is
+   * `false`, as find-my-way does: `/reports/7.PNG` is then served by another
+   * route. Defaults to `false`.
+   */
+  caseSensitiveParamSuffix?: boolean;
 }
 
 /**
@@ -368,7 +396,8 @@ export interface HttpServer<
    *   and `Content-Length` from `body.getHeaders()` unless already present,
    *   pipe `body.getStream()` into the response, route stream errors to
    *   `body.errorHandler(err, response)` and log write errors through
-   *   `body.errorLogger(err)`.
+   *   `body.errorLogger(err)`. A web `Response`, a `ReadableStream` or an async
+   *   iterable that a handler returns also reaches the adapter as one of these.
    * - `body` is an object or array: serialize as JSON.
    * - anything else: send `String(body)`.
    *

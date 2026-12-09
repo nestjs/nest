@@ -6,6 +6,7 @@ import {
   NestModule,
   Param,
 } from '@nestjs/common';
+import { RouterModule } from '@nestjs/core';
 import { markMiddleware } from '../adapters.js';
 
 @Controller('admin')
@@ -91,3 +92,57 @@ export class RootCatchAllController {
 
 @Module({ controllers: [RootCatchAllController] })
 export class RootCatchAllModule {}
+
+// Served at "/" and "/<locale>": nothing comes before the optional group
+@Controller('{/:locale}')
+export class LocaleController {
+  @Get()
+  index(@Param('locale') locale: string | undefined) {
+    return { locale: locale ?? null };
+  }
+}
+
+@Module({ controllers: [LocaleController] })
+export class RootOptionalGroupModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(markMiddleware).forRoutes(LocaleController);
+  }
+}
+
+@Controller('cats')
+export class OptionalGroupCatsController {
+  @Get()
+  index(@Param('lang') lang: string | undefined) {
+    return { lang: lang ?? null };
+  }
+}
+
+@Module({ controllers: [OptionalGroupCatsController] })
+export class OptionalGroupCatsModule {}
+
+@Controller('dogs')
+export class OptionalGroupDogsController {
+  @Get()
+  index(@Param('lang') lang: string | undefined) {
+    return { lang: lang ?? null };
+  }
+}
+
+@Module({ controllers: [OptionalGroupDogsController] })
+export class OptionalGroupDogsModule {}
+
+// The optional group is the path of a RouterModule route, not of a controller
+@Module({
+  imports: [
+    OptionalGroupCatsModule,
+    OptionalGroupDogsModule,
+    RouterModule.register([
+      { path: '{/:lang}', module: OptionalGroupCatsModule },
+      {
+        path: 'v1',
+        children: [{ path: '{/:lang}', module: OptionalGroupDogsModule }],
+      },
+    ]),
+  ],
+})
+export class RouterModuleOptionalGroupModule {}

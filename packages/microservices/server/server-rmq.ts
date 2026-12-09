@@ -1,4 +1,6 @@
 /* eslint-disable @typescript-eslint/no-redundant-type-constituents */
+import { isObservable } from 'rxjs';
+import { finalize, tap } from 'rxjs/operators';
 import {
   BLOCKED_RMQ_MESSAGE,
   CONNECTION_FAILED_MESSAGE,
@@ -9,18 +11,23 @@ import {
   RMQ_WILDCARD_ALL,
   RMQ_WILDCARD_SINGLE,
   RMQ_DEFAULT_IS_GLOBAL_PREFETCH_COUNT,
+  RMQ_DEFAULT_MAX_MESSAGE_SIZE,
   RMQ_DEFAULT_NOACK,
   RMQ_DEFAULT_NO_ASSERT,
   RMQ_DEFAULT_PREFETCH_COUNT,
   RMQ_DEFAULT_QUEUE,
   RMQ_DEFAULT_QUEUE_OPTIONS,
   RMQ_DEFAULT_URL,
+  RMQ_MAX_SHORT_STRING_LENGTH,
   RMQ_NO_EVENT_HANDLER,
   RMQ_NO_MESSAGE_HANDLER,
   UNBLOCKED_RMQ_MESSAGE,
 } from '../constants.js';
 import { RmqContext } from '../ctx-host/index.js';
 import { Transport } from '../enums/index.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
+import { isInternalErrorReply } from '../exceptions/internal-error-reply.js';
+import { RpcException } from '../exceptions/rpc-exception.js';
 import { RmqEvents, RmqEventsMap, RmqStatus } from '../events/rmq.events.js';
 import { RmqUrl } from '../external/rmq-url.interface.js';
 import {
@@ -53,8 +60,6 @@ type Message = any;
 type Channel = any;
 
 const INFINITE_CONNECTION_ATTEMPTS = -1;
-// In bytes, for an AMQP short string such as "replyTo" or "correlationId"
-const MAX_SHORT_STRING_LENGTH = 255;
 
 /**
  * @publicApi
@@ -64,16 +69,23 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
 
   protected server: AmqpConnectionManager | null = null;
   protected channel: ChannelWrapper | null = null;
+  protected consumer: { channel: Channel; consumerTag: string } | null = null;
+  protected isClosing = false;
+  private pendingClose: Promise<void> | null = null;
+  private closeCount = 0;
   protected connectionAttempts = 0;
   protected readonly urls: string[] | RmqUrl[];
   protected readonly queue: string;
   protected readonly noAck: boolean;
+  protected readonly maxMessageSize: number;
   protected readonly queueOptions: any;
   protected readonly wildcardHandlers = new Map<string, MessageHandler>();
   protected pendingEventListeners: Array<{
     event: keyof RmqEvents;
     callback: RmqEvents[keyof RmqEvents];
   }> = [];
+  private readonly recordingChannels = new WeakSet<Channel>();
+  private readonly settledMessages = new WeakSet<Message>();
 
   constructor(protected readonly options: Required<RmqOptions>['options']) {
     super();
@@ -81,6 +93,13 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     this.queue =
       this.getOptionsProp(this.options, 'queue') || RMQ_DEFAULT_QUEUE;
     this.noAck = this.getOptionsProp(this.options, 'noAck', RMQ_DEFAULT_NOACK);
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? RMQ_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
     this.queueOptions =
       this.getOptionsProp(this.options, 'queueOptions') ||
       RMQ_DEFAULT_QUEUE_OPTIONS;
@@ -99,8 +118,30 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     }
   }
 
-  public async close(): Promise<void> {
+  public close(): Promise<void> {
+    this.closeCount++;
+    // A close() that overlaps another one waits for it: closing the
+    // connection while the first one waits for its channel to close would
+    // leave that close() pending for good
+    this.pendingClose ??= this.closeChannelAndConnection().finally(() => {
+      this.pendingClose = null;
+    });
+    return this.pendingClose;
+  }
+
+  private async closeChannelAndConnection(): Promise<void> {
+    // A reconnection from here on must not set the channel up, and so
+    // consume, again
+    this.isClosing = true;
     try {
+      // Without a consumer, no request or event can be in flight
+      const consumer = this.consumer;
+      if (consumer && this.getOptionsProp(this.options, 'gracefulShutdown')) {
+        await this.stopReceivingMessages(consumer);
+        await this.waitForHandlersInFlight(
+          this.getOptionsProp(this.options, 'gracePeriod'),
+        );
+      }
       // The channel goes first, as amqplib settles its close on the broker's
       // reply, which never arrives once the connection is closed. The
       // connection is still closed when the channel close fails, otherwise
@@ -118,7 +159,19 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
         throw failure.reason;
       }
     } finally {
+      this.consumer = null;
       this.pendingEventListeners = [];
+    }
+  }
+
+  private async stopReceivingMessages(consumer: {
+    channel: Channel;
+    consumerTag: string;
+  }) {
+    try {
+      await consumer.channel.cancel(consumer.consumerTag);
+    } catch {
+      // The channel is closed, so the server receives nothing either way.
     }
   }
 
@@ -130,7 +183,18 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     // The channel of an earlier start, closed since, must not stop this one
     // from setting up its own or be taken for a reconnect
     this.channel = null;
-    this.server = await this.createClient();
+    this.consumer = null;
+    this.isClosing = false;
+    const closeCount = this.closeCount;
+    const server = await this.createClient<AmqpConnectionManager>();
+    // The connection manager starts connecting as soon as it is created, and
+    // close() found nothing to close
+    if (this.closeCount !== closeCount) {
+      await server.close().catch(() => {});
+      callback?.(new Error('Connection closed'));
+      return;
+    }
+    this.server = server;
     let listenCallback = callback;
     const settleListenCallback = (...args: unknown[]) => {
       const cb = listenCallback;
@@ -254,6 +318,9 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
   }
 
   public async setupChannel(channel: Channel, callback: Function) {
+    if (this.isClosing) {
+      return;
+    }
     const noAssert =
       this.getOptionsProp(this.options, 'noAssert') ??
       this.queueOptions.noAssert ??
@@ -282,13 +349,20 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       RMQ_DEFAULT_PREFETCH_COUNT,
     );
 
-    if (this.options.exchange || this.options.wildcards) {
-      // Use queue name as exchange name if exchange is not provided and "wildcards" is set to true
-      const exchange = this.getOptionsProp(
-        this.options,
-        'exchange',
-        this.options.queue,
-      );
+    // Use queue name as exchange name if exchange is not provided and "wildcards" is set to true
+    // or the exchange is a fanout one, which is where the client publishes in these cases
+    const exchange = this.getOptionsProp(
+      this.options,
+      'exchange',
+      this.options.queue,
+    );
+    if (
+      this.options.exchange ||
+      this.options.wildcards ||
+      // Only with a name to declare, so that a fanout server that has none
+      // still consumes its queue directly
+      (this.options.exchangeType === 'fanout' && exchange)
+    ) {
       const exchangeType = this.getOptionsProp(
         this.options,
         'exchangeType',
@@ -322,7 +396,12 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     }
 
     await channel.prefetch(prefetchCount, isGlobalPrefetchCount);
-    await channel.consume(
+    // close() may have started while the channel was being set up
+    if (this.isClosing) {
+      return;
+    }
+    // The broker names the consumer when no "consumerTag" is configured
+    const { consumerTag } = await channel.consume(
       createdQueue,
       (msg: Record<string, any> | null) =>
         this.handleMessage(msg!, channel).catch(err => this.handleError(err)),
@@ -335,6 +414,7 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
         ),
       },
     );
+    this.consumer = { channel, consumerTag };
     callback();
   }
 
@@ -349,12 +429,35 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       this.logger.error(CONSUMER_CANCELLED_RMQ_MESSAGE);
       return this.setupChannel(channel, () => {});
     }
-    const { content, properties } = message;
+    const { content, properties, fields } = message;
+    if (content.length > this.maxMessageSize) {
+      return this.skipOversizedMessage(message, channel);
+    }
     const rawMessage = this.parseMessageContent(content);
-    const packet = await this.deserializer.deserialize(rawMessage, properties);
-    const pattern = this.getPatternAsString(packet.pattern);
+    let packet: ReadPacket;
+    let pattern: string;
+    try {
+      packet = await this.deserializer.deserialize(rawMessage, properties);
+      pattern = this.getPatternAsString(packet.pattern);
+    } catch (err) {
+      // No handler gets the message to settle it, so it would stay unacked
+      // until the channel closes, and "prefetchCount" of them stop the consumer
+      if (!this.noAck) {
+        this.nackDelivery(message as Message, channel);
+      }
+      throw err;
+    }
 
     const rmqContext = new RmqContext([message, channel, pattern]);
+    if (!this.isPatternOfRoutingKey(pattern, fields)) {
+      this.logger.warn(
+        `Message dropped: its pattern does not name the handler of its routing key "${fields.routingKey}".`,
+      );
+      if (!this.noAck) {
+        this.nackDelivery(message as Message, channel);
+      }
+      return;
+    }
     if (isUndefined((packet as IncomingRequest).id)) {
       return this.handleEvent(pattern, packet, rmqContext);
     }
@@ -363,8 +466,10 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     if (!handler) {
       if (!this.noAck) {
         this.logger.warn(RMQ_NO_MESSAGE_HANDLER`${pattern}`);
-        this.channel!.nack(rmqContext.getMessage() as Message, false, false);
+        this.nackDelivery(rmqContext.getMessage() as Message, channel);
       }
+      // The sender chooses the id, which this reply carries
+      this.assertValidPacketId((packet as IncomingRequest).id);
       const status = 'error';
       const noHandlerPacket = {
         id: (packet as IncomingRequest).id,
@@ -388,11 +493,45 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       );
 
     this.warnIfEventHandlerReplies(handler, pattern);
+    const handle = this.nackOnInternalError(handler, rmqContext);
     return this.handleRequest(
       rmqContext,
       async () =>
-        this.transformToObservable(await handler(packet.data, rmqContext)),
+        this.transformToObservable(await handle(packet.data, rmqContext)),
       publish,
+    );
+  }
+
+  /**
+   * Skips a message whose body is larger than "maxMessageSize" without
+   * decoding it: JSON.parse() can take dozens of times the size of the text
+   * in memory, and V8 ends the process, instead of throwing, once the heap is
+   * exhausted. Neither amqplib nor the broker's default limit bounds the body
+   * below that.
+   */
+  protected async skipOversizedMessage(
+    message: Record<string, any>,
+    channel: any,
+  ): Promise<void> {
+    const { content, properties } = message;
+    const err = new MaxPacketLengthExceededException(content.length);
+    this.logger.error(
+      `Message skipped (queue "${this.queue}"): ${err.message}`,
+    );
+    if (!this.noAck) {
+      // Requeued, it would be delivered again
+      this.nackDelivery(message as Message, channel);
+    }
+    if (isNil(properties?.replyTo)) {
+      return;
+    }
+    // The id and the pattern are in the body, so the sender of a request,
+    // which waits for a reply, is answered through the properties alone
+    await this.sendMessage(
+      { id: properties.correlationId, err: err.message, status: 'error' },
+      properties.replyTo,
+      properties.correlationId,
+      new RmqContext([message, channel, '']),
     );
   }
 
@@ -403,10 +542,107 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
   ): Promise<any> {
     const handler = this.getHandlerByPattern(pattern);
     if (!handler && !this.noAck) {
-      this.channel!.nack(context.getMessage() as Message, false, false);
+      this.nackDelivery(
+        context.getMessage() as Message,
+        context.getChannelRef(),
+      );
       return this.logger.warn(RMQ_NO_EVENT_HANDLER`${pattern}`);
     }
-    return super.handleEvent(pattern, packet, context);
+    return super.handleEvent(
+      pattern,
+      packet,
+      context,
+      handler && this.nackOnInternalError(handler, context),
+    );
+  }
+
+  /**
+   * With "nackOnInternalError", returns a handler that negatively
+   * acknowledges the message when `handler` fails with an internal error: its
+   * stream errors with the reply the exception filters answer an exception
+   * other than an `RpcException` with, or it rejects with anything but an
+   * `RpcException` (an exception filter that throws).
+   *
+   * A message settled twice closes its channel (PRECONDITION_FAILED), which
+   * the channel wrapper only opens again on a reconnect, so the server would
+   * stop consuming. The message is left as it is once `ack`, `nack` or
+   * `reject` has been called with it on its channel, which is checked when
+   * the handler's stream has been torn down, after its `finalize` callbacks.
+   */
+  private nackOnInternalError(
+    handler: MessageHandler,
+    context: RmqContext,
+  ): MessageHandler {
+    if (
+      this.noAck ||
+      !this.getOptionsProp(this.options, 'nackOnInternalError', false)
+    ) {
+      return handler;
+    }
+    const message = context.getMessage();
+    // The channel the message was delivered on: the wrapper's current channel
+    // may be another one since a reconnect
+    const channel = context.getChannelRef();
+    this.recordSettlements(channel);
+    const nack = () => this.nackDelivery(message, channel);
+    return (async (data: unknown, ctx?: unknown) => {
+      let resultOrStream: unknown;
+      try {
+        resultOrStream = await handler(data, ctx);
+      } catch (err) {
+        if (!(err instanceof RpcException)) {
+          nack();
+        }
+        throw err;
+      }
+      if (!isObservable(resultOrStream)) {
+        return resultOrStream;
+      }
+      let isInternalError = false;
+      return resultOrStream.pipe(
+        tap({ error: err => (isInternalError = isInternalErrorReply(err)) }),
+        finalize(() => isInternalError && nack()),
+      );
+    }) as MessageHandler;
+  }
+
+  /**
+   * Negatively acknowledges a delivery on the channel it was consumed from.
+   * The wrapper's current channel (`this.channel`) may be another one since
+   * a reconnect, and nacking there with this delivery tag closes that channel
+   * (PRECONDITION_FAILED).
+   */
+  private nackDelivery(message: Message, channel: Channel) {
+    if (this.settledMessages.has(message)) {
+      return;
+    }
+    try {
+      channel.nack(message, false, false);
+      this.settledMessages.add(message);
+    } catch (err) {
+      // The channel has closed, and the broker delivers the message again
+      this.logger.error(err);
+    }
+  }
+
+  /**
+   * Makes `ack`, `nack` and `reject` of `channel` record the message they
+   * settle, once per channel.
+   */
+  private recordSettlements(channel: Channel) {
+    if (this.recordingChannels.has(channel)) {
+      return;
+    }
+    this.recordingChannels.add(channel);
+    const settledMessages = this.settledMessages;
+    for (const method of ['ack', 'nack', 'reject']) {
+      const settle = channel[method];
+      channel[method] = function (message: Message, ...args: unknown[]) {
+        const result = settle.call(this, message, ...args);
+        settledMessages.add(message);
+        return result;
+      };
+    }
   }
 
   public sendMessage<T = any>(
@@ -419,10 +655,10 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     // longer strings than it can encode again, and once it throws on one, the
     // channel wrapper never settles the publish nor releases the reply.
     const isTooLong = (value: unknown) =>
-      isString(value) && Buffer.byteLength(value) > MAX_SHORT_STRING_LENGTH;
+      isString(value) && Buffer.byteLength(value) > RMQ_MAX_SHORT_STRING_LENGTH;
     if (isTooLong(replyTo) || isTooLong(correlationId)) {
       this.logger.error(
-        `Dropped a reply whose "replyTo" or "correlationId" is longer than ${MAX_SHORT_STRING_LENGTH} bytes.`,
+        `Dropped a reply whose "replyTo" or "correlationId" is longer than ${RMQ_MAX_SHORT_STRING_LENGTH} bytes.`,
       );
       return Promise.resolve();
     }
@@ -481,6 +717,71 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     return null;
   }
 
+  /**
+   * With "wildcards", the queue is bound to the service's exchange once per
+   * handler pattern, so the broker routes a message published there by its
+   * routing key, which is what its topic permissions are checked against,
+   * and ClientRMQ sets that key to the pattern. The handler is picked by the
+   * pattern in the body, so this checks that it is the handler of the routing
+   * key as well. A message published to the queue itself, through another
+   * exchange, or through the binding of the "routingKey" option is not
+   * checked.
+   */
+  protected isPatternOfRoutingKey(
+    pattern: string,
+    fields: Record<string, any> | undefined,
+  ): boolean {
+    if (
+      !this.options.wildcards ||
+      !fields?.exchange ||
+      !isString(fields.routingKey)
+    ) {
+      return true;
+    }
+    const exchange = this.getOptionsProp(
+      this.options,
+      'exchange',
+      this.options.queue,
+    );
+    const exchangeType = this.getOptionsProp(
+      this.options,
+      'exchangeType',
+      'topic',
+    );
+    if (
+      fields.exchange !== exchange ||
+      (exchangeType !== 'topic' && exchangeType !== 'direct')
+    ) {
+      return true;
+    }
+    const { routingKey } = this.options;
+    if (routingKey && this.matchRmqPattern(routingKey, fields.routingKey)) {
+      return true;
+    }
+    return (
+      this.getHandlerByPattern(pattern) ===
+      this.getHandlerByRoutingKey(fields.routingKey)
+    );
+  }
+
+  /**
+   * Returns the handler of a routing key, read as the broker routed it: as
+   * JSON, '"admin.purge"' would name the handler of "admin.purge". ClientRMQ
+   * sends an object pattern as the normalized JSON its handler is stored by.
+   */
+  private getHandlerByRoutingKey(routingKey: string): MessageHandler | null {
+    const handler = this.messageHandlers.get(routingKey);
+    if (handler) {
+      return handler;
+    }
+    for (const [wildcardPattern, wildcardHandler] of this.wildcardHandlers) {
+      if (this.matchRmqPattern(wildcardPattern, routingKey)) {
+        return wildcardHandler;
+      }
+    }
+    return null;
+  }
+
   protected initializeSerializer(options: RmqOptions['options']) {
     this.serializer = options?.serializer ?? new RmqRecordSerializer();
   }
@@ -514,6 +815,13 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
   }
 
   private matchRmqPattern(pattern: string, routingKey: string): boolean {
+    // The key comes from the body of the message, as long as its sender
+    // likes, and matching costs a pass per segment. A routing key is an AMQP
+    // short string, so the broker routes no longer one (more characters are
+    // more bytes too).
+    if (routingKey && routingKey.length > RMQ_MAX_SHORT_STRING_LENGTH) {
+      return false;
+    }
     // The broker splits an empty key into no words at all, so "#" and "#.#"
     // match it
     const patternSegments = pattern ? pattern.split(RMQ_SEPARATOR) : [];

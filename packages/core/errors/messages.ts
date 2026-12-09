@@ -140,6 +140,46 @@ For more common dependency resolution issues, see: https://docs.nestjs.com/faq/c
   return message;
 };
 
+export const MISSING_DECORATOR_METADATA_MESSAGE = (
+  type: string | symbol,
+  index: number,
+) => `The ${type.toString()} has no decorator metadata, so nothing says what to inject as the argument at index [${index}], and it will be undefined.
+
+Potential solutions:
+- Name the dependency with @Inject(), which needs no metadata:
+  constructor(@Inject(SomeService) private readonly someService: SomeService) {}
+- Or run the application with a compiler that emits the metadata, such as the Nest CLI, tsc or SWC, with "emitDecoratorMetadata" enabled in tsconfig.json. tsx and esbuild don't emit it.
+
+For more common dependency resolution issues, see: https://docs.nestjs.com/faq/common-errors`;
+
+export const MISSING_HANDLER_METADATA_MESSAGE = (
+  type: string,
+  methodName: string,
+) => `The ${type}.${methodName}() handler has no decorator metadata, so nothing tells ValidationPipe the types of its parameters, and it passes them on without validating them.
+
+Potential solutions:
+- Name the type for the pipe of the parameter, which needs no metadata:
+  @Body(new ValidationPipe({ expectedType: SomeDto })) body: SomeDto
+- Or run the application with a compiler that emits the metadata, such as the Nest CLI, tsc or SWC, with "emitDecoratorMetadata" enabled in tsconfig.json. tsx and esbuild don't emit it.`;
+
+export const INVALID_ENHANCER_MESSAGE = (
+  kind: string,
+  method: string,
+  description: string,
+) =>
+  `The ${kind} (${description}) doesn't provide the "${method}" method, so it can't run and the handlers it is bound to would run without it.
+
+Potential solutions:
+- Bind the class that implements the ${kind}. Nest instantiates the class given to the decorator itself, and doesn't look up a provider registered under it (e.g., an abstract class used as a token).
+- Call a factory that returns a ${kind} class before binding the class it returns.
+- Give app.useGlobal*() and the useValue or useFactory of an APP_* provider an instance, not a class, a promise or an array.`;
+
+export const INVALID_FILTER_MESSAGE = (description: string) =>
+  `The exception filter (${description}) doesn't provide the "catch" method, so it is skipped, and the exceptions it was meant to handle get the default response.
+
+Potential solution:
+- Give app.useGlobalFilters() and the useValue or useFactory of an APP_FILTER provider an instance, not a class, a promise or an array.`;
+
 export const INVALID_MIDDLEWARE_MESSAGE = (
   text: TemplateStringsArray,
   name: string,

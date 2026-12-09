@@ -1,5 +1,14 @@
 import { readFile, stat } from 'fs/promises';
-import { extname, isAbsolute, join, parse, relative, resolve, sep } from 'path';
+import {
+  basename,
+  extname,
+  isAbsolute,
+  join,
+  parse,
+  relative,
+  resolve,
+  sep,
+} from 'path';
 
 /**
  * Template engine configuration for `app.setViewEngine()`, shaped like the
@@ -14,8 +23,11 @@ import { extname, isAbsolute, join, parse, relative, resolve, sep } from 'path';
  *
  * Any engine exposing Express' `__express(path, data, callback)`, a
  * `renderFile()` or a `compile()` function works (ejs, pug, handlebars, eta,
- * ...). An Express-style engine name works too: `app.setViewEngine('ejs')`,
- * with the directory set through `app.setBaseViewsDir()`.
+ * ...). nunjucks renders through an `Environment` over the views directories,
+ * so its includes and layouts resolve there, and `options.onConfigure(env)`
+ * can add filters and globals to it, as with `@fastify/view`. An
+ * Express-style engine name works too: `app.setViewEngine('ejs')`, with the
+ * directory set through `app.setBaseViewsDir()`.
  *
  * @publicApi
  */
@@ -41,7 +53,7 @@ export interface NodeViewOptions {
    */
   viewExt?: string;
   /**
-   * Data available to every template, like Express' `app.locals`.
+   * Data available to every template; `app.setLocal()` values win over it.
    */
   defaultContext?: Record<string, any>;
   /**
@@ -64,12 +76,32 @@ const DEFAULT_EXTENSIONS: Record<string, string> = {
 type Engine = { name: string; module: any };
 type RenderFn = (data: Record<string, any>) => string | Promise<string>;
 
-function promisify(
-  fn: (callback: (err: unknown, html?: string) => void) => void,
-): Promise<string> {
-  return new Promise((resolvePromise, reject) =>
-    fn((err, html) => (err ? reject(err) : resolvePromise(html ?? ''))),
+/**
+ * Whether the engine module is nunjucks: it exposes an `Environment` and a
+ * `FileSystemLoader` to render through, while its `compile()` returns a
+ * Template object rather than a function.
+ */
+function isNunjucksModule(module: any): boolean {
+  return (
+    typeof module?.Environment === 'function' &&
+    typeof module?.FileSystemLoader === 'function'
   );
+}
+
+function promisify(
+  fn: (callback: (err: unknown, html?: string) => void) => unknown,
+): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const result = fn((err, html) =>
+      err ? reject(err) : resolvePromise(html ?? ''),
+    );
+    // An engine may ignore the callback and return the html (art-template) or
+    // a promise of it (liquidjs). Anything else leaves it to the callback
+    Promise.resolve(result).then(
+      html => typeof html === 'string' && resolvePromise(html),
+      reject,
+    );
+  });
 }
 
 /**
@@ -81,12 +113,16 @@ export class ViewRenderer {
   private roots: string[] = [resolve('views')];
   private viewExt?: string;
   private defaultContext: Record<string, any> = {};
+  private readonly locals: Record<string, any> = {};
   private engineOptions: Record<string, any> = {};
   private production = process.env.NODE_ENV === 'production';
   private readonly cache = new Map<string, RenderFn>();
+  // Shared by all views, so that a layout is compiled once for all of them
+  private nunjucksEnv?: any;
 
   public setEngine(options: NodeViewOptions | string) {
     this.cache.clear();
+    this.nunjucksEnv = undefined;
     if (typeof options === 'string') {
       // Express style: the engine module is loaded on first render
       this.engineName = options;
@@ -113,7 +149,16 @@ export class ViewRenderer {
 
   public setBaseViewsDir(path: string | string[]) {
     this.cache.clear();
+    this.nunjucksEnv = undefined;
     this.roots = ([] as string[]).concat(path).map(dir => resolve(dir));
+  }
+
+  /**
+   * Sets a value every template gets, like Express' `app.locals` (see
+   * `app.setLocal()`), under `res.locals` and the data the handler returns.
+   */
+  public setLocal(key: string, value: any) {
+    this.locals[key] = value;
   }
 
   public isConfigured() {
@@ -129,15 +174,13 @@ export class ViewRenderer {
         this.cache.set(key, renderFn);
       }
     }
-    return renderFn({ ...this.defaultContext, ...data });
+    return renderFn({ ...this.defaultContext, ...this.locals, ...data });
   }
 
   private async createRenderFn(view: string): Promise<RenderFn> {
     const { name, module } = await this.getEngine();
     const extension = this.viewExt ?? DEFAULT_EXTENSIONS[name] ?? name;
-    const file = await this.resolveFile(
-      extname(view) ? view : `${view}.${extension}`,
-    );
+    const file = await this.resolveFile(view, extension);
     // Express-style engines take the data and the options in one object.
     // "settings" is where Express puts application settings and where ejs
     // reads its options from ("view options"): it is set last, so data derived
@@ -167,12 +210,25 @@ export class ViewRenderer {
           module.__express(file, withOptions(data), callback),
         );
     }
+    if (isNunjucksModule(module)) {
+      // nunjucks' compile() returns a Template object, not a function, and
+      // takes an Environment as its second argument, so it cannot go through
+      // the compile() branch below. Render through an Environment over the
+      // views directories instead, as @fastify/view does: includes and
+      // layouts then resolve through the loader, by the view's path relative
+      // to the directory it was found in.
+      const env = (this.nunjucksEnv ??= this.createNunjucksEnvironment(module));
+      const name = this.relativeViewName(file);
+      return data => promisify(callback => env.render(name, data, callback));
+    }
     if (typeof module.compile === 'function') {
       const template = module.compile(await readFile(file, 'utf8'), {
         ...this.engineOptions,
         filename: file,
       });
-      return data => template(data);
+      // An Eta template runs with its instance as "this", and finds relative
+      // includes from the file in its options
+      return data => template.call(module, data, { filepath: file });
     }
     if (typeof module.renderFile === 'function') {
       return data =>
@@ -201,12 +257,58 @@ export class ViewRenderer {
     return this.engine;
   }
 
-  private async resolveFile(view: string): Promise<string> {
-    const { dir, name, ext } = parse(view);
+  /**
+   * Creates the environment as `nunjucks.configure()` does, without replacing
+   * nunjucks' global one, and hands it to `onConfigure()` to add filters and
+   * globals, as `@fastify/view` does. Outside production, the loader reads
+   * the templates again on every render.
+   */
+  private createNunjucksEnvironment(module: any) {
+    const { onConfigure, watch, noCache, ...options } = this.engineOptions;
+    const env = new module.Environment(
+      new module.FileSystemLoader(this.roots, {
+        watch,
+        noCache: noCache ?? !this.production,
+      }),
+      options,
+    );
+    if (typeof onConfigure === 'function') {
+      onConfigure(env);
+    }
+    return env;
+  }
+
+  /**
+   * The path of a resolved view file relative to the views directory it was
+   * found in, with forward slashes, as template loaders name templates.
+   */
+  private relativeViewName(file: string): string {
+    for (const root of this.roots) {
+      const name = relative(root, file);
+      if (
+        name &&
+        name !== '..' &&
+        !name.startsWith(`..${sep}`) &&
+        !isAbsolute(name)
+      ) {
+        return name.split(sep).join('/');
+      }
+    }
+    return basename(file);
+  }
+
+  private async resolveFile(view: string, extension: string): Promise<string> {
+    const ext = extname(view) || `.${extension}`;
+    const fileName = extname(view) ? view : `${view}${ext}`;
+    const { dir, base } = parse(fileName);
     // "users" is "users.ext", then "users/index.ext", as with Express. Unlike
     // Express, which tries both in each directory in turn, a file in any
-    // directory wins over an index
-    for (const candidate of [view, join(dir, name, `index${ext}`)]) {
+    // directory wins over an index. For "users/", base is only the extension,
+    // so the index is "users/index.ext"
+    for (const candidate of [
+      fileName,
+      join(dir, basename(base, ext), `index${ext}`),
+    ]) {
       for (const root of this.roots) {
         const file = resolve(root, candidate);
         // Never resolve outside the views directories ("../", absolute paths)

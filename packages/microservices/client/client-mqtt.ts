@@ -5,7 +5,10 @@ import {
   ENOTFOUND,
   MQTT_DEFAULT_URL,
   MQTT_MAX_TOPIC_LENGTH,
+  MQTT_WILDCARD_ALL,
+  MQTT_WILDCARD_SINGLE,
 } from '../constants.js';
+import { InvalidMqttTopicNameException } from '../errors/invalid-mqtt-topic-name.exception.js';
 import { MaxMqttTopicLengthExceededException } from '../errors/max-mqtt-topic-length-exceeded.exception.js';
 import {
   MqttEvents,
@@ -15,6 +18,7 @@ import {
 import {
   IncomingResponse,
   MqttOptions,
+  PacketMetadata,
   ReadPacket,
   WritePacket,
 } from '../interfaces/index.js';
@@ -23,6 +27,7 @@ import {
   MqttRecordOptions,
 } from '../record-builders/mqtt.record-builder.js';
 import { MqttRecordSerializer } from '../serializers/mqtt-record.serializer.js';
+import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
 import {
@@ -52,6 +57,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   protected mqttClient: MqttClient | null = null;
   protected connectionPromise: Promise<any> | null = null;
   private closeCount = 0;
+  private readonly discardedClients = new WeakSet<MqttClient>();
   protected isInitialConnection = false;
   protected isReconnecting = false;
   protected pendingEventListeners: Array<{
@@ -77,19 +83,43 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
   public async close() {
     this.closeCount++;
+    // Taken over from the pending requests, which would each unsubscribe on
+    // their own once failed. Nothing waits for that answer, except end().
+    const replyTopics = [...this.subscriptionsCount.keys()];
+    this.subscriptionsCount.clear();
     this.handleClose();
-    try {
-      if (this.mqttClient) {
-        await this.mqttClient.endAsync();
+    // Reset first, so that an in-flight `connect()` or a `connect()` issued
+    // while `endAsync()` is still pending starts a fresh connection that this
+    // close leaves alone, and late events from the closing client are ignored.
+    const mqttClient = this.mqttClient;
+    this.mqttClient = null;
+    this.connectionPromise = null;
+    this.isInitialConnection = false;
+    this.isReconnecting = false;
+    this.subscriptionsCount.clear();
+    this.pendingEventListeners = [];
+    if (mqttClient) {
+      if (isObject(mqttClient)) {
+        this.discardedClients.add(mqttClient);
       }
-    } finally {
-      // The state must be reset even when `endAsync()` fails, otherwise a later
-      // `connect()` reuses the cached client and connection promise.
-      this.mqttClient = null;
-      this.connectionPromise = null;
-      this.isInitialConnection = false;
-      this.subscriptionsCount.clear();
-      this.pendingEventListeners = [];
+      await this.unsubscribeFromReplyTopics(mqttClient, replyTopics);
+      // mqtt stops reconnecting, then waits for the broker to acknowledge the
+      // packets in flight. Without a connection that never happens.
+      await mqttClient.endAsync(!mqttClient.connected);
+    }
+  }
+
+  private async unsubscribeFromReplyTopics(
+    mqttClient: MqttClient,
+    topics: string[],
+  ) {
+    if (topics.length === 0 || !mqttClient.connected) {
+      return;
+    }
+    try {
+      await mqttClient.unsubscribeAsync(topics);
+    } catch {
+      // The connection was lost before the broker answered
     }
   }
 
@@ -173,6 +203,9 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
    * on are ignored.
    */
   private discardClient(client: MqttClient) {
+    if (isObject(client)) {
+      this.discardedClients.add(client);
+    }
     if (client !== this.mqttClient) {
       return;
     }
@@ -183,7 +216,15 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
     // The next client has to attach the response listener and subscribe to
     // the reply channels again
     this.isInitialConnection = false;
+    this.isReconnecting = false;
     this.subscriptionsCount.clear();
+  }
+
+  private isDiscardedClient(client: MqttClient): boolean {
+    return (
+      (isObject(client) && this.discardedClients.has(client)) ||
+      (this.mqttClient !== null && this.mqttClient !== client)
+    );
   }
 
   public mergeCloseEvent<T = any>(
@@ -222,6 +263,9 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
   public registerOfflineListener(client: MqttClient) {
     client.on(MqttEventsMap.OFFLINE, () => {
+      if (this.isDiscardedClient(client)) {
+        return;
+      }
       this.connectionPromise = Promise.reject(
         'Error: Connection lost. Trying to reconnect...',
       );
@@ -234,6 +278,9 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
   public registerReconnectListener(client: MqttClient) {
     client.on(MqttEventsMap.RECONNECT, () => {
+      if (this.isDiscardedClient(client)) {
+        return;
+      }
       this.isReconnecting = true;
       this._status$.next(MqttStatus.RECONNECTING);
 
@@ -243,12 +290,18 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
   public registerDisconnectListener(client: MqttClient) {
     client.on(MqttEventsMap.DISCONNECT, () => {
+      if (this.isDiscardedClient(client)) {
+        return;
+      }
       this._status$.next(MqttStatus.DISCONNECTED);
     });
   }
 
   public registerCloseListener(client: MqttClient) {
     client.on(MqttEventsMap.CLOSE, () => {
+      if (this.isDiscardedClient(client)) {
+        return;
+      }
       this._status$.next(MqttStatus.CLOSED);
 
       // mqtt reconnects on the same client only while reconnectPeriod is set.
@@ -268,6 +321,9 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
   public registerConnectListener(client: MqttClient) {
     client.on(MqttEventsMap.CONNECT, () => {
+      if (this.isDiscardedClient(client)) {
+        return;
+      }
       this.isReconnecting = false;
       this._status$.next(MqttStatus.CONNECTED);
 
@@ -354,6 +410,8 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
       const packet = this.assignPacketId(partialPacket);
       const pattern = this.normalizePattern(partialPacket.pattern);
       const responseChannel = this.getResponsePattern(pattern);
+      this.assertTopicName(this.getRequestPattern(pattern));
+      this.assertTopicName(responseChannel);
       this.assertTopicLength(this.getRequestPattern(pattern));
       this.assertTopicLength(responseChannel);
 
@@ -381,20 +439,21 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
         if (!isCounted) {
           return;
         }
-        this.routingMap.set(packet.id, callback);
 
         try {
           const options =
             isObject(packet?.data) && packet.data instanceof MqttRecord
               ? packet.data.options
               : undefined;
+          // The metadata travels as user properties, not in the payload
+          const { metadata, ...outgoingPacket } = packet;
           const serializedPacket: string | Buffer =
-            this.serializer.serialize(packet);
+            this.serializer.serialize(outgoingPacket);
 
           this.mqttClient!.publish(
             this.getRequestPattern(pattern),
             serializedPacket,
-            this.mergePacketOptions(options),
+            this.mergePacketOptions(options, metadata),
             (err?: Error) => {
               if (err && isCounted) {
                 undoBookkeeping();
@@ -421,8 +480,16 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
         this.routingMap.delete(packet.id);
       };
 
+      // Registered before the subscription is acknowledged, so that
+      // `handleClose()` fails a request that still waits for it as well
+      this.routingMap.set(packet.id, callback);
+
       if (subscriptionsCount <= 0) {
         this.mqttClient!.subscribe(responseChannel, (err: any) => {
+          if (!isCounted) {
+            // Torn down meanwhile (e.g., failed by `handleClose()`)
+            return;
+          }
           if (err) {
             undoBookkeeping();
             return callback({ err });
@@ -443,25 +510,32 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
   protected dispatchEvent(packet: ReadPacket): Promise<any> {
     const pattern = this.normalizePattern(packet.pattern);
+    this.assertTopicName(pattern);
     this.assertTopicLength(pattern);
     const options =
       isObject(packet?.data) && packet.data instanceof MqttRecord
         ? packet.data.options
         : undefined;
 
-    const serializedPacket: string | Buffer = this.serializer.serialize(packet);
+    const { metadata, ...outgoingPacket } = packet;
+    const serializedPacket: string | Buffer =
+      this.serializer.serialize(outgoingPacket);
     return new Promise<void>((resolve, reject) =>
       this.mqttClient!.publish(
         pattern,
         serializedPacket,
-        this.mergePacketOptions(options),
+        this.mergePacketOptions(options, metadata),
         (err: any) => (err ? reject(err) : resolve()),
       ),
     );
   }
 
   protected unsubscribeFromChannel(channel: string) {
-    const subscriptionCount = this.subscriptionsCount.get(channel)!;
+    const subscriptionCount = this.subscriptionsCount.get(channel);
+    if (subscriptionCount === undefined) {
+      // `close()` has taken the reply topics over
+      return;
+    }
     this.setSubscriptionsCount(channel, subscriptionCount - 1);
 
     if (subscriptionCount - 1 <= 0) {
@@ -497,14 +571,41 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
     }
   }
 
+  /**
+   * A topic name cannot hold the wildcards of topic filters, nor U+0000.
+   * mqtt.js only checks the filters it subscribes to, so it would publish
+   * such a topic, and the broker would close the connection that every
+   * request of this client shares. A pattern can be built from request data.
+   */
+  protected assertTopicName(topic: string) {
+    if (
+      topic.includes(MQTT_WILDCARD_SINGLE) ||
+      topic.includes(MQTT_WILDCARD_ALL) ||
+      topic.includes('\u0000')
+    ) {
+      throw new InvalidMqttTopicNameException();
+    }
+  }
+
   protected initializeSerializer(options: MqttOptions['options']) {
     this.serializer = options?.serializer ?? new MqttRecordSerializer();
   }
 
   protected mergePacketOptions(
     requestOptions?: MqttRecordOptions,
+    metadata?: PacketMetadata,
   ): MqttRecordOptions | undefined {
-    if (!requestOptions && !this.options?.userProperties) {
+    // MQTT 3 has no user properties, so the packet metadata only travels
+    // over MQTT 5
+    const metadataProperties =
+      this.options?.protocolVersion === 5 && hasPacketMetadata(metadata)
+        ? metadata
+        : undefined;
+    if (
+      !requestOptions &&
+      !this.options?.userProperties &&
+      !metadataProperties
+    ) {
       return undefined;
     }
 
@@ -515,10 +616,13 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
     if (requestOptions) {
       options = { ...requestOptions };
     }
-    if (this.options?.userProperties) {
+    if (this.options?.userProperties || metadataProperties) {
       options.properties = {
         ...options.properties,
         userProperties: {
+          // The packet metadata only fills in what neither the record nor
+          // the client options set
+          ...metadataProperties,
           ...this.options?.userProperties,
           ...options.properties?.userProperties,
         },

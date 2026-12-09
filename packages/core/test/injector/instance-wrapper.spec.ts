@@ -1202,6 +1202,13 @@ describe('InstanceWrapper', () => {
   });
 
   describe('mergeWith', () => {
+    it('should no longer be an alias once merged with a provider', () => {
+      const wrapper = new InstanceWrapper({ isAlias: true });
+      wrapper.mergeWith({ useClass: TestClass, provide: 'token' });
+
+      expect(wrapper.isAlias).toBe(false);
+    });
+
     describe('when provider is a ValueProvider', () => {
       it('should provide the given value in the STATIC_CONTEXT', () => {
         const wrapper = new InstanceWrapper();
@@ -1213,6 +1220,19 @@ describe('InstanceWrapper', () => {
         expect(wrapper.getInstanceByContextId(STATIC_CONTEXT).instance).toBe(
           'value',
         );
+      });
+
+      it('should provide undefined when the value is undefined', () => {
+        const wrapper = new InstanceWrapper({ metatype: TestClass });
+        wrapper.mergeWith({
+          useValue: undefined,
+          provide: 'token',
+        });
+
+        const host = wrapper.getInstanceByContextId(STATIC_CONTEXT);
+        expect(host.instance).toBeUndefined();
+        expect(host.isResolved).toBe(true);
+        expect(wrapper.metatype).toBeNull();
       });
     });
 
@@ -1316,6 +1336,50 @@ describe('InstanceWrapper', () => {
         expect(instance).toBeNull();
         expect(isResolved).toBe(false);
         expect(isPending).toBeFalsy();
+      });
+
+      it('should drop the previous scope when the given factory has none', () => {
+        const wrapper = new InstanceWrapper({
+          scope: Scope.REQUEST,
+          durable: true,
+        });
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+
+        wrapper.mergeWith({ provide: 'token', useFactory: () => 'value' });
+
+        expect(wrapper.scope).toBe(Scope.DEFAULT);
+        expect(wrapper.durable).toBeUndefined();
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+      });
+
+      it('should take the scope and durability of the given factory', () => {
+        const wrapper = new InstanceWrapper();
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+
+        wrapper.mergeWith({
+          provide: 'token',
+          useFactory: () => 'value',
+          scope: Scope.REQUEST,
+          durable: true,
+        });
+
+        expect(wrapper.scope).toBe(Scope.REQUEST);
+        expect(wrapper.durable).toBe(true);
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+        expect(wrapper.isDependencyTreeDurable()).toBe(true);
+      });
+
+      it('should support transient instances after taking a transient scope', () => {
+        const wrapper = new InstanceWrapper();
+        wrapper.mergeWith({
+          provide: 'token',
+          useFactory: () => 'value',
+          scope: Scope.TRANSIENT,
+        });
+
+        expect(() =>
+          wrapper.getInstanceByContextId(STATIC_CONTEXT, 'inquirer'),
+        ).not.toThrow();
       });
 
       describe('and it has injected dependencies', () => {

@@ -11,10 +11,10 @@ import {
   isObject,
   PARAMTYPES_METADATA,
 } from '@nestjs/common/internal';
-import type { ApplicationConfig } from '@nestjs/core';
+import type { ApplicationConfig, ContextId } from '@nestjs/core';
 import {
   ContextUtils,
-  ExecutionContextHost,
+  type ExecutionContextHost,
   FORBIDDEN_MESSAGE,
   type GuardsConsumer,
   type GuardsContextCreator,
@@ -61,8 +61,17 @@ type RpcParamProperties = ParamProperties & { metatype?: any };
 export interface RpcHandlerMetadata {
   argsLength: number;
   paramtypes: any[];
-  getParamsMetadata: (moduleKey: string) => RpcParamProperties[];
+  getParamsMetadata: (
+    moduleKey: string,
+    contextId?: ContextId,
+    inquirerId?: string,
+  ) => RpcParamProperties[];
 }
+
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  value !== null &&
+  (typeof value === 'object' || typeof value === 'function') &&
+  typeof (value as PromiseLike<unknown>).then === 'function';
 
 export class RpcContextCreator {
   private readonly contextUtils = new ContextUtils();
@@ -129,10 +138,18 @@ export class RpcContextCreator {
       inquirerId,
     );
 
-    const paramsMetadata = getParamsMetadata(moduleKey);
+    const paramsMetadata = getParamsMetadata(moduleKey, contextId, inquirerId);
     const paramsOptions = paramsMetadata
       ? this.contextUtils.mergeParamsMetatypes(paramsMetadata, paramtypes)
       : [];
+    // Optional call, as an older "@nestjs/core" may not implement it
+    this.contextUtils.warnOnMissingParamtypes?.(
+      instance,
+      methodName,
+      paramtypes,
+      pipes,
+      paramsOptions,
+    );
     const fnApplyPipes = this.createPipesFn(pipes, paramsOptions);
 
     const fnCanActivate = this.createGuardsFn(
@@ -149,7 +166,8 @@ export class RpcContextCreator {
         handlerObservable$?: Subject<void>,
       ) =>
       async () => {
-        fnApplyPipes && (await fnApplyPipes(initialArgs, ...args));
+        const pendingPipes = fnApplyPipes && fnApplyPipes(initialArgs, ...args);
+        pendingPipes && (await pendingPipes);
         const result = callback.apply(
           instance,
           fnApplyPipes ? initialArgs : args,
@@ -189,12 +207,13 @@ export class RpcContextCreator {
         return executePipeline();
       }
 
-      const executionContext = new ExecutionContextHost(
-        args,
-        instance.constructor as any,
+      // The context factory resolves the class through the class-ref
+      // registry, as the guards and interceptors do
+      const executionContext = this.contextUtils.getContextFactory(
+        contextType,
+        instance,
         callback,
-      );
-      executionContext.setType(contextType);
+      )(args);
 
       // With no interceptors registered, `InterceptorsConsumer#intercept`
       // resolves to whatever the handler returned rather than to an observable,
@@ -275,13 +294,19 @@ export class RpcContextCreator {
       instance,
       instance[methodName],
     );
-    const getParamsMetadata = (moduleKey: string) =>
+    const getParamsMetadata = (
+      moduleKey: string,
+      contextId = STATIC_CONTEXT,
+      inquirerId?: string,
+    ) =>
       this.exchangeKeysForValues(
         keys,
         metadata,
         moduleKey,
         this.rpcParamsFactory,
         contextFactory,
+        contextId,
+        inquirerId,
       );
 
     const handlerMetadata: RpcHandlerMetadata = {
@@ -299,13 +324,18 @@ export class RpcContextCreator {
     moduleContext: string,
     paramsFactory: RpcParamsFactory,
     contextFactory: (args: unknown[]) => ExecutionContextHost,
+    contextId = STATIC_CONTEXT,
+    inquirerId?: string,
   ): ParamProperties[] {
     this.pipesContextCreator.setModuleContext(moduleContext);
 
     return keys.map(key => {
       const { index, data, pipes: pipesCollection, schema } = metadata[key];
-      const pipes =
-        this.pipesContextCreator.createConcreteContext(pipesCollection);
+      const pipes = this.pipesContextCreator.createConcreteContext(
+        pipesCollection,
+        contextId,
+        inquirerId,
+      );
       const type = this.contextUtils.mapParamType(key);
 
       if (key.includes(CUSTOM_ROUTE_ARGS_METADATA)) {
@@ -335,31 +365,77 @@ export class RpcContextCreator {
   public createPipesFn(
     pipes: PipeTransform[],
     paramsOptions: (ParamProperties & { metatype?: unknown })[],
-  ) {
-    const pipesFn = async (args: unknown[], ...params: unknown[]) => {
-      const resolveParamValue = async (
-        param: ParamProperties & { metatype?: unknown },
-      ) => {
-        const {
-          index,
-          extractValue,
-          type,
-          data,
-          metatype,
-          pipes: paramPipes,
-          schema,
-        } = param;
-        const value = extractValue(...params);
+  ):
+    | ((args: unknown[], ...params: unknown[]) => Promise<unknown> | undefined)
+    | null {
+    if (!paramsOptions.length) {
+      return null;
+    }
+    // Which pipes a param runs through is fixed for the handler, so it is
+    // worked out once here rather than on every call.
+    const params = paramsOptions.map(
+      ({
+        index,
+        extractValue,
+        type,
+        data,
+        metatype,
+        pipes: paramPipes,
+        schema,
+      }) => ({
+        index,
+        extractValue,
+        metadata: { metatype, type, data, schema } as ArgumentMetadata,
+        pipes: pipes.concat(paramPipes),
+      }),
+    );
 
-        args[index] = await this.getParamValue(
-          value,
-          { metatype, type, data, schema } as ArgumentMetadata,
-          pipes.concat(paramPipes),
-        );
-      };
-      await Promise.all(paramsOptions.map(resolveParamValue));
+    const applyPipes = async (
+      args: unknown[],
+      param: (typeof params)[number],
+      value: unknown,
+    ) => {
+      args[param.index] = await this.getParamValue(
+        value,
+        param.metadata,
+        param.pipes,
+      );
     };
-    return paramsOptions.length ? pipesFn : null;
+
+    const settle = async (pending: Promise<void>[]) => {
+      try {
+        await Promise.all(pending);
+      } catch (err) {
+        // The pipes of the other parameters are still running. Answering now
+        // would let the transport take the message as handled while their
+        // work goes on, so a client could have any number of them running by
+        // sending messages that fail fast.
+        await Promise.allSettled(pending);
+        throw err;
+      }
+    };
+
+    return (args: unknown[], ...extractArgs: unknown[]) => {
+      // A value no pipe runs on is final once extracted and needs no promise,
+      // unless it is a thenable, which getParamValue() has always settled.
+      // The rest, and any extractor that throws, go through one
+      // Promise.all() in param order, as before.
+      let pending: Promise<void>[] | undefined;
+      for (let i = 0; i < params.length; i++) {
+        const param = params[i];
+        try {
+          const value = param.extractValue(...extractArgs);
+          if (param.pipes.length > 0 || isThenable(value)) {
+            (pending ??= []).push(applyPipes(args, param, value));
+          } else {
+            args[param.index] = value;
+          }
+        } catch (err) {
+          (pending ??= []).push(Promise.reject(err));
+        }
+      }
+      return pending && settle(pending);
+    };
   }
 
   public async getParamValue<T>(

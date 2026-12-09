@@ -15,7 +15,8 @@ import { MulterOptions } from '../interfaces/multer-options.interface.js';
 import {
   applyDefaultLimits,
   mergeMulterOptions,
-  transformException,
+  rejectPrototypePoisoning,
+  runMulter,
 } from '../multer/multer.utils.js';
 
 type MulterInstance = any;
@@ -47,15 +48,8 @@ export function NoFilesInterceptor(
     ): Promise<Observable<any>> {
       const ctx = context.switchToHttp();
 
-      await new Promise<void>((resolve, reject) =>
-        this.multer.none()(ctx.getRequest(), ctx.getResponse(), (err: any) => {
-          if (err) {
-            const error = transformException(err);
-            return reject(error);
-          }
-          resolve();
-        }),
-      );
+      await runMulter(this.multer.none(), ctx.getRequest(), ctx.getResponse());
+      await rejectPrototypePoisoning(this.multer.storage, ctx.getRequest());
       return next.handle();
     }
   }
