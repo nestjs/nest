@@ -33,7 +33,7 @@ import {
   CONTROLLER_WATERMARK,
   PATH_METADATA,
 } from '../common/constants.js';
-import { APP_FILTER, APP_PIPE } from './constants.js';
+import { APP_FILTER, APP_GUARD, APP_PIPE } from './constants.js';
 import { RouteConflictException } from './errors/exceptions/route-conflict.exception.js';
 import { RouteConflictDetector } from './router/route-conflict-detector.js';
 import { RouteSpecificitySorter } from './router/route-specificity-sorter.js';
@@ -205,6 +205,19 @@ export class NestFactory {
 
           if (pipe !== undefined) {
             globalPipes.push(pipe as PipeTransform);
+          }
+        }
+      }
+    }
+
+    // 收集模块内以 APP_GUARD 注册的全局 Guard 实例
+    for (const context of moduleContexts) {
+      for (const providerDefinition of context.providerTypes) {
+        if (isClassProvider(providerDefinition) && providerDefinition.provide === APP_GUARD) {
+          const guard = context.providers.get(APP_GUARD);
+
+          if (guard !== undefined) {
+            globalGuards.push(guard as CanActivate);
           }
         }
       }
