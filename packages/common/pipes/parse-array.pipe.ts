@@ -7,7 +7,18 @@ import {
   PipeTransform,
 } from '../interfaces/features/pipe-transform.interface.js';
 import { HttpErrorByCode } from '../utils/http-error-by-code.util.js';
-import { isNil, isString, isUndefined } from '../utils/shared.utils.js';
+import { withoutArrayGaps } from '../utils/close-array-gaps.util.js';
+import {
+  isFunction,
+  isNil,
+  isObject,
+  isString,
+  isUndefined,
+} from '../utils/shared.utils.js';
+import {
+  OMITTED_ERRORS_MESSAGE,
+  resolveMaxErrorMessagesLength,
+} from './validation-errors.constants.js';
 import { ValidationPipe, ValidationPipeOptions } from './validation.pipe.js';
 
 const VALIDATION_ERROR_MESSAGE = 'Validation failed (parsable array expected)';
@@ -35,6 +46,17 @@ export interface ParseArrayPipeOptions extends Omit<
    */
   optional?: boolean;
   /**
+   * Maximum total length, in characters, of the messages in an error response
+   * of the built-in exception factory. With `stopAtFirstError: false`, the
+   * messages of all the invalid items count together: once they reach it,
+   * the next invalid item ends the validation, the items after it are not
+   * validated, and a last message says that errors were left out. Set it to
+   * `Infinity` to lift the limit.
+   *
+   * @default 1_000_000
+   */
+  maxErrorMessagesLength?: number;
+  /**
    * A factory function that returns an exception object to be thrown
    * if validation fails.
    * @param error Error message or object
@@ -57,20 +79,33 @@ export type ParseArrayOptions = ParseArrayPipeOptions;
 export class ParseArrayPipe implements PipeTransform {
   protected readonly validationPipe: ValidationPipe;
   protected exceptionFactory: (error: string) => any;
+  /**
+   * The exceptions created by a custom exception factory. Such an exception
+   * can be an `Error` that is not an `HttpException` (e.g. an `RpcException`
+   * or a `WsException`), and it is told apart this way from an error thrown
+   * by the code that validates an item.
+   */
+  private readonly createdExceptions = new WeakSet<object>();
 
   constructor(
     @Optional() protected readonly options: ParseArrayPipeOptions = {},
   ) {
+    const { exceptionFactory, errorHttpStatusCode = HttpStatus.BAD_REQUEST } =
+      options;
+    const trackedExceptionFactory =
+      exceptionFactory &&
+      ((error: any) => this.trackCreatedException(exceptionFactory(error)));
+
     this.validationPipe = new ValidationPipe({
       transform: true,
       validateCustomDecorators: true,
       ...options,
+      ...(trackedExceptionFactory && {
+        exceptionFactory: trackedExceptionFactory,
+      }),
     });
-
-    const { exceptionFactory, errorHttpStatusCode = HttpStatus.BAD_REQUEST } =
-      options;
     this.exceptionFactory =
-      exceptionFactory ||
+      trackedExceptionFactory ||
       (error => new HttpErrorByCode[errorHttpStatusCode](error));
   }
 
@@ -100,6 +135,11 @@ export class ParseArrayPipe implements PipeTransform {
           throw this.exceptionFactory(VALIDATION_ERROR_MESSAGE);
         }
       }
+    } else {
+      // Only the items that are present (`[, '1']` gives `['1']`), as
+      // ValidationPipe does: the gaps of a sparse array would otherwise be
+      // handed on unvalidated. The input array is left unchanged.
+      value = withoutArrayGaps(value);
     }
     if (this.options.items) {
       const validationMetadata: ArgumentMetadata = {
@@ -127,12 +167,37 @@ export class ParseArrayPipe implements PipeTransform {
         // strict compare to "false" to make sure
         // that this option is disabled by default
         const errors: string[] = [];
+        // The validation pipe applies "maxErrorMessagesLength" to the
+        // messages of one item, and a string splits into up to one item per
+        // character, so the messages of all the items count against it here.
+        // As in the validation pipe, a custom exception factory gets them all.
+        let remainingLength = this.options.exceptionFactory
+          ? Infinity
+          : resolveMaxErrorMessagesLength(this.options.maxErrorMessagesLength);
 
         const targetArray = Array.from(value as Array<unknown>);
         for (let i = 0; i < targetArray.length; i++) {
           try {
             targetArray[i] = await toClassInstance(targetArray[i]);
           } catch (err) {
+            if (
+              err instanceof Error &&
+              !(err as any).getResponse &&
+              !this.createdExceptions.has(err)
+            ) {
+              // Not a validation error, but a failure of the code that
+              // validates (e.g. an async constraint or a `@Transform()`
+              // function). It is left to the exception filters, as when the
+              // pipe stops at the first error: in the list of messages, it
+              // would be sent as it is and never logged.
+              throw err;
+            }
+            if (remainingLength <= 0) {
+              // The array is rejected either way, so the items that are left
+              // are not validated.
+              errors.push(OMITTED_ERRORS_MESSAGE);
+              break;
+            }
             let message: string[] | string;
             if (err.getResponse) {
               const response = err.getResponse();
@@ -140,21 +205,40 @@ export class ParseArrayPipe implements PipeTransform {
                 message = response.message.map(
                   (item: string) => `[${i}] ${item}`,
                 );
+              } else if (
+                response.message &&
+                typeof response.message === 'object'
+              ) {
+                // "grouped" error format: the messages of each property path
+                message = Object.entries<unknown>(response.message).flatMap(
+                  ([path, messages]) => {
+                    // "..." says that errors were left out, it is not a path
+                    const prefix = path === '...' ? '' : `${path}: `;
+                    return [messages]
+                      .flat()
+                      .map(item => `[${i}] ${prefix}${item}`);
+                  },
+                );
               } else {
                 message = `[${i}] ${response.message}`;
               }
+            } else if (err instanceof Error) {
+              // An exception of the custom factory that is not an
+              // HttpException (e.g. an RpcException). An Error has no
+              // enumerable properties, so it would be sent as `{}`: it is
+              // listed by its messages instead, as the ones above are.
+              message = this.getCreatedExceptionMessages(err).map(
+                item => `[${i}] ${item}`,
+              );
             } else {
               message = err;
             }
             // Appended in place, since `concat()` would copy all the errors so
             // far for each invalid item, and one at a time, since one item can
             // have more errors than `push(...message)` takes arguments.
-            if (Array.isArray(message)) {
-              for (const item of message) {
-                errors.push(item);
-              }
-            } else {
-              errors.push(message);
+            for (const item of Array.isArray(message) ? message : [message]) {
+              errors.push(item);
+              remainingLength -= isString(item) ? item.length : 1;
             }
           }
         }
@@ -169,17 +253,36 @@ export class ParseArrayPipe implements PipeTransform {
         const targetArray = value as Array<unknown>;
         const items: unknown[] = [];
         for (let i = 0; i < targetArray.length; i++) {
-          // As with `map()`, the holes of a sparse array are not validated.
-          items.push(
-            i in targetArray
-              ? await toClassInstance(targetArray[i], i)
-              : undefined,
-          );
+          items.push(await toClassInstance(targetArray[i], i));
         }
         value = items;
       }
     }
     return value;
+  }
+
+  private trackCreatedException(exception: unknown): unknown {
+    // The validation pipe awaits the result of the factory, so an async
+    // factory's exception is tracked once it is resolved.
+    if (exception instanceof Promise) {
+      return exception.then(resolved => this.trackCreatedException(resolved));
+    }
+    if (isObject(exception)) {
+      this.createdExceptions.add(exception);
+    }
+    return exception;
+  }
+
+  /**
+   * The messages of an exception that a custom exception factory created and
+   * that is not an `HttpException`: the errors it holds when they are a list
+   * (e.g. `new RpcException(errors)` for the validation errors of an item,
+   * whose message is only "Rpc Exception"), or else its message.
+   */
+  private getCreatedExceptionMessages(exception: Error): unknown[] {
+    const getError = (exception as any).getError;
+    const error = isFunction(getError) ? getError.call(exception) : undefined;
+    return Array.isArray(error) ? error : [exception.message];
   }
 
   protected isExpectedTypePrimitive(): boolean {

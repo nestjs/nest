@@ -43,11 +43,9 @@ export class NestContainer {
 
   constructor(
     private readonly _applicationConfig:
-      | ApplicationConfig
-      | undefined = undefined,
+      ApplicationConfig | undefined = undefined,
     private readonly _contextOptions:
-      | NestApplicationContextOptions
-      | undefined = undefined,
+      NestApplicationContextOptions | undefined = undefined,
   ) {
     const moduleOpaqueKeyFactory =
       this._contextOptions?.moduleIdGeneratorAlgorithm === 'deep-hash'
@@ -93,6 +91,7 @@ export class NestContainer {
   public async addModule(
     metatype: ModuleMetatype,
     scope: ModuleScope,
+    insertedModules?: Module[],
   ): Promise<
     | {
         moduleRef: Module;
@@ -114,15 +113,17 @@ export class NestContainer {
       };
     }
 
+    const moduleRef = await this.setModule(
+      {
+        token,
+        type,
+        dynamicMetadata,
+      },
+      scope,
+      insertedModules,
+    );
     return {
-      moduleRef: await this.setModule(
-        {
-          token,
-          type,
-          dynamicMetadata,
-        },
-        scope,
-      ),
+      moduleRef,
       inserted: true,
     };
   }
@@ -131,6 +132,7 @@ export class NestContainer {
     metatypeToReplace: ModuleMetatype,
     newMetatype: ModuleMetatype,
     scope: ModuleScope,
+    insertedModules?: Module[],
   ): Promise<
     | {
         moduleRef: Module;
@@ -156,6 +158,7 @@ export class NestContainer {
           dynamicMetadata,
         },
         scope,
+        insertedModules,
       ),
       inserted: true,
     };
@@ -164,14 +167,21 @@ export class NestContainer {
   private async setModule(
     { token, dynamicMetadata, type }: ModuleFactory,
     scope: ModuleScope,
+    insertedModules?: Module[],
   ): Promise<Module> {
     const moduleRef = new Module(type, this);
     moduleRef.token = token;
     moduleRef.initOnPreview = this.shouldInitOnPreview(type);
     this.modules.set(token, moduleRef);
+    insertedModules?.push(moduleRef);
 
     const updatedScope = ([] as ModuleScope).concat(scope, type);
-    await this.addDynamicMetadata(token, dynamicMetadata!, updatedScope);
+    await this.addDynamicMetadata(
+      token,
+      dynamicMetadata!,
+      updatedScope,
+      insertedModules,
+    );
 
     if (this.isGlobalModule(type, dynamicMetadata)) {
       moduleRef.isGlobal = true;
@@ -189,6 +199,7 @@ export class NestContainer {
     token: string,
     dynamicModuleMetadata: Partial<DynamicModule>,
     scope: Type<any>[],
+    insertedModules?: Module[],
   ) {
     if (!dynamicModuleMetadata) {
       return;
@@ -196,14 +207,26 @@ export class NestContainer {
     this.dynamicModulesMetadata.set(token, dynamicModuleMetadata);
 
     const { imports } = dynamicModuleMetadata;
-    await this.addDynamicModules(imports!, scope);
+    await this.addDynamicModules(imports!, scope, insertedModules);
   }
 
-  public async addDynamicModules(modules: any[], scope: Type<any>[]) {
+  public async addDynamicModules(
+    modules: any[],
+    scope: Type<any>[],
+    insertedModules?: Module[],
+  ) {
     if (!modules) {
       return;
     }
-    await Promise.all(modules.map(module => this.addModule(module, scope)));
+    const results = await Promise.allSettled(
+      modules.map(module => this.addModule(module, scope, insertedModules)),
+    );
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (rejected) {
+      throw rejected.reason;
+    }
   }
 
   public isGlobalModule(
@@ -262,9 +285,19 @@ export class NestContainer {
     if (!moduleRef) {
       throw new UnknownModuleException();
     }
+    const replacedRef = moduleRef.providers.get(
+      moduleRef.isCustomProvider(provider) ? provider.provide : provider,
+    );
     const providerKey = moduleRef.addProvider(provider, enhancerSubtype!);
     const providerRef = moduleRef.getProviderByKey(providerKey);
 
+    if (replacedRef && replacedRef !== providerRef) {
+      // The module keeps the later provider of a token, so the replaced one
+      // is never instantiated and must not be discovered
+      DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
+        replacedRef,
+      ]);
+    }
     DiscoverableMetaHostCollection.inspectProvider(this.modules, providerRef);
 
     return providerKey as Function;
@@ -305,9 +338,15 @@ export class NestContainer {
     if (isNil(controller)) {
       throw new CircularDependencyException(moduleRef.metatype.name);
     }
+    const replacedRef = moduleRef.controllers.get(controller);
     moduleRef.addController(controller);
 
     const controllerRef = moduleRef.controllers.get(controller)!;
+    if (replacedRef && replacedRef !== controllerRef) {
+      DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
+        replacedRef,
+      ]);
+    }
     DiscoverableMetaHostCollection.inspectController(
       this.modules,
       controllerRef,
@@ -318,8 +357,50 @@ export class NestContainer {
     this.modules.clear();
   }
 
-  public replace(toReplace: any, options: { scope: any[] | null }) {
-    this.modules.forEach(moduleRef => moduleRef.replace(toReplace, options));
+  public removeModules(modules: Iterable<Module>) {
+    for (const moduleRef of modules) {
+      if (this.modules.get(moduleRef.token) !== moduleRef) {
+        continue;
+      }
+      this.modules.delete(moduleRef.token);
+      this.globalModules.delete(moduleRef);
+      this.dynamicModulesMetadata.delete(moduleRef.token);
+      this.modules.forEach(module => module.imports.delete(moduleRef));
+      DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
+        ...moduleRef.providers.values(),
+        ...moduleRef.controllers.values(),
+      ]);
+      // The providers of the remaining modules must not keep the removed ones
+      // as their dependents, nor the transient instances created for them
+      [
+        ...moduleRef.providers.values(),
+        ...moduleRef.injectables.values(),
+        ...moduleRef.controllers.values(),
+      ].forEach(wrapper => wrapper.detachFromDependencies());
+    }
+  }
+
+  public replace(
+    toReplace: any,
+    options: { scope: any[] | null; isProvider?: boolean },
+  ) {
+    this.modules.forEach(moduleRef => {
+      const providerRef = options.isProvider
+        ? moduleRef.providers.get(toReplace)
+        : undefined;
+      moduleRef.replace(toReplace, options);
+      if (providerRef) {
+        // The wrapper now stands for another class or value, so it must be
+        // discovered by the metadata of that one, not of the replaced class
+        DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
+          providerRef,
+        ]);
+        DiscoverableMetaHostCollection.inspectProvider(
+          this.modules,
+          providerRef,
+        );
+      }
+    });
   }
 
   public bindGlobalScope() {

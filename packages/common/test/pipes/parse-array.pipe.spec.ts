@@ -1,12 +1,16 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
   IsDate,
   IsDefined,
+  IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
+  Validate,
   ValidateNested,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
 } from 'class-validator';
 import { BadRequestException } from '../../exceptions/index.js';
 import { ArgumentMetadata } from '../../interfaces/features/pipe-transform.interface.js';
@@ -363,15 +367,33 @@ describe('ParseArrayPipe', () => {
         ]);
         expect(input).toEqual(['1', '2']);
       });
-      it('should not validate the holes of a sparse array', async () => {
+      it('should close the gaps of a sparse array and leave the input unchanged', async () => {
         const input = ['1', '2', '3'];
         delete input[1];
         target = new ParseArrayPipe({ items: Number });
 
+        const result = await target.transform(input, {} as ArgumentMetadata);
+        expect(result).toEqual([1, 3]);
+        expect(result).toHaveLength(2);
+        expect(input).toHaveLength(3);
+        expect(1 in input).toBe(false);
+      });
+      it('should close the gaps of a sparse array when not stopping at the first error', async () => {
+        const input: string[] = [];
+        input[1] = '9';
+        target = new ParseArrayPipe({ items: Number, stopAtFirstError: false });
+
+        expect(await target.transform(input, {} as ArgumentMetadata)).toEqual([
+          9,
+        ]);
+      });
+      it('should only visit the items of a sparse array, whatever its length', async () => {
+        const input: string[] = [];
+        input[2 ** 32 - 2] = '1';
+        target = new ParseArrayPipe({ items: Number });
+
         expect(await target.transform(input, {} as ArgumentMetadata)).toEqual([
           1,
-          undefined,
-          3,
         ]);
       });
       describe('when "stopAtFirstError" is explicitly turned off', () => {
@@ -436,6 +458,200 @@ describe('ParseArrayPipe', () => {
           }
         });
 
+        it('should rethrow an error thrown by a transformation', async () => {
+          const error = Object.assign(new Error('lookup failed'), {
+            code: 'ECONNREFUSED',
+            address: '10.0.0.5',
+          });
+          class ArrItemWithTransform {
+            @Transform(({ value }) => {
+              if (value === 'unknown') {
+                throw error;
+              }
+              return value;
+            })
+            @IsString()
+            name: string;
+          }
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithTransform,
+            stopAtFirstError: false,
+          });
+
+          await expect(
+            pipe.transform(
+              [{ name: 1 }, { name: 'unknown' }] as any[],
+              {} as ArgumentMetadata,
+            ),
+          ).rejects.toBe(error);
+        });
+
+        it('should rethrow the rejection of an async constraint', async () => {
+          const error = new Error('lookup failed');
+          @ValidatorConstraint({ name: 'isKnown', async: true })
+          class IsKnown implements ValidatorConstraintInterface {
+            async validate(value: string) {
+              if (value === 'unknown') {
+                throw error;
+              }
+              return true;
+            }
+          }
+          class ArrItemWithConstraint {
+            @Validate(IsKnown)
+            name: string;
+          }
+          const exceptionFactory = vi.fn(
+            (errors: any) => new BadRequestException(errors),
+          );
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithConstraint,
+            stopAtFirstError: false,
+            exceptionFactory,
+          });
+
+          await expect(
+            pipe.transform(
+              [{ name: 'known' }, { name: 'unknown' }] as any[],
+              {} as ArgumentMetadata,
+            ),
+          ).rejects.toBe(error);
+          expect(exceptionFactory).not.toHaveBeenCalled();
+        });
+
+        it('should rethrow such an error after "maxErrorMessagesLength" is reached', async () => {
+          const error = new Error('lookup failed');
+          class ArrItemWithTransform {
+            @Transform(({ value }) => {
+              if (value === 'unknown') {
+                throw error;
+              }
+              return value;
+            })
+            @IsString()
+            name: string;
+          }
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithTransform,
+            stopAtFirstError: false,
+            maxErrorMessagesLength: 1,
+          });
+
+          await expect(
+            pipe.transform(
+              [{ name: 1 }, { name: 'unknown' }] as any[],
+              {} as ArgumentMetadata,
+            ),
+          ).rejects.toBe(error);
+        });
+
+        describe('and a custom exception factory returns an Error that is not an HttpException', () => {
+          // As an RpcException or a WsException: the message of a string,
+          // or else the name of the class, and the error it was given.
+          class ItemException extends Error {
+            constructor(private readonly error: string | object) {
+              super(typeof error === 'string' ? error : 'Item Exception');
+            }
+            getError() {
+              return this.error;
+            }
+          }
+          class ArrItemWithProp {
+            @IsNumber()
+            number: number;
+          }
+
+          it('should hand the message of every invalid item to the factory', async () => {
+            const exceptionFactory = vi.fn((error: any) => new Error(error));
+            const pipe = new ParseArrayPipe({
+              items: Number,
+              stopAtFirstError: false,
+              exceptionFactory,
+            });
+
+            const error = await pipe
+              .transform('a,1,b', {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(Error);
+            expect(exceptionFactory).toHaveBeenLastCalledWith([
+              '[0] item must be a number',
+              '[2] item must be a number',
+            ]);
+          });
+
+          it('should hand the errors that an exception holds to the factory', async () => {
+            const exceptionFactory = vi.fn(
+              (error: any) => new ItemException(error),
+            );
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              exceptionFactory,
+            });
+
+            const error = await pipe
+              .transform(
+                [{ number: 'a' }, { number: 1 }, { number: 'b' }] as any[],
+                {} as ArgumentMetadata,
+              )
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(ItemException);
+            expect(error.getError()).toEqual([
+              expect.stringMatching(/^\[0\] .*property number has failed/s),
+              expect.stringMatching(/^\[2\] .*property number has failed/s),
+            ]);
+          });
+
+          it('should collect the exceptions of an async exception factory', async () => {
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              exceptionFactory: async (error: any) => new ItemException(error),
+            });
+
+            const error = await pipe
+              .transform(
+                [{ number: 'a' }, { number: 'b' }] as any[],
+                {} as ArgumentMetadata,
+              )
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(ItemException);
+            expect(error.getError()).toEqual([
+              expect.stringMatching(/^\[0\] .*property number has failed/s),
+              expect.stringMatching(/^\[1\] .*property number has failed/s),
+            ]);
+          });
+
+          it('should still rethrow an error thrown by a transformation', async () => {
+            const error = new Error('lookup failed');
+            class ArrItemWithTransform {
+              @Transform(({ value }) => {
+                if (value === 'unknown') {
+                  throw error;
+                }
+                return value;
+              })
+              @IsString()
+              name: string;
+            }
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithTransform,
+              stopAtFirstError: false,
+              exceptionFactory: (errors: any) => new ItemException(errors),
+            });
+
+            await expect(
+              pipe.transform(
+                [{ name: 1 }, { name: 'unknown' }] as any[],
+                {} as ArgumentMetadata,
+              ),
+            ).rejects.toBe(error);
+          });
+        });
+
         it('should collect the errors without copying them for each item', async () => {
           const pipe = new ParseArrayPipe({
             items: Number,
@@ -461,6 +677,158 @@ describe('ParseArrayPipe', () => {
           expect(error).toBeInstanceOf(BadRequestException);
           expect(error.getResponse().message).toHaveLength(100);
           expect(copied).toBeLessThan(100);
+        });
+
+        class Contact {
+          @IsString()
+          @IsNotEmpty()
+          firstName: string;
+
+          @IsString()
+          @IsNotEmpty()
+          lastName: string;
+
+          @IsString()
+          @IsNotEmpty()
+          email: string;
+
+          @IsString()
+          @IsNotEmpty()
+          phone: string;
+
+          @IsString()
+          @IsNotEmpty()
+          city: string;
+        }
+
+        it('should stop at "maxErrorMessagesLength" characters of messages of all the items', async () => {
+          const pipe = new ParseArrayPipe({
+            items: Number,
+            stopAtFirstError: false,
+            maxErrorMessagesLength: 60,
+          });
+          const isNumeric = vi.spyOn(pipe as any, 'isNumeric');
+
+          const error = await pipe
+            .transform(','.repeat(99), {} as ArgumentMetadata)
+            .catch(err => err);
+
+          expect(error).toBeInstanceOf(BadRequestException);
+          expect(error.getResponse().message).toEqual([
+            '[0] item must be a number',
+            '[1] item must be a number',
+            '[2] item must be a number',
+            'Further validation errors were omitted',
+          ]);
+          // the items after the first one left out are not validated
+          expect(isNumeric).toHaveBeenCalledTimes(4);
+        });
+
+        it('should not start the limit over for each item with nested errors', async () => {
+          class Address {
+            @IsString()
+            city: string;
+
+            @IsString()
+            street: string;
+          }
+          class ArrItemObject {
+            @ValidateNested()
+            @Type(() => Address)
+            address: Address;
+          }
+          const pipe = new ParseArrayPipe({
+            items: ArrItemObject,
+            stopAtFirstError: false,
+            maxErrorMessagesLength: 100,
+          });
+
+          const error = await pipe
+            .transform(
+              new Array(100).fill({ address: {} }),
+              {} as ArgumentMetadata,
+            )
+            .catch(err => err);
+
+          expect(error.getResponse().message).toEqual([
+            '[0] address.city must be a string',
+            '[0] address.street must be a string',
+            '[1] address.city must be a string',
+            '[1] address.street must be a string',
+            'Further validation errors were omitted',
+          ]);
+        });
+
+        it('should limit the messages of all the items by default', async () => {
+          const pipe = new ParseArrayPipe({
+            items: Contact,
+            stopAtFirstError: false,
+          });
+
+          const error = await pipe
+            .transform(new Array(10_000).fill({}), {} as ArgumentMetadata)
+            .catch(err => err);
+
+          const messages: string[] = error.getResponse().message;
+          expect(messages.at(-1)).toBe(
+            'Further validation errors were omitted',
+          );
+          // about 3 million characters in full
+          expect(messages.join('').length).toBeLessThan(1_001_000);
+        });
+
+        it('should not say that errors were omitted when none were left out', async () => {
+          const pipe = new ParseArrayPipe({
+            items: Number,
+            stopAtFirstError: false,
+            maxErrorMessagesLength: 10,
+          });
+
+          const error = await pipe
+            .transform(['a', '1', '2'], {} as ArgumentMetadata)
+            .catch(err => err);
+
+          expect(error.getResponse().message).toEqual([
+            '[0] item must be a number',
+          ]);
+        });
+
+        it('should hand every error to a custom exception factory', async () => {
+          const exceptionFactory = vi.fn(
+            (errors: any) => new BadRequestException(errors),
+          );
+          const pipe = new ParseArrayPipe({
+            items: Number,
+            stopAtFirstError: false,
+            maxErrorMessagesLength: 10,
+            exceptionFactory,
+          });
+
+          const error = await pipe
+            .transform(','.repeat(9), {} as ArgumentMetadata)
+            .catch(err => err);
+
+          expect(error.getResponse().message).toHaveLength(10);
+          expect(exceptionFactory).toHaveBeenLastCalledWith(
+            expect.arrayContaining(['[9] item must be a number']),
+          );
+        });
+
+        it('should collect every error when "maxErrorMessagesLength" is Infinity', async () => {
+          const pipe = new ParseArrayPipe({
+            items: Contact,
+            stopAtFirstError: false,
+            maxErrorMessagesLength: Infinity,
+          });
+
+          const error = await pipe
+            .transform(new Array(4_000).fill({}), {} as ArgumentMetadata)
+            .catch(err => err);
+
+          const messages: string[] = error.getResponse().message;
+          expect(messages).toHaveLength(40_000);
+          expect(messages.join('').length).toBeGreaterThan(1_000_000);
+          expect(messages.at(-1)).toBe('[3999] city must be a string');
         });
 
         it('should report every array nested in the array', async () => {
@@ -597,6 +965,150 @@ describe('ParseArrayPipe', () => {
               '[1] random.0.createdAt must be a Date instance',
             ]);
           }
+        });
+
+        describe('and "errorFormat" is "grouped"', () => {
+          it('should keep the field and the message of each invalid item', async () => {
+            class ArrItemWithProp {
+              @IsNumber()
+              number: number;
+            }
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              errorFormat: 'grouped',
+            });
+
+            const error = await pipe
+              .transform(
+                [{ number: 'a' }, { number: 1 }, { number: 'b' }] as any[],
+                {} as ArgumentMetadata,
+              )
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(BadRequestException);
+            expect(error.getResponse().message).toEqual([
+              '[0] number: number must be a number conforming to the specified constraints',
+              '[2] number: number must be a number conforming to the specified constraints',
+            ]);
+          });
+
+          it('should keep the path of a nested field', async () => {
+            class Address {
+              @IsString()
+              city: string;
+            }
+            class ArrItemObject {
+              @ValidateNested()
+              @Type(() => Address)
+              address: Address;
+            }
+            const pipe = new ParseArrayPipe({
+              items: ArrItemObject,
+              stopAtFirstError: false,
+              errorFormat: 'grouped',
+            });
+
+            const error = await pipe
+              .transform(
+                [{ address: { city: 'Paris' } }, { address: { city: 1 } }],
+                {} as ArgumentMetadata,
+              )
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(BadRequestException);
+            expect(error.getResponse().message).toEqual([
+              '[1] address.city: city must be a string',
+            ]);
+          });
+
+          it('should list every message of a field', async () => {
+            class ArrItemWithProp {
+              @IsDefined()
+              @IsBoolean()
+              isEnabled: boolean;
+            }
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              errorFormat: 'grouped',
+            });
+
+            const error = await pipe
+              .transform([{}] as any[], {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error.getResponse().message).toEqual([
+              '[0] isEnabled: isEnabled should not be null or undefined',
+              '[0] isEnabled: isEnabled must be a boolean value',
+            ]);
+          });
+
+          it('should not take the note about omitted errors for a path', async () => {
+            class ArrItemWithProp {
+              @IsNumber()
+              number: number;
+
+              @IsString()
+              title: string;
+            }
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              errorFormat: 'grouped',
+              maxErrorMessagesLength: 40,
+            });
+
+            const error = await pipe
+              .transform([{}] as any[], {} as ArgumentMetadata)
+              .catch(err => err);
+
+            const messages: string[] = error.getResponse().message;
+            expect(messages.at(-1)).toBe(
+              '[0] Further validation errors were omitted',
+            );
+          });
+
+          it('should not fail on a message that is not a list of strings', async () => {
+            class ArrItemWithProp {
+              @IsNumber()
+              number: number;
+            }
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              // runs for each item (validation errors) and for the array (strings)
+              exceptionFactory: (errors: any[]) =>
+                new BadRequestException(
+                  typeof errors[0] === 'string'
+                    ? errors
+                    : { message: { number: 'is bad' } },
+                ),
+            });
+
+            const error = await pipe
+              .transform([{ number: 'a' }] as any[], {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(BadRequestException);
+            expect(error.getResponse().message).toEqual(['[0] number: is bad']);
+          });
+
+          it('should keep the message of a primitive item', async () => {
+            const pipe = new ParseArrayPipe({
+              items: Number,
+              stopAtFirstError: false,
+              errorFormat: 'grouped',
+            });
+
+            const error = await pipe
+              .transform(['1', 'a'], {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error.getResponse().message).toEqual([
+              '[1] item must be a number',
+            ]);
+          });
         });
       });
     });

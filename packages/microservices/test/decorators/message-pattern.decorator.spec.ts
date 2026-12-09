@@ -258,6 +258,12 @@ describe('@GrpcStreamMethod', () => {
     const result = service.test({});
     expect(result).not.toHaveProperty('then');
   });
+
+  it('should keep the name of the decorated method', () => {
+    const svc = new TestService();
+    expect(svc.test.name).toBe('test');
+    expect(svc.test3.name).toBe('test3');
+  });
 });
 
 describe('@GrpcStreamCall', () => {

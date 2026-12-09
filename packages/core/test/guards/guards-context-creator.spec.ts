@@ -1,7 +1,8 @@
-import { UseGuards } from '@nestjs/common';
+import { Scope, UseGuards } from '@nestjs/common';
 import { ApplicationConfig } from '../../application-config.js';
+import { InvalidEnhancerException } from '../../errors/exceptions/invalid-enhancer.exception.js';
 import { GuardsContextCreator } from '../../guards/guards-context-creator.js';
-import { InstanceWrapper } from '../../injector/instance-wrapper.js';
+import { ContextId, InstanceWrapper } from '../../injector/instance-wrapper.js';
 
 class Guard {}
 
@@ -138,12 +139,142 @@ describe('GuardsContextCreator', () => {
           wrapper.instance,
         );
       });
+      it('should pick the instance from the container when the class also has a static "canActivate"', () => {
+        class WithStatic {
+          static canActivate() {
+            return 'static';
+          }
+          canActivate() {
+            return 'instance';
+          }
+        }
+        const wrapper = {
+          instance: new WithStatic(),
+          getInstanceByContextId: () => wrapper,
+        };
+        vi.spyOn(
+          guardsContextCreator,
+          'getInstanceByMetatype',
+        ).mockImplementation(() => wrapper as any);
+        expect(guardsContextCreator.getGuardInstance(WithStatic)).toBe(
+          wrapper.instance,
+        );
+      });
+      it('should throw when Nest constructed the class and it has no "canActivate"', () => {
+        // What is left at run time of an abstract class used as a token
+        class AbstractGuard {}
+        const wrapper = {
+          instance: new AbstractGuard(),
+          isConstructorCalled: true,
+          getInstanceByContextId: () => wrapper,
+        };
+        vi.spyOn(
+          guardsContextCreator,
+          'getInstanceByMetatype',
+        ).mockImplementation(() => wrapper as any);
+        expect(() =>
+          guardsContextCreator.getGuardInstance(AbstractGuard),
+        ).toThrow(InvalidEnhancerException);
+      });
+      it('should throw when the class was a guard factory, called by Nest', () => {
+        function RoleGuard(role = 'admin') {
+          return class {
+            canActivate() {
+              return role === 'admin';
+            }
+          };
+        }
+        const wrapper = {
+          instance: new (RoleGuard as any)(),
+          isConstructorCalled: true,
+          getInstanceByContextId: () => wrapper,
+        };
+        vi.spyOn(
+          guardsContextCreator,
+          'getInstanceByMetatype',
+        ).mockImplementation(() => wrapper as any);
+        expect(() => guardsContextCreator.getGuardInstance(RoleGuard)).toThrow(
+          /The guard \(class RoleGuard\) doesn't provide the "canActivate" method/,
+        );
+      });
+      it('should not throw for the placeholder of a scoped guard', () => {
+        class ScopedGuard {
+          canActivate = () => true;
+        }
+        const wrapper = {
+          instance: Object.create(ScopedGuard.prototype),
+          getInstanceByContextId: () => wrapper,
+        };
+        vi.spyOn(
+          guardsContextCreator,
+          'getInstanceByMetatype',
+        ).mockImplementation(() => wrapper as any);
+        expect(guardsContextCreator.getGuardInstance(ScopedGuard)).toBe(
+          wrapper.instance,
+        );
+      });
+      it('should return the class when only the class has a "canActivate"', () => {
+        class StaticOnly {
+          static canActivate() {
+            return 'static';
+          }
+        }
+        const wrapper = {
+          instance: new StaticOnly(),
+          getInstanceByContextId: () => wrapper,
+        };
+        vi.spyOn(
+          guardsContextCreator,
+          'getInstanceByMetatype',
+        ).mockImplementation(() => wrapper as any);
+        expect(guardsContextCreator.getGuardInstance(StaticOnly)).toBe(
+          StaticOnly,
+        );
+      });
       it('should return null', () => {
         vi.spyOn(
           guardsContextCreator,
           'getInstanceByMetatype',
         ).mockImplementation(() => null!);
         expect(guardsContextCreator.getGuardInstance(Guard)).toEqual(null);
+      });
+      it('should not pick the instance of a transient guard from a durable sub-tree', () => {
+        const database = new InstanceWrapper({
+          scope: Scope.REQUEST,
+          durable: true,
+        });
+        const wrapper = new InstanceWrapper({
+          token: Guard,
+          metatype: Guard,
+          scope: Scope.TRANSIENT,
+        });
+        wrapper.addCtorMetadata(0, database);
+        vi.spyOn(
+          guardsContextCreator,
+          'getInstanceByMetatype',
+        ).mockImplementation(() => wrapper);
+
+        const tenant: ContextId = { id: 1 };
+        const contextId: ContextId = {
+          id: 2,
+          getParent: ({ isTreeDurable }) =>
+            isTreeDurable ? tenant : contextId,
+        };
+        const guard = { canActivate: () => true };
+        wrapper.setInstanceByContextId(
+          tenant,
+          { instance: { canActivate: () => false } },
+          'inquirer',
+        );
+        wrapper.setInstanceByContextId(
+          contextId,
+          { instance: guard },
+          'inquirer',
+        );
+
+        expect(
+          guardsContextCreator.getGuardInstance(Guard, contextId, 'inquirer'),
+        ).toBe(guard);
       });
     });
   });
@@ -199,6 +330,25 @@ describe('GuardsContextCreator', () => {
 
         expect(guardsContextCreator.getGlobalMetadata({ id: 3 })).toEqual(
           expect.arrayContaining([instance, ...globalGuards]),
+        );
+      });
+      it('should throw when a constructed scoped guard has no "canActivate"', () => {
+        class AbstractGuard {}
+        const instanceWrapper = new InstanceWrapper();
+        vi.spyOn(
+          applicationConfig,
+          'getGlobalRequestGuards',
+        ).mockImplementation(() => [instanceWrapper]);
+        vi.spyOn(instanceWrapper, 'getInstanceByContextId').mockImplementation(
+          () =>
+            ({
+              instance: new AbstractGuard(),
+              isConstructorCalled: true,
+            }) as any,
+        );
+
+        expect(() => guardsContextCreator.getGlobalMetadata({ id: 3 })).toThrow(
+          InvalidEnhancerException,
         );
       });
     });

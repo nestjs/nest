@@ -7,7 +7,7 @@ import { InstanceWrapper } from '@nestjs/core/injector/instance-wrapper.js';
 import { REQUEST_CONTEXT_ID } from '@nestjs/core/router/request/request-constants.js';
 import { NestContainer } from '@nestjs/core';
 import { ApplicationConfig } from '@nestjs/core/application-config.js';
-import { fromEvent, lastValueFrom, Observable, of } from 'rxjs';
+import { fromEvent, lastValueFrom, Observable, of, Subject } from 'rxjs';
 import { GraphInspector } from '../../core/inspector/graph-inspector.js';
 import { MetadataScanner } from '../../core/metadata-scanner.js';
 import { AbstractWsAdapter } from '../adapters/ws-adapter.js';
@@ -108,6 +108,25 @@ describe('WebSocketsController', () => {
         ),
       ).toThrow(InvalidSocketPortException);
     });
+    it.each([NaN, 3.5])(
+      'should throw "InvalidSocketPortException" when port is %s',
+      invalidPort => {
+        @WebSocketGateway(invalidPort, { verifyClient: () => false })
+        class InvalidPortGateway {}
+
+        expect(() =>
+          instance.connectGatewayToServer(
+            {
+              instance: new InvalidPortGateway(),
+              metatype: InvalidPortGateway,
+              id: 'instanceWrapperId',
+            } as any,
+            'moduleKey',
+          ),
+        ).toThrow(InvalidSocketPortException);
+        expect(subscribeToServerEvents).not.toHaveBeenCalled();
+      },
+    );
     it('should call "subscribeToServerEvents" with default values when metadata is empty', () => {
       const gateway = new DefaultGateway();
       instance.connectGatewayToServer(
@@ -523,6 +542,51 @@ describe('WebSocketsController', () => {
       expect(host.switchToWs().getClient()).toBe(client);
       expect(host.switchToWs().getData()).toBe('data');
       expect(host.switchToWs().getPattern()).toBe('ping');
+    });
+
+    it('should wait for an asynchronous exception filter when the context fails to resolve', async () => {
+      class Gateway {
+        @SubscribeMessage('ping')
+        onPing() {}
+      }
+      const wrapper = new InstanceWrapper({
+        token: Gateway,
+        metatype: Gateway,
+        instance: new Gateway(),
+        isResolved: true,
+      });
+      let finishFilter!: () => void;
+      const exceptionFilter = {
+        handle: vi.fn(
+          () => new Promise<void>(resolve => (finishFilter = resolve)),
+        ),
+      };
+      vi.spyOn(container, 'registerRequestProvider').mockImplementation(
+        () => undefined,
+      );
+      vi.spyOn(injector, 'loadEnhancersPerContext').mockRejectedValue(
+        new Error('guard failed to resolve'),
+      );
+      vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue(
+        exceptionFilter as any,
+      );
+
+      let settled = false;
+      const handled = instance
+        .createRequestScopedHandler(
+          wrapper,
+          { providers: new Map([[Gateway, wrapper]]) } as Module,
+          'moduleKey',
+          'onPing',
+        )({}, 'data', undefined)
+        .then(() => (settled = true));
+      await vi.waitFor(() => expect(exceptionFilter.handle).toHaveBeenCalled());
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(false);
+
+      finishFilter();
+      await handled;
+      expect(settled).toBe(true);
     });
 
     it('should not call the handler when a deferred load of its context fails', async () => {
@@ -1116,6 +1180,137 @@ describe('WebSocketsController', () => {
       );
     });
 
+    it('should resolve the exception filters of a default-scoped gateway in the static context', async () => {
+      const gatewayWrapper = {
+        id: 'gateway-wrapper',
+        isDependencyTreeStatic: () => true,
+        instance: {
+          handleDisconnect() {
+            throw new Error('cleanup failed');
+          },
+        },
+        isDependencyTreeDurable: () => false,
+      } as any;
+      const createFilter = vi
+        .spyOn(exceptionFiltersContext, 'create')
+        .mockImplementation(() => ({ handle: vi.fn() }) as any);
+      vi.spyOn(container, 'registerRequestProvider').mockImplementation(
+        () => undefined,
+      );
+
+      // a default-scoped gateway takes this path for request-scoped global
+      // enhancers
+      await instance.createRequestScopedEventHandler(
+        gatewayWrapper,
+        { providers: new Map() } as Module,
+        'moduleKey',
+        'handleDisconnect',
+        {},
+      )({});
+
+      expect(createFilter).toHaveBeenCalledWith(
+        gatewayWrapper.instance,
+        gatewayWrapper.instance.handleDisconnect,
+        'moduleKey',
+        STATIC_CONTEXT,
+        'gateway-wrapper',
+      );
+    });
+
+    it('should wait for an asynchronous exception filter before cleaning up the request-scoped context on disconnect', async () => {
+      const client: Record<any, any> = {};
+      const gatewayWrapper = {
+        id: 'gateway-wrapper',
+        isDependencyTreeStatic: () => false,
+        instance: {
+          handleDisconnect() {},
+        },
+        isDependencyTreeDurable: () => false,
+      } as any;
+      let finishFilter!: () => void;
+      const exceptionFilter = {
+        handle: vi.fn(
+          () => new Promise<void>(resolve => (finishFilter = resolve)),
+        ),
+      };
+
+      vi.spyOn(container, 'registerRequestProvider').mockImplementation(
+        () => undefined,
+      );
+      vi.spyOn(injector, 'loadPerContext').mockResolvedValue({
+        handleDisconnect: () => {
+          throw new Error('cleanup failed');
+        },
+      } as never);
+      vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue(
+        exceptionFilter as any,
+      );
+
+      let settled = false;
+      const handled = instance
+        .createRequestScopedEventHandler(
+          gatewayWrapper,
+          { providers: new Map() } as Module,
+          'moduleKey',
+          'handleDisconnect',
+          {},
+        )(client)
+        .then(() => (settled = true));
+
+      await vi.waitFor(() => expect(exceptionFilter.handle).toHaveBeenCalled());
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(false);
+      expect(client[REQUEST_CONTEXT_ID as any]).toBeDefined();
+
+      finishFilter();
+      await handled;
+      expect(settled).toBe(true);
+      expect(client[REQUEST_CONTEXT_ID as any]).toBeUndefined();
+    });
+
+    it('should log a rejection of an asynchronous exception filter instead of leaving it unhandled', async () => {
+      const filterError = new TypeError(
+        'Do not know how to serialize a BigInt',
+      );
+      const gatewayWrapper = {
+        id: 'gateway-wrapper',
+        isDependencyTreeStatic: () => false,
+        instance: {
+          handleConnection() {},
+        },
+        isDependencyTreeDurable: () => false,
+      } as any;
+      const exceptionFilter = {
+        handle: vi.fn(async () => Promise.reject(filterError)),
+      };
+      const logError = vi
+        .spyOn(untypedInstance.logger, 'error')
+        .mockImplementation(() => undefined);
+
+      vi.spyOn(container, 'registerRequestProvider').mockImplementation(
+        () => undefined,
+      );
+      vi.spyOn(injector, 'loadPerContext').mockResolvedValue({
+        handleConnection: () => {
+          throw new Error('Unauthorized');
+        },
+      } as never);
+      vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue(
+        exceptionFilter as any,
+      );
+
+      await expect(
+        instance.createRequestScopedEventHandler(
+          gatewayWrapper,
+          { providers: new Map() } as Module,
+          'moduleKey',
+          'handleConnection',
+          {},
+        )({}),
+      ).resolves.toBeUndefined();
+      expect(logError).toHaveBeenCalledWith(filterError);
+    });
+
     describe('when the gateway fails to resolve', () => {
       class Gateway {
         handleConnection() {}
@@ -1194,6 +1389,130 @@ describe('WebSocketsController', () => {
           'Failed to resolve Gateway on client connection',
           error.stack,
         );
+      });
+    });
+
+    describe('when the client disconnects while the gateway is being resolved', () => {
+      let calls: string[];
+      let gateway: { handleConnection(): unknown; handleDisconnect(): unknown };
+      let gatewayWrapper: any;
+      let resolveGateway: () => void;
+      let rejectGateway: (err: Error) => void;
+      let client: object;
+
+      const createHandler = (
+        methodName: 'handleConnection' | 'handleDisconnect',
+      ) =>
+        instance.createRequestScopedEventHandler(
+          gatewayWrapper,
+          { providers: new Map() } as Module,
+          'moduleKey',
+          methodName,
+          {},
+        );
+      const nextTick = () => new Promise(resolve => setImmediate(resolve));
+
+      beforeEach(() => {
+        calls = [];
+        gateway = {
+          handleConnection: () => calls.push('handleConnection'),
+          handleDisconnect: () => calls.push('handleDisconnect'),
+        };
+        gatewayWrapper = {
+          id: 'gateway-wrapper',
+          isDependencyTreeStatic: () => false,
+          instance: gateway,
+          isDependencyTreeDurable: () => false,
+        };
+        client = {};
+        vi.spyOn(container, 'registerRequestProvider').mockImplementation(
+          () => undefined,
+        );
+        // As the injector can, hand the instance to the load of the
+        // disconnect handler before the one that was already pending
+        vi.spyOn(injector, 'loadPerContext')
+          .mockImplementationOnce(
+            () =>
+              new Promise<any>((resolve, reject) => {
+                resolveGateway = () => resolve(gateway);
+                rejectGateway = reject;
+              }),
+          )
+          .mockImplementation(async () => gateway as any);
+      });
+
+      it('should call the disconnect hook after the connection hook', async () => {
+        const results = [
+          createHandler('handleConnection'),
+          createHandler('handleDisconnect'),
+        ].map(handler => handler(client));
+        await nextTick();
+        expect(calls).toEqual([]);
+
+        resolveGateway();
+        await Promise.all(results);
+
+        expect(calls).toEqual(['handleConnection', 'handleDisconnect']);
+        expect(client[REQUEST_CONTEXT_ID as any]).toBeUndefined();
+      });
+
+      it('should not wait for an asynchronous connection hook to finish', async () => {
+        gateway.handleConnection = () => {
+          calls.push('handleConnection');
+          return new Promise(() => undefined);
+        };
+        void createHandler('handleConnection')(client);
+        const disconnected = createHandler('handleDisconnect')(client);
+
+        resolveGateway();
+        await disconnected;
+
+        expect(calls).toEqual(['handleConnection', 'handleDisconnect']);
+      });
+
+      it('should call the disconnect hook when the gateway fails to resolve for the connection hook', async () => {
+        vi.spyOn(injector, 'loadEnhancersPerContext').mockResolvedValue(
+          undefined,
+        );
+        const exceptionFilter = { handle: vi.fn() };
+        vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue(
+          exceptionFilter as any,
+        );
+        const error = new Error('session lookup failed');
+        const connected = createHandler('handleConnection')(client);
+        const disconnected = createHandler('handleDisconnect')(client);
+
+        rejectGateway(error);
+        await Promise.all([connected, disconnected]);
+
+        expect(exceptionFilter.handle).toHaveBeenCalledWith(
+          error,
+          expect.anything(),
+        );
+        expect(calls).toEqual(['handleDisconnect']);
+      });
+
+      it('should not wait for an asynchronous filter of the connection hook to call the disconnect hook', async () => {
+        gateway.handleConnection = () => {
+          throw new Error('Unauthorized');
+        };
+        // A filter that never settles, e.g. one waiting for an acknowledgement
+        // from the client that has just left
+        const exceptionFilter = {
+          handle: vi.fn(() => new Promise(() => undefined)),
+        };
+        vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue(
+          exceptionFilter as any,
+        );
+        void createHandler('handleConnection')(client);
+        const disconnected = createHandler('handleDisconnect')(client);
+
+        resolveGateway();
+        await disconnected;
+
+        expect(exceptionFilter.handle).toHaveBeenCalled();
+        expect(calls).toEqual(['handleDisconnect']);
+        expect(client[REQUEST_CONTEXT_ID as any]).toBeUndefined();
       });
     });
   });
@@ -1291,6 +1610,124 @@ describe('WebSocketsController', () => {
       expect(host.switchToWs().getPattern()).toBe('handleDisconnect');
     });
 
+    it('should resolve the filters with the gateway as the inquirer', () => {
+      const gateway = {
+        handleConnection: () => {
+          throw new Error('Unauthorized');
+        },
+      };
+
+      instance.createStaticEventHandler(
+        gateway,
+        'moduleKey',
+        'handleConnection',
+        'gatewayWrapperId',
+      )!({});
+
+      expect(exceptionFiltersContext.create).toHaveBeenCalledWith(
+        gateway,
+        gateway.handleConnection,
+        'moduleKey',
+        STATIC_CONTEXT,
+        'gatewayWrapperId',
+      );
+    });
+
+    it('should log an error thrown by the exception filter instead of rethrowing it', async () => {
+      const filterError = new TypeError(
+        'Do not know how to serialize a BigInt',
+      );
+      exceptionFilter.handle.mockImplementation(() => {
+        throw filterError;
+      });
+      const logError = vi
+        .spyOn(untypedInstance.logger, 'error')
+        .mockImplementation(() => undefined);
+      const syncGateway = {
+        handleConnection: () => {
+          throw new Error('Unauthorized');
+        },
+      };
+      const asyncGateway = {
+        handleConnection: async () => Promise.reject(new Error('Unauthorized')),
+      };
+
+      expect(() =>
+        instance.createStaticEventHandler(
+          syncGateway,
+          'moduleKey',
+          'handleConnection',
+        )!({}),
+      ).not.toThrow();
+      await expect(
+        instance.createStaticEventHandler(
+          asyncGateway,
+          'moduleKey',
+          'handleConnection',
+        )!({}),
+      ).resolves.toBeUndefined();
+      expect(logError.mock.calls).toEqual([[filterError], [filterError]]);
+    });
+
+    it('should log a rejection of an asynchronous exception filter instead of leaving it unhandled', async () => {
+      const filterError = new TypeError(
+        'Do not know how to serialize a BigInt',
+      );
+      exceptionFilter.handle.mockImplementation(async () =>
+        Promise.reject(filterError),
+      );
+      const logError = vi
+        .spyOn(untypedInstance.logger, 'error')
+        .mockImplementation(() => undefined);
+      const syncGateway = {
+        handleConnection: () => {
+          throw new Error('Unauthorized');
+        },
+      };
+      const asyncGateway = {
+        handleConnection: async () => Promise.reject(new Error('Unauthorized')),
+      };
+
+      await expect(
+        instance.createStaticEventHandler(
+          syncGateway,
+          'moduleKey',
+          'handleConnection',
+        )!({}),
+      ).resolves.toBeUndefined();
+      await expect(
+        instance.createStaticEventHandler(
+          asyncGateway,
+          'moduleKey',
+          'handleConnection',
+        )!({}),
+      ).resolves.toBeUndefined();
+      expect(logError.mock.calls).toEqual([[filterError], [filterError]]);
+    });
+
+    it('should log a rejection of a filter that returns a thenable without catch()', async () => {
+      const filterError = new Error('filter failed');
+      exceptionFilter.handle.mockImplementation(() => ({
+        then: (_: unknown, reject: (reason: unknown) => void) =>
+          reject(filterError),
+      }));
+      const logError = vi
+        .spyOn(untypedInstance.logger, 'error')
+        .mockImplementation(() => undefined);
+      const gateway = {
+        handleConnection: () => {
+          throw new Error('Unauthorized');
+        },
+      };
+
+      await instance.createStaticEventHandler(
+        gateway,
+        'moduleKey',
+        'handleConnection',
+      )!({});
+      expect(logError).toHaveBeenCalledExactlyOnceWith(filterError);
+    });
+
     it('should delegate errors to the filters of the gateway that inherits the hook', () => {
       class BaseGateway {
         handleConnection() {
@@ -1379,6 +1816,34 @@ describe('WebSocketsController', () => {
     });
     it('should call "on" method of client object with expected arguments', () => {
       expect(onSpy).toHaveBeenCalled();
+    });
+    it('should close a client instead of handling it until clients are accepted', () => {
+      const closeClientSpy = vi
+        .spyOn(config.getIoAdapter() as NoopAdapter, 'closeClient')
+        .mockImplementation(() => undefined);
+      const earlyClient = { on: vi.fn() };
+      let isAcceptingClients = false;
+      untypedInstance.isAcceptingClients = () => isAcceptingClients;
+
+      fn(earlyClient);
+      expect(closeClientSpy).toHaveBeenCalledWith(earlyClient);
+      expect(earlyClient.on).not.toHaveBeenCalled();
+      expect(nextSpy).not.toHaveBeenCalledWith([earlyClient]);
+      expect(subscribeMessages).not.toHaveBeenCalledWith(
+        handlers,
+        earlyClient,
+        gateway,
+      );
+
+      isAcceptingClients = true;
+      fn(earlyClient);
+      expect(closeClientSpy).toHaveBeenCalledOnce();
+      expect(nextSpy).toHaveBeenCalledWith([earlyClient]);
+      expect(subscribeMessages).toHaveBeenCalledWith(
+        handlers,
+        earlyClient,
+        gateway,
+      );
     });
   });
   describe('subscribeInitEvent', () => {
@@ -1499,6 +1964,68 @@ describe('WebSocketsController', () => {
         expect(handleDisconnectSpy).toHaveBeenCalledOnce();
         expect(handleDisconnectSpy).toHaveBeenCalledWith(null);
       });
+    });
+
+    describe('when gateways sharing a server report the same disconnects', () => {
+      it('should handle each client once, even when another one is reported in between', () => {
+        const handler = vi.fn();
+        const disconnect = new Subject<any>();
+        instance.subscribeDisconnectEvent(handler, disconnect);
+        const host = { id: 'host' };
+        const guest = { id: 'guest' };
+
+        // A hook kicks the guest while the host's disconnect is reported, so
+        // the guest's reports come before the host's second one
+        disconnect.next({
+          client: host,
+          reason: 'client namespace disconnect',
+        });
+        disconnect.next({
+          client: guest,
+          reason: 'server namespace disconnect',
+        });
+        disconnect.next({
+          client: guest,
+          reason: 'server namespace disconnect',
+        });
+        disconnect.next({
+          client: host,
+          reason: 'client namespace disconnect',
+        });
+
+        expect(handler.mock.calls).toEqual([
+          [host, 'client namespace disconnect'],
+          [guest, 'server namespace disconnect'],
+        ]);
+      });
+
+      it('should drop a repeat of the last client that is not an object', () => {
+        const handler = vi.fn();
+        const disconnect = new Subject<any>();
+        instance.subscribeDisconnectEvent(handler, disconnect);
+
+        disconnect.next('a');
+        disconnect.next('a');
+        disconnect.next('b');
+
+        expect(handler.mock.calls).toEqual([['a'], ['b']]);
+      });
+
+      it.each([0, '', false])(
+        'should drop repeats of the enveloped falsy client %j',
+        client => {
+          const handler = vi.fn();
+          const disconnect = new Subject<any>();
+          instance.subscribeDisconnectEvent(handler, disconnect);
+
+          disconnect.next({ client, reason: 'client namespace disconnect' });
+          disconnect.next({ client, reason: 'server namespace disconnect' });
+
+          expect(handler.mock.calls).toEqual([
+            [client, 'client namespace disconnect'],
+          ]);
+        },
+      );
     });
   });
   describe('subscribeMessages', () => {

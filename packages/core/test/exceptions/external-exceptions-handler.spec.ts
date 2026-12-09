@@ -102,9 +102,9 @@ describe('ExternalExceptionsHandler', () => {
         it('should return stream', () => {
           const stream$ = of(true);
           funcSpy.mockReturnValue(stream$);
-          expect(
-            handler.invokeCustomFilters(new TestException(), null!),
-          ).toBe(stream$);
+          expect(handler.invokeCustomFilters(new TestException(), null!)).toBe(
+            stream$,
+          );
         });
       });
       describe('when filter does not exists in filters array', () => {

@@ -1,4 +1,6 @@
 import { EMPTY, from, lastValueFrom, of, Subject, toArray } from 'rxjs';
+import { setFlagsFromString } from 'v8';
+import { runInNewContext } from 'vm';
 import { mergeMapBounded } from '../../utils/merge-map-bounded.util.js';
 
 describe('mergeMapBounded', () => {
@@ -118,6 +120,24 @@ describe('mergeMapBounded', () => {
     expect(project).toHaveBeenCalledTimes(1);
   });
 
+  it('should not hold on to a value once it has been handled', async () => {
+    setFlagsFromString('--expose-gc');
+    const collectGarbage: () => void = runInNewContext('gc');
+    const source$ = new Subject<object>();
+    const subscription = source$
+      .pipe(mergeMapBounded(() => EMPTY, 1))
+      .subscribe();
+
+    const handled = new WeakRef({});
+    source$.next(handled.deref()!);
+    // A WeakRef keeps its target alive until the current job has ended
+    await new Promise(resolve => setTimeout(resolve));
+    collectGarbage();
+
+    expect(handled.deref()).toBeUndefined();
+    subscription.unsubscribe();
+  });
+
   it('should report when values start and stop waiting for their turn', () => {
     const source$ = new Subject<number>();
     const inners: Subject<never>[] = [];
@@ -145,6 +165,58 @@ describe('mergeMapBounded', () => {
 
     inners[1].complete();
     expect(onBacklog.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it('should drop a value and report it once "maxWaiting" values wait', () => {
+    const source$ = new Subject<number>();
+    const inners: Subject<never>[] = [];
+    const started: number[] = [];
+    const onOverflow = vi.fn();
+
+    source$
+      .pipe(
+        mergeMapBounded(
+          value => {
+            started.push(value);
+            return (inners[value] = new Subject<never>());
+          },
+          1,
+          undefined,
+          2,
+          onOverflow,
+        ),
+      )
+      .subscribe();
+
+    [0, 1, 2].forEach(value => source$.next(value));
+    expect(onOverflow).not.toHaveBeenCalled();
+
+    source$.next(3);
+    expect(onOverflow).toHaveBeenCalledTimes(1);
+
+    // a value that has started no longer waits
+    inners[0].complete();
+    source$.next(4);
+    expect(onOverflow).toHaveBeenCalledTimes(1);
+
+    inners[1].complete();
+    inners[2].complete();
+    expect(started).toEqual([0, 1, 2, 4]);
+  });
+
+  it('should let no value wait when "maxWaiting" is not a number', () => {
+    const source$ = new Subject<number>();
+    const project = vi.fn(() => new Subject<never>());
+    const onOverflow = vi.fn();
+
+    source$
+      .pipe(mergeMapBounded(project, 1, undefined, NaN, onOverflow))
+      .subscribe();
+    source$.next(0);
+    source$.next(1);
+
+    expect(project).toHaveBeenCalledTimes(1);
+    expect(onOverflow).toHaveBeenCalledTimes(1);
   });
 
   it('should not hold values back without a limit', () => {

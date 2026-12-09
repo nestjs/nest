@@ -8,6 +8,7 @@ import { ClientRedis } from '../../client/client-redis.js';
  */
 class FakeRedisClient extends EventEmitter {
   public status = 'wait';
+  public options?: ReturnType<ClientRedis['getClientOptions']>;
   private settle?: {
     resolve: () => void;
     reject: (err: Error) => void;
@@ -157,10 +158,14 @@ describe('ClientRedis', () => {
         expect(callback).toHaveBeenCalledWith({ err: error });
         expect(publishSpy).not.toHaveBeenCalled();
         expect(client['routingMap'].size).toBe(0);
+        expect(client['subscriptionsCount'].has(`${pattern}.reply`)).toBe(
+          false,
+        );
+        expect(client['pendingSubscriptions'].size).toBe(0);
       });
     });
     describe('when disposed before the subscription is confirmed', () => {
-      it('should not publish, count the subscription, nor unsubscribe', () => {
+      it('should not publish and give the subscription up again', () => {
         client['subscriptionsCount'].clear();
         client['routingMap'].clear();
         let confirmSubscription: () => void = () => {};
@@ -178,9 +183,133 @@ describe('ClientRedis', () => {
         expect(client['subscriptionsCount'].has(`${pattern}.reply`)).toBe(
           false,
         );
+        expect(client['pendingSubscriptions'].size).toBe(0);
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(
+          `${pattern}.reply`,
+          expect.any(Function),
+        );
+        expect(callback).not.toHaveBeenCalled();
+      });
+    });
+    describe('when another request waits for the subscription', () => {
+      let confirmations: Array<() => void>;
+
+      beforeEach(() => {
+        client['subscriptionsCount'].clear();
+        client['routingMap'].clear();
+        confirmations = [];
+        subscribeSpy.mockImplementation((name, fn) => {
+          confirmations.push(() => fn());
+        });
+      });
+      afterEach(() => {
+        client['subscriptionsCount'].clear();
+        client['pendingSubscriptions'].clear();
+        client['routingMap'].clear();
+      });
+
+      it('should keep the channel subscribed when disposed before the confirmation', () => {
+        const dispose = client['publish'](msg, vi.fn());
+        client['publish'](msg, vi.fn());
+        dispose();
+        confirmations.forEach(confirm => confirm());
+
         expect(unsubscribeSpy).not.toHaveBeenCalled();
-        expect(callback).not.toHaveBeenCalled();
-        expect(callback).not.toHaveBeenCalled();
+        expect(publishSpy).toHaveBeenCalledOnce();
+        expect(client['subscriptionsCount'].get(`${pattern}.reply`)).toBe(1);
+      });
+      it('should keep the channel subscribed when disposed after the confirmation', () => {
+        const dispose = client['publish'](msg, vi.fn());
+        client['publish'](msg, vi.fn());
+        confirmations[0]();
+        dispose();
+        confirmations[1]();
+
+        expect(unsubscribeSpy).not.toHaveBeenCalled();
+        expect(publishSpy).toHaveBeenCalledTimes(2);
+        expect(client['subscriptionsCount'].get(`${pattern}.reply`)).toBe(1);
+      });
+      it('should not publish a request before its own subscription is confirmed', () => {
+        // Requests are not published on the connection that subscribes, so
+        // the reply could arrive before the subscription is in place
+        client['publish'](msg, vi.fn());
+        client['publish'](msg, vi.fn());
+
+        expect(subscribeSpy).toHaveBeenCalledTimes(2);
+        expect(publishSpy).not.toHaveBeenCalled();
+
+        confirmations.forEach(confirm => confirm());
+        client['publish'](msg, vi.fn());
+
+        expect(subscribeSpy).toHaveBeenCalledTimes(2);
+        expect(publishSpy).toHaveBeenCalledTimes(3);
+        expect(client['subscriptionsCount'].get(`${pattern}.reply`)).toBe(3);
+        expect(client['pendingSubscriptions'].size).toBe(0);
+      });
+      it('should subscribe again once the channel was given up', () => {
+        const dispose = client['publish'](msg, vi.fn());
+        dispose();
+        client['publish'](msg, vi.fn());
+        // The first confirmation is for the subscription that was given up
+        confirmations[0]();
+
+        expect(subscribeSpy).toHaveBeenCalledTimes(2);
+        expect(publishSpy).not.toHaveBeenCalled();
+
+        confirmations[1]();
+
+        expect(publishSpy).toHaveBeenCalledOnce();
+        expect(unsubscribeSpy).toHaveBeenCalledOnce();
+        expect(client['subscriptionsCount'].get(`${pattern}.reply`)).toBe(1);
+      });
+      it('should leave no channel behind when many requests are disposed before the confirmation', () => {
+        // Patterns may be built from request data, e.g. one per device
+        for (const device of ['a', 'b', 'c']) {
+          const dispose = client['publish'](
+            { pattern: `devices.${device}`, data: 'data' },
+            vi.fn(),
+          );
+          dispose();
+        }
+        confirmations.forEach(confirm => confirm());
+
+        expect(unsubscribeSpy.mock.calls.map(([channel]) => channel)).toEqual([
+          'devices.a.reply',
+          'devices.b.reply',
+          'devices.c.reply',
+        ]);
+        expect(client['subscriptionsCount'].size).toBe(0);
+        expect(client['pendingSubscriptions'].size).toBe(0);
+        expect(publishSpy).not.toHaveBeenCalled();
+      });
+
+      it('should fail a request that waits for the acknowledgement on close', async () => {
+        client['routingMap'].clear();
+        client['subscriptionsCount'].clear();
+        client['pendingSubscriptions'].clear();
+        let confirmSubscription: (err?: Error) => void = () => {};
+        subscribeSpy.mockImplementation((name, fn) => {
+          confirmSubscription = err => fn(err);
+        });
+        const error = vi.fn();
+        client.send(pattern, 'data').subscribe({ error });
+        await vi.waitFor(() => expect(subscribeSpy).toHaveBeenCalled());
+
+        client.handleClose();
+        // ioredis still answers the SUBSCRIBE (or fails it) afterwards
+        confirmSubscription();
+        confirmSubscription(new Error('Connection is closed.'));
+
+        expect(error).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ message: 'Connection closed' }),
+        );
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(client['routingMap'].size).toBe(0);
+        expect(client['subscriptionsCount'].size).toBe(0);
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(
+          `${pattern}.reply`,
+          expect.any(Function),
+        );
       });
     });
     describe('dispose callback', () => {
@@ -422,6 +551,46 @@ describe('ClientRedis', () => {
         expect(callback).not.toHaveBeenCalled();
       });
     });
+    describe('response that no request waits for', () => {
+      let redisClient: ClientRedis;
+      let logDebug: ReturnType<typeof vi.spyOn>;
+      let pendingCallback: ReturnType<typeof vi.fn>;
+      let subscription: ReturnType<ClientRedis['createResponseCallback']>;
+
+      beforeEach(() => {
+        redisClient = new ClientRedis({});
+        logDebug = vi
+          .spyOn(Reflect.get(redisClient, 'logger'), 'debug')
+          .mockImplementation(() => {});
+        pendingCallback = vi.fn();
+        Reflect.get(redisClient, 'routingMap').set('1', pendingCallback);
+        subscription = redisClient.createResponseCallback();
+      });
+
+      it('should log its id and drop it', async () => {
+        await subscription('channel', JSON.stringify({ id: '2' }));
+
+        expect(logDebug).toHaveBeenCalledWith(
+          'No matching callback found for Redis response packet with id: 2',
+        );
+        expect(pendingCallback).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['an object that cannot be converted to a string', '{"toString":1}'],
+        ['a list of such objects', '[{"toString":1}]'],
+      ])('should drop it when its id is %s', async (_, id) => {
+        // Whoever publishes on the reply channel chooses the id
+        await expect(
+          subscription('channel', `{"id":${id}}`),
+        ).resolves.toBeUndefined();
+
+        expect(logDebug).toHaveBeenCalledWith(
+          'No matching callback found for Redis response packet with id: (object)',
+        );
+        expect(pendingCallback).not.toHaveBeenCalled();
+      });
+    });
     describe('custom binary format (not json)', () => {
       it('should use buffer directly without parsing it as json', async () => {
         const clientWithBuffers = new ClientRedis({ returnBuffers: true });
@@ -623,21 +792,6 @@ describe('ClientRedis', () => {
       expect(subClose).toHaveBeenCalled();
       expect(untypedClient.routingMap.size).toBe(0);
     });
-    it('should have isManuallyClosed set to true when "end" event is handled during close', async () => {
-      let endHandler: Function | undefined;
-      sub.on = (event, handler) => {
-        if (event === 'end') endHandler = handler;
-      };
-      sub.quit = async () => {
-        if (endHandler) {
-          endHandler();
-          expect(untypedClient.isManuallyClosed).toBe(true);
-        }
-      };
-      client.registerEndListener(sub);
-      await client.close();
-    });
-
     it('should not log error when "end" event is handled during close', async () => {
       let endHandler: Function | undefined;
       const logError = vi.spyOn(untypedClient.logger, 'error');
@@ -734,6 +888,7 @@ describe('ClientRedis', () => {
       created = [];
       vi.spyOn(lifecycleClient, 'createClient').mockImplementation(async () => {
         const fake = new FakeRedisClient();
+        fake.options = lifecycleClient.getClientOptions();
         created.push(fake);
         return fake;
       });
@@ -845,6 +1000,111 @@ describe('ClientRedis', () => {
 
         const [, newSub] = await connectPair();
         expect(newSub.listenerCount('message')).toBe(1);
+      });
+    });
+
+    describe('when closed while the clients are being created', () => {
+      beforeEach(() => setUp({}));
+
+      it('should not connect the clients once "close" has run', async () => {
+        const attempt = lifecycleClient.connect();
+        attempt.catch(() => {});
+        await lifecycleClient.close();
+        await new Promise(resolve => setImmediate(resolve));
+
+        await expect(attempt).rejects.toThrow('Connection closed');
+        for (const fake of created) {
+          expect(fake.connect).not.toHaveBeenCalled();
+        }
+        expect(currentPair()).toEqual([null, null]);
+        expect(untypedLifecycleClient.connectionPromise).toBeNull();
+      });
+
+      it('should not replace the clients of a "connect" called after "close"', async () => {
+        const stale = lifecycleClient.connect();
+        stale.catch(() => {});
+        await lifecycleClient.close();
+        const fresh = lifecycleClient.connect();
+        await new Promise(resolve => setImmediate(resolve));
+
+        const [pub, sub] = currentPair();
+        pub.ready();
+        sub.ready();
+
+        await expect(fresh).resolves.toBeUndefined();
+        await expect(stale).rejects.toThrow('Connection closed');
+        expect(currentPair()).toEqual([pub, sub]);
+        expect(created.filter(fake => fake.connect.mock.calls.length)).toEqual([
+          pub,
+          sub,
+        ]);
+      });
+
+      it('should not wipe a new connection started while quit is still pending', async () => {
+        const [firstPub] = await connectPair();
+        let finishQuit!: () => void;
+        firstPub.quit.mockImplementation(
+          () =>
+            new Promise<string>(resolve => {
+              finishQuit = () => resolve('OK');
+            }),
+        );
+
+        const closing = lifecycleClient.close();
+        const fresh = lifecycleClient.connect();
+        await new Promise(resolve => setImmediate(resolve));
+
+        const [secondPub, secondSub] = currentPair();
+        secondPub.ready();
+        secondSub.ready();
+        await expect(fresh).resolves.toBeUndefined();
+
+        finishQuit();
+        await closing;
+
+        expect(currentPair()).toEqual([secondPub, secondSub]);
+        await expect(lifecycleClient.connect()).resolves.toBeUndefined();
+        expect(secondSub.listenerCount('message')).toBe(1);
+      });
+
+      it('should let a connection started while quit is still pending reconnect', async () => {
+        setUp({ retryAttempts: 3, retryDelay: 10 });
+        const [firstPub, firstSub] = await connectPair();
+        let finishQuit!: () => void;
+        firstPub.quit.mockImplementation(
+          () =>
+            new Promise<string>(resolve => {
+              finishQuit = () => resolve('OK');
+            }),
+        );
+
+        const closing = lifecycleClient.close();
+        const fresh = lifecycleClient.connect();
+        await new Promise(resolve => setImmediate(resolve));
+        const [secondPub, secondSub] = currentPair();
+        secondPub.ready();
+        secondSub.ready();
+        await fresh;
+
+        expect(secondPub.options.retryStrategy(1)).toBe(10);
+        expect(firstSub.options!.retryStrategy!(1)).toBeUndefined();
+        secondPub.closeAndRetry();
+        await expect(lifecycleClient.connect()).rejects.toBe(connectionLost);
+
+        finishQuit();
+        await closing;
+        expect(currentPair()).toEqual([secondPub, secondSub]);
+      });
+
+      it('should reject an in-flight connect() when close() runs before the clients finish connecting', async () => {
+        const { attempt, pub, sub } = await startConnecting();
+        await lifecycleClient.close();
+        pub.ready();
+        sub.ready();
+
+        await expect(attempt).rejects.toThrow('Connection closed');
+        expect(currentPair()).toEqual([null, null]);
+        expect(untypedLifecycleClient.connectionPromise).toBeNull();
       });
     });
 
@@ -1027,6 +1287,29 @@ describe('ClientRedis', () => {
       };
       client.registerReadyListener(emitter as any);
       expect(callback.mock.calls[0][0]).toEqual('ready');
+    });
+    it('should log an error that the response listener rejects with', async () => {
+      // ioredis does not handle the promise its listeners return
+      const onSpy = vi.fn();
+      const client = new ClientRedis({});
+      const untypedClient = client as any;
+      const error = new Error('callback failed');
+      vi.spyOn(client, 'createResponseCallback').mockReturnValue(() =>
+        Promise.reject(error),
+      );
+      const logError = vi
+        .spyOn(untypedClient.logger, 'error')
+        .mockImplementation(() => {});
+      const emitter = { status: 'ready', on: onSpy };
+      untypedClient.pubClient = { status: 'ready' };
+      untypedClient.subClient = emitter;
+
+      client.registerReadyListener(emitter as any);
+      onSpy.mock.calls[0][1]();
+      const listener = onSpy.mock.calls[1][1];
+
+      await expect(listener('channel', '{}')).resolves.toBeUndefined();
+      expect(logError).toHaveBeenCalledWith(error);
     });
     it('should register "message" event when returnBuffers is not set', () => {
       const onSpy = vi.fn();

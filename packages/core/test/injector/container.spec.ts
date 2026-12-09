@@ -1,5 +1,6 @@
 import { Module } from '../../../common/decorators/modules/module.decorator.js';
-import { Global } from '../../../common/index.js';
+import { Controller, Global, Injectable } from '../../../common/index.js';
+import { DiscoverableMetaHostCollection } from '../../discovery/discoverable-meta-host-collection.js';
 import { CircularDependencyException } from '../../errors/exceptions/circular-dependency.exception.js';
 import { UnknownModuleException } from '../../errors/exceptions/unknown-module.exception.js';
 import { NestContainer } from '../../injector/container.js';
@@ -83,6 +84,76 @@ describe('NestContainer', () => {
     });
   });
 
+  describe('removeModules', () => {
+    @Injectable()
+    class DiscoverableProvider {}
+
+    @Controller()
+    class DiscoverableController {}
+
+    afterEach(() => {
+      DiscoverableMetaHostCollection.metaHostLinks.delete(DiscoverableProvider);
+      DiscoverableMetaHostCollection.metaHostLinks.delete(
+        DiscoverableController,
+      );
+    });
+
+    it('should remove the modules with their global, dynamic and discoverable entries', async () => {
+      DiscoverableMetaHostCollection.addClassMetaHostLink(
+        DiscoverableProvider,
+        'discoverable_p',
+      );
+      DiscoverableMetaHostCollection.addClassMetaHostLink(
+        DiscoverableController,
+        'discoverable_c',
+      );
+      const { moduleRef } = (await container.addModule(
+        {
+          module: GlobalTestModule,
+          providers: [DiscoverableProvider],
+          controllers: [DiscoverableController],
+        },
+        [],
+      ))!;
+      container.addProvider(DiscoverableProvider, moduleRef.token);
+      container.addController(DiscoverableController, moduleRef.token);
+
+      container.removeModules([moduleRef]);
+
+      expect(container.getModules().has(moduleRef.token)).toBe(false);
+      expect(untypedContainer.globalModules.has(moduleRef)).toBe(false);
+      expect(container.getDynamicMetadataByToken(moduleRef.token)).toBe(
+        undefined,
+      );
+      expect(
+        DiscoverableMetaHostCollection.getProvidersByMetaKey(
+          container.getModules(),
+          'discoverable_p',
+        ).size,
+      ).toBe(0);
+      expect(
+        DiscoverableMetaHostCollection.getControllersByMetaKey(
+          container.getModules(),
+          'discoverable_c',
+        ).size,
+      ).toBe(0);
+    });
+
+    it('should ignore module if token maps to a different module instance', async () => {
+      const { moduleRef } = (await container.addModule(TestModule, []))!;
+      const differentModuleRef = new (moduleRef.constructor as any)(
+        class AnotherModule {},
+        container,
+      );
+      differentModuleRef.token = moduleRef.token;
+
+      container.removeModules([differentModuleRef]);
+
+      expect(container.getModules().has(moduleRef.token)).toBe(true);
+      expect(container.getModules().get(moduleRef.token)).toBe(moduleRef);
+    });
+  });
+
   describe('addModule', () => {
     it('should not add module if already exists in collection', async () => {
       const modules = new Map();
@@ -103,6 +174,45 @@ describe('NestContainer', () => {
       const addGlobalModuleSpy = vi.spyOn(container, 'addGlobalModule');
       await container.addModule(GlobalTestModule as any, []);
       expect(addGlobalModuleSpy).toHaveBeenCalledOnce();
+    });
+
+    describe('when module ids are deep hashes', () => {
+      @Module({})
+      class SnowflakeModule {}
+      @Module({})
+      class AuthModule {}
+
+      it.each([
+        ['bigints', () => ({ epoch: 1288834974657n })],
+        [
+          'values that cannot be serialized',
+          () => ({
+            toJSON() {
+              throw new Error('Not serializable');
+            },
+          }),
+        ],
+      ])(
+        'should add the dynamic modules of different classes whose metadata holds %s',
+        async (_, createOptions) => {
+          const deepHashContainer = new NestContainer(undefined, {
+            moduleIdGeneratorAlgorithm: 'deep-hash',
+          });
+          const dynamicModules = [SnowflakeModule, AuthModule].map(module => ({
+            module,
+            providers: [{ provide: 'OPTIONS', useValue: createOptions() }],
+          }));
+
+          for (const dynamicModule of dynamicModules) {
+            await deepHashContainer.addModule(dynamicModule, []);
+          }
+
+          const metatypes = [...deepHashContainer.getModules().values()].map(
+            moduleRef => moduleRef.metatype,
+          );
+          expect(metatypes).toEqual([SnowflakeModule, AuthModule]);
+        },
+      );
     });
   });
 

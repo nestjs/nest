@@ -1,5 +1,6 @@
 import {
   ForbiddenException,
+  Logger,
   RequestMethod,
   VersioningType,
 } from '@nestjs/common';
@@ -444,6 +445,31 @@ describe('CrossOriginProtection', () => {
       expect(isExcluded(strict, '/webhooks/')).toBe(true);
     });
 
+    it('does not exclude a parameter longer than the router serves the route with', () => {
+      class LimitedRouterAdapter extends TestAdapter {
+        getRouteMatchingOptions() {
+          return {
+            caseSensitive: true,
+            ignoreTrailingSlash: false,
+            maxParamLength: 10,
+          };
+        }
+      }
+      const limited = new CrossOriginProtection(new LimitedRouterAdapter({}), {
+        exclude: ['webhooks/:id', 'files/{*path}'],
+      });
+      limited.resolveExclusions(
+        new RouteInfoPathExtractor(new ApplicationConfig()),
+      );
+      expect(isExcluded(limited, `/webhooks/${'a'.repeat(10)}`)).toBe(true);
+      expect(isExcluded(limited, `/webhooks/${'a'.repeat(11)}`)).toBe(false);
+      // Wildcards are not limited
+      expect(isExcluded(limited, `/files/${'a'.repeat(11)}`)).toBe(true);
+
+      const unlimited = createProtection(['webhooks/:id']);
+      expect(isExcluded(unlimited, `/webhooks/${'a'.repeat(11)}`)).toBe(true);
+    });
+
     it('excludes nothing until the exclusions are resolved (app.init())', () => {
       const protection = new CrossOriginProtection(adapter, {
         exclude: ['webhooks'],
@@ -488,6 +514,18 @@ describe('CrossOriginProtection', () => {
       expect(isExcluded(protection, '/api/webhooks/github')).toBe(true);
     });
 
+    it('does not exclude the parent route of a wildcard, excluded from the global prefix with a trailing slash', () => {
+      const protection = createProtection(['webhooks/{*path}'], config => {
+        config.setGlobalPrefix('api');
+        config.setGlobalPrefixOptions({
+          exclude: mapToExcludeRoute(['webhooks/']),
+        });
+      });
+      // Served at "/webhooks", which the wildcard does not match
+      expect(isExcluded(protection, '/webhooks')).toBe(false);
+      expect(isExcluded(protection, '/api/webhooks/stripe')).toBe(true);
+    });
+
     it('matches the routes excluded from the global prefix case-sensitively', () => {
       const protection = createProtection(
         [{ path: 'WEBHOOKS/*path', method: RequestMethod.POST }],
@@ -513,6 +551,22 @@ describe('CrossOriginProtection', () => {
       );
       expect(isExcluded(protection, '/api/v1/webhooks')).toBe(true);
       expect(isExcluded(protection, '/api/webhooks')).toBe(false);
+      expect(isExcluded(protection, '/api/v2/webhooks')).toBe(false);
+    });
+
+    it('also excludes the route of the default version for a route without a version (URI versioning)', () => {
+      const protection = createProtection(
+        [{ path: 'webhooks', method: RequestMethod.POST }],
+        config => {
+          config.setGlobalPrefix('api');
+          config.enableVersioning({
+            type: VersioningType.URI,
+            defaultVersion: '1',
+          });
+        },
+      );
+      expect(isExcluded(protection, '/api/v1/webhooks')).toBe(true);
+      expect(isExcluded(protection, '/api/webhooks')).toBe(true);
       expect(isExcluded(protection, '/api/v2/webhooks')).toBe(false);
     });
 
@@ -571,6 +625,11 @@ describe('CrossOriginProtection', () => {
       '/hooks/a%5c..%5citems',
       '/hooks/a\\..\\items',
       '/hooks//a',
+      '/hooks/a%0A',
+      '/hooks/a%0d.pdf',
+      '/hooks/a\n',
+      '/hooks/a%E2%80%A8',
+      '/hooks/a%e2%80%a9',
       'http://app.example/webhooks',
       '',
     ])('never excludes the non-canonical path %j', url => {
@@ -599,6 +658,58 @@ describe('CrossOriginProtection', () => {
       });
       expect(isExcluded(protection, '/public/form')).toBe(true);
       expect(isExcluded(protection, '/private')).toBe(false);
+    });
+
+    describe('when the predicate returns something other than a boolean', () => {
+      let warn: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+      });
+
+      afterEach(() => {
+        warn.mockRestore();
+      });
+
+      it.each([
+        ['a promise of true', () => Promise.resolve(true), /a promise/],
+        ['a promise of false', () => Promise.resolve(false), /a promise/],
+        ['a truthy value', () => ['/public/form'], /not a boolean/],
+      ])(
+        'excludes nothing and warns once when it returns %s',
+        (_, exclude, message) => {
+          const protection = new CrossOriginProtection(adapter, {
+            exclude: exclude as any,
+          });
+          expect(isExcluded(protection, '/public/form')).toBe(false);
+          expect(isExcluded(protection, '/public/form')).toBe(false);
+          expect(warn).toHaveBeenCalledOnce();
+          expect(warn.mock.calls[0][0]).toMatch(message);
+        },
+      );
+
+      it('excludes nothing and does not warn when it returns nothing', () => {
+        const protection = new CrossOriginProtection(adapter, {
+          exclude: (() => undefined) as any,
+        });
+        expect(isExcluded(protection, '/public/form')).toBe(false);
+        expect(warn).not.toHaveBeenCalled();
+      });
+
+      it('handles the rejection of a promise it returns', async () => {
+        const unhandled = vi.fn();
+        process.on('unhandledRejection', unhandled);
+        try {
+          const protection = new CrossOriginProtection(adapter, {
+            exclude: (() => Promise.reject(new Error('lookup failed'))) as any,
+          });
+          expect(isExcluded(protection, '/public/form')).toBe(false);
+          await new Promise(resolve => setImmediate(resolve));
+          expect(unhandled).not.toHaveBeenCalled();
+        } finally {
+          process.off('unhandledRejection', unhandled);
+        }
+      });
     });
   });
 });

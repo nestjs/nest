@@ -40,6 +40,18 @@ describe('LegacyRouteConverter', () => {
           'users/{*path}',
         );
       });
+
+      it('should convert trailing (.*) when an earlier * is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/*/b/(.*)', { logs: false }),
+        ).toBe('/a/*path2/b/{*path}');
+      });
+
+      it('should convert trailing (.*) when an earlier (.*) is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/(.*)/b/(.*)', { logs: false }),
+        ).toBe('/a/*path2/b/{*path}');
+      });
     });
 
     describe('* wildcard', () => {
@@ -58,6 +70,41 @@ describe('LegacyRouteConverter', () => {
         LegacyRouteConverter.tryConvert('/users/*', { logs: true });
         expect(warnSpy).toHaveBeenCalled();
       });
+
+      it('should convert the trailing * when an earlier * is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/*/b/*', { logs: false }),
+        ).toBe('/a/*path2/b/{*path}');
+      });
+
+      it('should convert the trailing * when an earlier (.*) is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/(.*)/b/*', { logs: false }),
+        ).toBe('/a/*path2/b/{*path}');
+      });
+
+      it('should convert a trailing * with no leading static segment', () => {
+        expect(LegacyRouteConverter.tryConvert('/*/*', { logs: false })).toBe(
+          '/*path0/{*path}',
+        );
+      });
+
+      it('should convert more than two wildcards', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/*/*/*', { logs: false }),
+        ).toBe('/a/*path2/*path4/{*path}');
+      });
+
+      it('should not corrupt an asterisk inside a segment', () => {
+        expect(LegacyRouteConverter.tryConvert('/a*b/*', { logs: false })).toBe(
+          '/a*b/{*path}',
+        );
+      });
+
+      it('should print warning for multi-wildcard routes', () => {
+        LegacyRouteConverter.tryConvert('/a/*/b/*', { logs: true });
+        expect(warnSpy).toHaveBeenCalled();
+      });
     });
 
     describe('+ wildcard', () => {
@@ -71,6 +118,12 @@ describe('LegacyRouteConverter', () => {
         LegacyRouteConverter.tryConvert('/users/+', { logs: true });
         expect(warnSpy).toHaveBeenCalled();
       });
+
+      it('should convert /+ when an earlier * is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/*/b/+', { logs: false }),
+        ).toBe('/a/*path2/b/*path');
+      });
     });
 
     describe('mid-path wildcards', () => {
@@ -83,6 +136,14 @@ describe('LegacyRouteConverter', () => {
       it('should print warning for mid-path wildcards', () => {
         LegacyRouteConverter.tryConvert('/a/*/b', { logs: true });
         expect(warnSpy).toHaveBeenCalled();
+      });
+
+      it('should convert mid-path (.*) segments to named params', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/files/(.*)/download', {
+            logs: false,
+          }),
+        ).toBe('/files/*path6/download');
       });
     });
 

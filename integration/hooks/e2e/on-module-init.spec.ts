@@ -1,4 +1,4 @@
-import { Injectable, Module, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Module, OnModuleInit } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 @Injectable()
 class TestInjectable implements OnModuleInit {
@@ -15,6 +15,26 @@ describe('OnModuleInit', () => {
     await app.init();
     const instance = module.get(TestInjectable);
     expect(instance.onModuleInit).toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('should call onModuleInit once when a factory provider returns another provider', async () => {
+    const module = await Test.createTestingModule({
+      providers: [
+        TestInjectable,
+        {
+          provide: 'ALIAS',
+          useFactory: (instance: TestInjectable) => instance,
+          inject: [TestInjectable],
+        },
+      ],
+    }).compile();
+
+    const app = module.createNestApplication();
+    await app.init();
+    const instance = module.get(TestInjectable);
+    expect(module.get('ALIAS')).toBe(instance);
+    expect(instance.onModuleInit).toHaveBeenCalledTimes(1);
     await app.close();
   });
 
@@ -113,6 +133,50 @@ describe('OnModuleInit', () => {
     await app.close();
   });
 
+  it('should call onModuleInit of an imported module first when a longer import path also leads to it', async () => {
+    @Injectable()
+    class DatabaseService implements OnModuleInit {
+      onModuleInit = vi.fn();
+    }
+
+    @Module({
+      providers: [DatabaseService],
+      exports: [DatabaseService],
+    })
+    class DatabaseModule {}
+
+    @Injectable()
+    class UsersService implements OnModuleInit {
+      constructor(private db: DatabaseService) {}
+      onModuleInit = vi.fn();
+    }
+
+    @Module({
+      imports: [DatabaseModule],
+      providers: [UsersService],
+      exports: [UsersService],
+    })
+    class UsersModule {}
+
+    @Module({ imports: [UsersModule] })
+    class PaymentsModule {}
+
+    @Module({ imports: [PaymentsModule] })
+    class OrdersModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [DatabaseModule, UsersModule, OrdersModule],
+    }).compile();
+
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    const db = module.get(DatabaseService);
+    const users = module.get(UsersService);
+    expect(db.onModuleInit).toHaveBeenCalledBefore(users.onModuleInit);
+  });
+
   it('should sort components within a single module by injection hierarchy - DESC order', async () => {
     @Injectable()
     class A implements OnModuleInit {
@@ -156,5 +220,42 @@ describe('OnModuleInit', () => {
     expect(parent.onModuleInit.mock.invocationCallOrder[0]).toBeLessThan(
       composition.onModuleInit.mock.invocationCallOrder[0],
     );
+  });
+
+  it('should call onModuleInit of a property dependency first', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class DatabaseService implements OnModuleInit {
+      async onModuleInit() {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        calls.push('database');
+      }
+    }
+
+    @Injectable()
+    class UsersService implements OnModuleInit {
+      @Inject(DatabaseService)
+      private readonly db: DatabaseService;
+
+      onModuleInit() {
+        calls.push('users');
+      }
+    }
+
+    @Module({
+      providers: [UsersService, DatabaseService],
+    })
+    class AModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AModule],
+    }).compile();
+
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['database', 'users']);
   });
 });

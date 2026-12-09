@@ -2,22 +2,38 @@ import { ForbiddenException } from '@nestjs/common/exceptions/forbidden.exceptio
 import { EventEmitter } from 'events';
 import {
   concatMap,
+  EMPTY,
+  EmptyError,
   lastValueFrom,
+  map,
   Observable,
   of,
   ReplaySubject,
+  retry,
   Subject,
   throwError,
 } from 'rxjs';
-import { PassThrough } from 'stream';
-import { CUSTOM_ROUTE_ARGS_METADATA } from '../../../common/constants.js';
+import { PassThrough, Readable, Writable } from 'stream';
+import {
+  CUSTOM_ROUTE_ARGS_METADATA,
+  PARAMTYPES_METADATA,
+} from '../../../common/constants.js';
+import {
+  Body,
+  Req,
+} from '../../../common/decorators/http/route-params.decorator.js';
 import { Sse } from '../../../common/decorators/http/sse.decorator.js';
 import { RouteParamtypes } from '../../../common/enums/route-paramtypes.enum.js';
 import {
   HttpException,
   HttpStatus,
+  Logger,
+  type NestInterceptor,
+  RequestMethod,
   RouteParamMetadata,
   StreamableFile,
+  UseInterceptors,
+  ValidationPipe,
 } from '../../../common/index.js';
 import { AbstractHttpAdapter } from '../../adapters/index.js';
 import { ApplicationConfig } from '../../application-config.js';
@@ -85,6 +101,49 @@ describe('RouterExecutionContext', () => {
     );
   });
   describe('create', () => {
+    describe('when the handler has no parameter types', () => {
+      it('should warn once that a ValidationPipe cannot validate its parameters', () => {
+        class TypelessController {
+          public create(@Body() body: object, @Req() req: object) {}
+        }
+        // What a compiler that emits no decorator metadata leaves
+        Reflect.deleteMetadata(
+          PARAMTYPES_METADATA,
+          TypelessController.prototype,
+          'create',
+        );
+        const applicationConfig = new ApplicationConfig();
+        applicationConfig.addGlobalPipe(new ValidationPipe());
+        contextCreator = new RouterExecutionContext(
+          factory,
+          new PipesContextCreator(new NestContainer(), applicationConfig),
+          consumer,
+          new GuardsContextCreator(new NestContainer()),
+          guardsConsumer,
+          new InterceptorsContextCreator(new NestContainer()),
+          interceptorsConsumer,
+          adapter,
+        );
+        const warn = vi
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => {});
+
+        const instance = new TypelessController();
+        for (let i = 0; i < 2; i++) {
+          contextCreator.create(
+            instance,
+            instance.create,
+            'create',
+            '',
+            RequestMethod.POST,
+          );
+        }
+        expect(warn).toHaveBeenCalledOnce();
+        expect(warn.mock.calls[0][0]).toContain('TypelessController.create()');
+        warn.mockRestore();
+      });
+    });
+
     it('should pass an unresolved Promise<Observable> to the SSE response handler', async () => {
       const result = Promise.resolve(of('test'));
       const fnHandleResponse = vi.fn().mockResolvedValue(undefined);
@@ -187,6 +246,105 @@ describe('RouterExecutionContext', () => {
 
         expect(thenable.then).toHaveBeenCalledOnce();
       });
+
+      describe('disconnect handling', () => {
+        const createRoute = (
+          routeHandler: () => unknown,
+          interceptor: NestInterceptor,
+        ) => {
+          @UseInterceptors(interceptor)
+          class TestController {
+            handle() {
+              return routeHandler();
+            }
+          }
+
+          const controller = new TestController();
+          return contextCreator.create(
+            controller,
+            controller.handle,
+            'handle',
+            '',
+            RequestMethod.GET,
+          );
+        };
+
+        it('should not subscribe a retried Observable when the socket is already destroyed', async () => {
+          const socket = new PassThrough();
+          const subscribe = vi.fn();
+          const retried = new Observable(() => {
+            subscribe();
+          });
+          const routeHandler = vi
+            .fn(() => retried)
+            .mockReturnValueOnce(throwError(() => new Error('first attempt')));
+          const reply = vi.spyOn(adapter, 'reply');
+          const proxy = createRoute(routeHandler, {
+            intercept: (_, next) =>
+              next.handle().pipe(
+                retry({
+                  count: 1,
+                  delay: () => {
+                    // The socket is destroyed before emitting 'close'.
+                    socket.destroy();
+                    return of(undefined);
+                  },
+                }),
+              ),
+          });
+
+          await proxy({ socket }, {}, vi.fn());
+
+          expect(routeHandler).toHaveBeenCalledTimes(2);
+          expect(subscribe).not.toHaveBeenCalled();
+          expect(reply).not.toHaveBeenCalled();
+        });
+
+        it('should tear down the Observable of a retried handler when the client disconnects', async () => {
+          const socket = new EventEmitter();
+          let tornDown = false;
+          const routeHandler = vi
+            .fn(
+              () =>
+                new Observable(() => () => {
+                  tornDown = true;
+                }),
+            )
+            .mockReturnValueOnce(throwError(() => new Error('first attempt')));
+          const reply = vi.spyOn(adapter, 'reply');
+          const proxy = createRoute(routeHandler, {
+            intercept: (_, next) => next.handle().pipe(retry(1)),
+          });
+
+          const pending = proxy({ socket }, {}, vi.fn());
+          await vi.waitFor(() => expect(routeHandler).toHaveBeenCalledTimes(2));
+          expect(socket.listenerCount('close')).toBe(1);
+
+          socket.emit('close');
+          await pending;
+
+          expect(tornDown).toBe(true);
+          expect(reply).not.toHaveBeenCalled();
+          expect(socket.listenerCount('close')).toBe(0);
+        });
+
+        it('should not inspect the socket for a handler returning a Promise of a plain value', async () => {
+          const getSocket = vi.fn(() => new EventEmitter());
+          const request = Object.defineProperty({}, 'socket', {
+            get: getSocket,
+          });
+          const response = {};
+          const reply = vi.spyOn(adapter, 'reply');
+          const proxy = createRoute(() => Promise.resolve('value'), {
+            intercept: (_, next) => next.handle(),
+          });
+
+          await proxy(request, response, vi.fn());
+
+          expect(getSocket).not.toHaveBeenCalled();
+          expect(reply).toHaveBeenCalledWith(response, 'value', undefined);
+        });
+      });
     });
 
     describe('when the pipes reject the request', () => {
@@ -218,6 +376,20 @@ describe('RouterExecutionContext', () => {
 
         expect(apply).not.toHaveBeenCalled();
         expect(isRejectedByPipes(req)).toBe(true);
+      });
+
+      it('should record it under the registered symbol the platform packages read', async () => {
+        const error = new HttpException('Validation failed', 400);
+        const req = {};
+        const proxy = createProxy(() => Promise.reject(error), vi.fn());
+
+        await expect(proxy(req, {}, vi.fn())).rejects.toBe(error);
+
+        expect(
+          (req as Record<symbol, unknown>)[
+            Symbol.for('nestjs:rejected-by-pipes')
+          ],
+        ).toBe(true);
       });
 
       it('should not record a request whose route handler fails', async () => {
@@ -660,6 +832,60 @@ describe('RouterExecutionContext', () => {
         ]);
       });
     });
+    describe('when a custom param gives the response', () => {
+      const custom = (
+        extractValue: (...args: any[]) => unknown,
+        pipes: any[] = [],
+      ) => ({ index: 0, type: 'custom', data: undefined, pipes, extractValue });
+      const toResponse = (_req: unknown, res: unknown) => res;
+
+      it('passes a thenable response as it is, running no pipe on it', () => {
+        // e.g. a Fastify reply, whose then() waits for it to be sent
+        const reply = { then: vi.fn() };
+        const globalPipe = { transform: vi.fn(async value => value) };
+        const paramPipe = { transform: vi.fn(value => value) };
+        const pipesFn = contextCreator.createPipesFn(
+          [globalPipe],
+          [custom(toResponse, [paramPipe])],
+        )!;
+        const args = [undefined];
+
+        expect(pipesFn(args, {}, reply, () => {})).toBeUndefined();
+        expect(args[0]).toBe(reply);
+        expect(reply.then).not.toHaveBeenCalled();
+        expect(globalPipe.transform).not.toHaveBeenCalled();
+        expect(paramPipe.transform).not.toHaveBeenCalled();
+      });
+      it('passes a response that is not a thenable as it is too', () => {
+        const res = {};
+        const globalPipe = { transform: vi.fn(value => value) };
+        const pipesFn = contextCreator.createPipesFn(
+          [globalPipe],
+          [custom(toResponse)],
+        )!;
+        const args = [undefined];
+
+        expect(pipesFn(args, {}, res, () => {})).toBeUndefined();
+        expect(args[0]).toBe(res);
+        expect(globalPipe.transform).not.toHaveBeenCalled();
+      });
+      it('still settles any other thenable and runs the pipes on its value, calling "then()" once', async () => {
+        const reply = { then: vi.fn() };
+        const thenable = { then: vi.fn(resolve => resolve('user')) };
+        const globalPipe = { transform: vi.fn(async value => `${value}-g`) };
+        const pipesFn = contextCreator.createPipesFn(
+          [globalPipe],
+          [custom(() => thenable)],
+        )!;
+        const args = [undefined];
+
+        await pipesFn(args, {}, reply, () => {});
+
+        expect(args).toEqual(['user-g']);
+        expect(thenable.then).toHaveBeenCalledOnce();
+        expect(reply.then).not.toHaveBeenCalled();
+      });
+    });
   });
   describe('createGuardsFn', () => {
     it('should throw ForbiddenException when "tryActivate" returns false', async () => {
@@ -685,6 +911,154 @@ describe('RouterExecutionContext', () => {
     });
   });
   describe('createHandleResponseFn', () => {
+    describe('when a route handler produced a stream', () => {
+      const response = {};
+      const request = { method: 'GET', socket: new PassThrough() };
+      const stream = async () => {
+        const reply = vi.spyOn(adapter, 'reply').mockReturnValue(undefined);
+        const handler = contextCreator.createHandleResponseFn(
+          (() => undefined) as any,
+          false,
+        ) as HandlerResponseBasicFn;
+        return { reply, handler };
+      };
+      async function* generator() {
+        yield 'chunk';
+      }
+
+      afterEach(async () => {
+        const [, body] =
+          (adapter.reply as unknown as ReturnType<typeof vi.fn>).mock
+            .calls[0] ?? [];
+        if (body instanceof StreamableFile) {
+          body.getStream().destroy();
+        }
+      });
+
+      it('should stream what the interceptors hand back', async () => {
+        const { reply, handler } = await stream();
+        const apply = vi.spyOn(contextCreator['responseController'], 'apply');
+
+        await handler(generator(), response, request);
+
+        expect(reply.mock.calls[0][1]).toBeInstanceOf(StreamableFile);
+        expect(apply).not.toHaveBeenCalled();
+      });
+
+      it('should stream the stream an interceptor wrapped', async () => {
+        const { reply, handler } = await stream();
+        const body = generator();
+        const send = vi.spyOn(contextCreator['responseController'], 'stream');
+
+        await handler({ data: body }, response, request, undefined, [body]);
+
+        expect(send.mock.calls[0][0]).toBe(body);
+        expect(reply.mock.calls[0][1]).toBeInstanceOf(StreamableFile);
+      });
+
+      it('should stream the one an interceptor replaced it with, not its own, if another wrapped that', async () => {
+        const { handler } = await stream();
+        const replaced = generator();
+        const send = vi.spyOn(contextCreator['responseController'], 'stream');
+
+        await handler({ data: replaced }, response, request, undefined, [
+          generator(),
+        ]);
+
+        expect(send.mock.calls[0][0]).toBe(replaced);
+      });
+
+      it.each([
+        ['an object', { message: 'Paid plans only' }],
+        ['an empty object', {}],
+        ['an array', []],
+        ['a string', 'Paid plans only'],
+        ['null', null],
+        ['nothing', undefined],
+        ['a class instance that wraps it', new (class Page {})()],
+        ['an object that wraps it deeper', { result: { data: {} } }],
+      ])(
+        'should send %s an interceptor replaced it with',
+        async (_, notice) => {
+          const { reply, handler } = await stream();
+          const send = vi.spyOn(contextCreator['responseController'], 'stream');
+
+          await handler(notice, response, request, undefined, [generator()]);
+
+          expect(send).not.toHaveBeenCalled();
+          expect(reply.mock.calls[0][1]).toBe(notice);
+        },
+      );
+
+      it('should send what an interceptor made of a stream it read', async () => {
+        const { reply, handler } = await stream();
+        const body = new Response('body');
+        await body.text();
+
+        await handler({ read: true }, response, request, undefined, [body]);
+
+        expect(reply.mock.calls[0][1]).toEqual({ read: true });
+      });
+
+      it('should not look for a stream in what a handler that does not stream returned', async () => {
+        const { reply, handler } = await stream();
+        const wrapped = { data: generator() };
+
+        await handler(wrapped, response, request);
+
+        expect(reply.mock.calls[0][1]).toBe(wrapped);
+      });
+
+      it('should send a file an interceptor replaced it with', async () => {
+        const { reply, handler } = await stream();
+        const file = new StreamableFile(Buffer.from('file'));
+
+        await handler(file, response, request, undefined, [generator()]);
+
+        expect(reply.mock.calls[0][1]).toBe(file);
+      });
+
+      it('should not look at it when the handler sends the response', async () => {
+        const reply = vi.spyOn(adapter, 'reply').mockReturnValue(undefined);
+        const handler = contextCreator.createHandleResponseFn(
+          (() => undefined) as any,
+          true,
+        ) as HandlerResponseBasicFn;
+        const onStart = vi.fn();
+
+        await handler(
+          (async function* () {
+            onStart();
+            yield 'chunk';
+          })(),
+          response,
+          request,
+        );
+
+        expect(reply).not.toHaveBeenCalled();
+        expect(onStart).not.toHaveBeenCalled();
+      });
+
+      it('should cancel the stream when an interceptor fails', async () => {
+        const { handler } = await stream();
+        const onCancel = vi.fn();
+        const body = new ReadableStream({ cancel: onCancel });
+        const failure = new Error('rejected');
+
+        await expect(
+          handler(
+            throwError(() => failure),
+            response,
+            request,
+            undefined,
+            [body],
+          ),
+        ).rejects.toBe(failure);
+
+        await vi.waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+      });
+    });
+
     describe('when "renderTemplate" is defined', () => {
       beforeEach(() => {
         vi.spyOn(adapter, 'render').mockImplementation(
@@ -808,6 +1182,22 @@ describe('RouterExecutionContext', () => {
         await handler(result, response);
         expect(adapterReplySpy).toHaveBeenCalledWith(response, 'test', 1234);
       });
+
+      it('should reject with EmptyError when an Observable completes without emitting', async () => {
+        vi.spyOn(contextCreator, 'reflectRenderTemplate').mockReturnValue(
+          undefined!,
+        );
+        vi.spyOn(contextCreator, 'reflectSse').mockReturnValue(undefined!);
+
+        const handler = contextCreator.createHandleResponseFn(
+          null!,
+          false,
+          undefined,
+          200,
+        ) as HandlerResponseBasicFn;
+
+        await expect(handler(EMPTY, {})).rejects.toBeInstanceOf(EmptyError);
+      });
     });
 
     describe('when the client disconnects', () => {
@@ -871,6 +1261,68 @@ describe('RouterExecutionContext', () => {
         expect(request.socket.listenerCount('close')).toBe(0);
       });
 
+      it('should close the producer during a synchronous disconnect in subscribe', async () => {
+        const afterDisconnect = vi.fn();
+        const observable = new Observable(subscriber => {
+          subscriber.next('partial');
+          request.socket.emit('close');
+          if (!subscriber.closed) {
+            afterDisconnect();
+          }
+          subscriber.complete();
+        });
+
+        await handler(observable, response, request);
+
+        expect(afterDisconnect).not.toHaveBeenCalled();
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+      });
+
+      it('should share one "close" listener among the pipelined requests of a connection', async () => {
+        const producers = [
+          createProducer(),
+          createProducer(),
+          createProducer(),
+        ];
+
+        const pending = producers.map(({ observable }) =>
+          handler(observable, response, request),
+        );
+        expect(request.socket.listenerCount('close')).toBe(1);
+
+        // A request that is answered leaves the others waiting
+        producers[0].source.next('done');
+        producers[0].source.complete();
+        await pending[0];
+        expect(adapterReplySpy).toHaveBeenCalledTimes(1);
+        expect(request.socket.listenerCount('close')).toBe(1);
+
+        request.socket.emit('close');
+        await Promise.all(pending);
+
+        expect(producers[1].producer.tornDown).toBe(true);
+        expect(producers[2].producer.tornDown).toBe(true);
+        expect(adapterReplySpy).toHaveBeenCalledTimes(1);
+        expect(request.socket.listenerCount('close')).toBe(0);
+      });
+
+      it('should finish disconnecting pipelined requests if one teardown throws', async () => {
+        const error = new Error('teardown failed');
+        const failing = new Observable(() => () => {
+          throw error;
+        });
+        const { producer, observable } = createProducer();
+        const pending = [
+          handler(failing, response, request),
+          handler(observable, response, request),
+        ];
+
+        expect(() => request.socket.emit('close')).not.toThrow();
+        expect(producer.tornDown).toBe(true);
+        await Promise.all(pending);
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+      });
+
       it('should not subscribe an Observable returned by the handler once the client is gone', async () => {
         const { producer, observable } = createProducer();
         request.socket.destroyed = true;
@@ -879,6 +1331,67 @@ describe('RouterExecutionContext', () => {
 
         expect(producer.subscribed).toBe(false);
         expect(adapterReplySpy).not.toHaveBeenCalled();
+      });
+
+      it('should watch the response when the request socket cannot report the close', async () => {
+        const { producer, source, observable } = createProducer();
+        // Runtimes that emulate "node:http" without a real "net.Socket" (e.g.
+        // Cloudflare Workers) expose a socket-like object that only carries
+        // address information, so it cannot report a "close" event.
+        const socketlessRequest = { socket: { remoteAddress: '127.0.0.1' } };
+        const streamedResponse = new PassThrough();
+
+        const pending = handler(
+          observable,
+          streamedResponse,
+          socketlessRequest,
+        );
+        source.next('partial');
+        await new Promise(resolve => setImmediate(resolve));
+        streamedResponse.emit('close');
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(producer.tornDown).toBe(true);
+        expect(streamedResponse.listenerCount('close')).toBe(0);
+
+        source.complete();
+        await pending;
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+      });
+
+      it('should watch the raw response when the request socket cannot report the close', async () => {
+        const { producer, observable } = createProducer();
+        const socketlessRequest = { socket: { remoteAddress: '127.0.0.1' } };
+        const rawResponse = new PassThrough();
+
+        const pending = handler(
+          observable,
+          { raw: rawResponse },
+          socketlessRequest,
+        );
+        await new Promise(resolve => setImmediate(resolve));
+        rawResponse.emit('close');
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(producer.tornDown).toBe(true);
+        expect(rawResponse.listenerCount('close')).toBe(0);
+
+        await pending;
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+      });
+
+      it('should still reply when neither the socket nor the response can report the close', async () => {
+        const plainResponse = {};
+
+        await handler(of('value'), plainResponse, {
+          socket: { remoteAddress: '127.0.0.1' },
+        });
+
+        expect(adapterReplySpy).toHaveBeenCalledWith(
+          plainResponse,
+          'value',
+          200,
+        );
       });
 
       it('should watch the raw request socket (e.g. Fastify)', async () => {
@@ -908,6 +1421,25 @@ describe('RouterExecutionContext', () => {
             request,
           ),
         ).rejects.toBe(error);
+      });
+
+      it('should propagate an error thrown while attaching a stream error listener', async () => {
+        const error = new Error('listener registration failed');
+        const stream = new PassThrough();
+        stream.on('newListener', event => {
+          if (event === 'error') {
+            throw error;
+          }
+        });
+
+        try {
+          await expect(
+            handler(of(stream, 'fallback'), response, request),
+          ).rejects.toBe(error);
+          expect(adapterReplySpy).not.toHaveBeenCalled();
+        } finally {
+          stream.destroy();
+        }
       });
 
       it('should ignore a disconnect when the handler did not return the (intercepted) Observable', async () => {
@@ -966,7 +1498,26 @@ describe('RouterExecutionContext', () => {
         expect(stream.destroyed).toBe(true);
       });
 
-      it('should destroy the stream of a StreamableFile an interceptor holds', async () => {
+      it('should listen for the error of a stream an Observable emits before it completes', async () => {
+        // As `fs.createReadStream()` of a file that does not exist
+        const stream = new PassThrough();
+        const error = new Error('ENOENT');
+        const streams = new Subject<PassThrough>();
+
+        const pending = handler(streams, response, request);
+        streams.next(stream);
+        expect(stream.listenerCount('error')).toBe(1);
+        stream.destroy(error);
+        await new Promise(resolve => setImmediate(resolve));
+        streams.complete();
+
+        // For the exception filters to answer
+        await expect(pending).rejects.toBe(error);
+      });
+
+      const disconnectWhileAnInterceptorHolds = async (
+        handlerResult: (file: StreamableFile) => unknown,
+      ) => {
         const stream = new PassThrough();
         let holding!: () => void;
         const held = new Promise<void>(resolve => (holding = resolve));
@@ -1000,7 +1551,7 @@ describe('RouterExecutionContext', () => {
         ]);
         const proxy = contextCreator.create(
           {} as any,
-          { apply: () => of(new StreamableFile(stream)) } as any,
+          { apply: () => handlerResult(new StreamableFile(stream)) } as any,
           '',
           '',
           0,
@@ -1010,6 +1561,29 @@ describe('RouterExecutionContext', () => {
         await held;
         request.socket.emit('close');
         await pending;
+        return stream;
+      };
+
+      it('should destroy the stream of a StreamableFile an interceptor holds', async () => {
+        const stream = await disconnectWhileAnInterceptorHolds(of);
+
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+        expect(stream.destroyed).toBe(true);
+      });
+
+      it('should destroy one emitted by an Observable the handler resolves to', async () => {
+        const stream = await disconnectWhileAnInterceptorHolds(async file =>
+          of(file),
+        );
+
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+        expect(stream.destroyed).toBe(true);
+      });
+
+      it('should destroy one emitted by an Observable a thenable of the handler resolves to', async () => {
+        const stream = await disconnectWhileAnInterceptorHolds(file => ({
+          then: (resolve: (value: unknown) => void) => resolve(of(file)),
+        }));
 
         expect(adapterReplySpy).not.toHaveBeenCalled();
         expect(stream.destroyed).toBe(true);
@@ -1039,6 +1613,165 @@ describe('RouterExecutionContext', () => {
           error,
         );
         expect(stream.destroyed).toBe(true);
+      });
+
+      it('should destroy the stream of the file an interceptor replaced', async () => {
+        const handler = contextCreator.createHandleResponseFn(
+          (() => undefined) as any,
+          false,
+        ) as HandlerResponseBasicFn;
+        const error = new TypeError('Invalid character in header content');
+        vi.spyOn(adapter, 'reply').mockImplementation(() => {
+          throw error;
+        });
+        const stream = new PassThrough();
+
+        await expect(
+          handler('replaced', {}, {}, undefined, [new StreamableFile(stream)]),
+        ).rejects.toBe(error);
+        expect(stream.destroyed).toBe(true);
+      });
+    });
+
+    describe('when an interceptor replaced a stream of the handler', () => {
+      let handler: HandlerResponseBasicFn;
+      let request: { socket: EventEmitter & { destroyed?: boolean } };
+      let response: Writable;
+      let stream: PassThrough;
+
+      beforeEach(() => {
+        handler = contextCreator.createHandleResponseFn(
+          (() => undefined) as any,
+          false,
+        ) as HandlerResponseBasicFn;
+        vi.spyOn(adapter, 'reply').mockReturnValue(undefined);
+        request = { socket: new EventEmitter() };
+        response = new Writable({ write: (chunk, encoding, done) => done() });
+        stream = new PassThrough();
+      });
+
+      // e.g. an empty 304 for a client that has the file already
+      const reply = () =>
+        handler(undefined, response, request, undefined, [
+          new StreamableFile(stream),
+        ]);
+
+      it('should destroy its stream once the response is over', async () => {
+        await reply();
+        // What is sent instead may still read from it
+        expect(stream.destroyed).toBe(false);
+
+        response.end();
+        await vi.waitFor(() => expect(stream.destroyed).toBe(true));
+        expect(request.socket.listenerCount('close')).toBe(0);
+      });
+
+      it('should destroy its stream once the raw response is over', async () => {
+        await handler(
+          undefined,
+          { raw: response },
+          { raw: request },
+          undefined,
+          [new StreamableFile(stream)],
+        );
+
+        response.end();
+        await vi.waitFor(() => expect(stream.destroyed).toBe(true));
+      });
+
+      it('should destroy its stream if the connection closes before the response is sent', async () => {
+        await reply();
+
+        request.socket.emit('close');
+        expect(stream.destroyed).toBe(true);
+      });
+
+      it('should destroy its stream if the connection is closed already', async () => {
+        request.socket.destroyed = true;
+
+        await reply();
+        expect(stream.destroyed).toBe(true);
+      });
+
+      it('should cancel a stream replaced with something that is not one', async () => {
+        const onCancel = vi.fn();
+
+        await handler({ replaced: true }, response, request, undefined, [
+          new ReadableStream({ cancel: onCancel }),
+        ]);
+        expect(onCancel).not.toHaveBeenCalled();
+
+        response.end();
+        await vi.waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+      });
+
+      it('should cancel a stream replaced with a file', async () => {
+        const onCancel = vi.fn();
+        const file = new StreamableFile(Buffer.from('file'));
+
+        await handler(file, response, request, undefined, [
+          new ReadableStream({ cancel: onCancel }),
+        ]);
+
+        response.end();
+        await vi.waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+      });
+
+      it('should leave the stream of the file it sends alone', async () => {
+        const file = new StreamableFile(stream);
+        await handler(file, response, request, undefined, [file]);
+
+        response.end();
+        await new Promise(resolve => setImmediate(resolve));
+        expect(stream.destroyed).toBe(false);
+      });
+
+      it('should leave the stream it sends alone, also wrapped', async () => {
+        vi.spyOn(
+          contextCreator['responseController'],
+          'stream',
+        ).mockReturnValue(Promise.resolve());
+        const body = Readable.from(['chunk']);
+
+        await handler({ data: body }, response, request, undefined, [body]);
+
+        response.end();
+        await new Promise(resolve => setImmediate(resolve));
+        expect(body.destroyed).toBe(false);
+      });
+
+      it('should destroy the stream of the file the route handler returned', async () => {
+        vi.spyOn(contextCreator, 'getMetadata').mockReturnValue({
+          argsLength: 0,
+          fnHandleResponse: handler,
+          isSseHandler: false,
+          paramtypes: [],
+          getParamsMetadata: vi.fn().mockReturnValue([]),
+          httpStatusCode: 200,
+          hasCustomHeaders: false,
+          responseHeaders: [],
+        } as any);
+        vi.spyOn(contextCreator, 'createGuardsFn').mockReturnValue(null as any);
+        vi.spyOn(contextCreator, 'createPipesFn').mockReturnValue(null as any);
+        vi.spyOn(
+          (contextCreator as any).interceptorsContextCreator,
+          'create',
+        ).mockReturnValue([
+          { intercept: (_, next) => next.handle().pipe(map(() => undefined)) },
+        ]);
+        const proxy = contextCreator.create(
+          {} as any,
+          { apply: () => new StreamableFile(stream) } as any,
+          '',
+          '',
+          0,
+        );
+
+        await proxy(request, response, vi.fn());
+        expect(stream.destroyed).toBe(false);
+
+        response.end();
+        await vi.waitFor(() => expect(stream.destroyed).toBe(true));
       });
     });
 

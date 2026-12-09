@@ -1,7 +1,16 @@
 {
   "name": "@nestjs/testing",
-  "version": "12.2.0",
-  "description": "Nest - modern, fast, powerful node.js web framework (@testing)",
+  "version": "12.6.3",
+  "description": "Testing for NestJS: build a test module, replace providers with mocks, and run end-to-end tests against a real application.",
+  "keywords": [
+    "nestjs",
+    "nest",
+    "testing",
+    "test",
+    "unit-testing",
+    "e2e",
+    "mocks"
+  ],
   "author": "Kamil Mysliwiec",
   "license": "MIT",
   "type": "module",
@@ -26,7 +35,7 @@
     "access": "public"
   },
   "dependencies": {
-    "tslib": "2.8.1"
+    "tslib": "2.9.1"
   },
   "peerDependencies": {
     "@nestjs/common": "^12.0.0",

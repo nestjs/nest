@@ -9,7 +9,9 @@ import { ContextId } from '../../injector/instance-wrapper';
 import { STATIC_CONTEXT } from '../../injector/constants';
 import { InstanceLoader } from '../../injector/instance-loader';
 import { Injector } from '../../injector/injector';
+import { DeterministicUuidRegistry } from '../../inspector/deterministic-uuid-registry.js';
 import { GraphInspector } from '../../inspector/graph-inspector';
+import { UuidFactory, UuidFactoryMode } from '../../inspector/uuid-factory.js';
 import { InstanceWrapper } from '../../injector/instance-wrapper';
 
 class ConcreteModuleRef extends ModuleRef {
@@ -137,6 +139,28 @@ describe('ModuleRef', () => {
       }
     });
 
+    describe('when ids are deterministic (snapshot mode)', () => {
+      beforeEach(() => {
+        UuidFactory.mode = UuidFactoryMode.Deterministic;
+      });
+
+      afterEach(() => {
+        UuidFactory.mode = UuidFactoryMode.Random;
+        DeterministicUuidRegistry.clear();
+      });
+
+      it('should not take an id from the registry for every call', async () => {
+        @Injectable()
+        class Foo {}
+
+        const getSpy = vi.spyOn(DeterministicUuidRegistry, 'get');
+        await moduleRef.create(Foo);
+        await moduleRef.create(Foo);
+
+        expect(getSpy).not.toHaveBeenCalled();
+      });
+    });
+
     describe('when the created class has dependencies', () => {
       @Injectable()
       class SingletonDep {}
@@ -229,6 +253,147 @@ describe('ModuleRef', () => {
 
         expect(resetDependencyTreeState).toHaveBeenCalledOnce();
       });
+
+      it('should not keep the transient instances still being created when it rejects', async () => {
+        class UnregisteredDep {}
+        @Injectable()
+        class Created {
+          constructor(
+            public dep: TransientDep,
+            _missing: UnregisteredDep,
+          ) {}
+        }
+        await expect(moduleRef.create(Created)).rejects.toBeInstanceOf(
+          RuntimeException,
+        );
+        // Lets a load that outlived the rejection finish
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(transientWrapper.getStaticTransientInstances()).toEqual([]);
+        expect(nestedTransientWrapper.getStaticTransientInstances()).toEqual(
+          [],
+        );
+      });
+
+      it('should not keep the transient instances still being created when a dependency fails', async () => {
+        @Injectable({ scope: Scope.REQUEST })
+        class FailingDep {
+          constructor() {
+            throw new Error('failing');
+          }
+        }
+        @Injectable()
+        class Created {
+          constructor(
+            _failing: FailingDep,
+            public dep: TransientDep,
+          ) {}
+        }
+        container.addProvider(FailingDep, module.token);
+
+        const contextId = createContextId();
+        await expect(moduleRef.create(Created, contextId)).rejects.toThrow(
+          'failing',
+        );
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(
+          transientWrapper.getExistingInstancesByContextId(contextId),
+        ).toEqual([]);
+        expect(
+          nestedTransientWrapper.getExistingInstancesByContextId(contextId),
+        ).toEqual([]);
+      });
+
+      it('should not keep the transient instances still being created when an injected property fails', async () => {
+        class UnregisteredDep {}
+        @Injectable()
+        class Created {
+          @Inject(TransientDep)
+          public dep: TransientDep;
+          @Inject(UnregisteredDep)
+          public missing: UnregisteredDep;
+        }
+        await expect(moduleRef.create(Created)).rejects.toBeInstanceOf(
+          RuntimeException,
+        );
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(transientWrapper.getStaticTransientInstances()).toEqual([]);
+        expect(nestedTransientWrapper.getStaticTransientInstances()).toEqual(
+          [],
+        );
+      });
+
+      describe('when a dependency of a transient dependency fails', () => {
+        @Injectable({ scope: Scope.REQUEST })
+        class FailingDep {
+          constructor() {
+            throw new Error('failing');
+          }
+        }
+        @Injectable({ scope: Scope.TRANSIENT })
+        class OuterTransientDep {
+          constructor(public dep: TransientDep) {}
+        }
+        @Injectable({ scope: Scope.TRANSIENT })
+        class HostWithParams {
+          constructor(
+            _failing: FailingDep,
+            public dep: OuterTransientDep,
+          ) {}
+        }
+        @Injectable({ scope: Scope.TRANSIENT })
+        class HostWithProperties {
+          @Inject(FailingDep)
+          public failing: FailingDep;
+          @Inject(OuterTransientDep)
+          public dep: OuterTransientDep;
+        }
+
+        beforeEach(() => {
+          container.addProvider(FailingDep, module.token);
+          container.addProvider(OuterTransientDep, module.token);
+          container.addProvider(HostWithParams, module.token);
+          container.addProvider(HostWithProperties, module.token);
+        });
+
+        it.each([
+          ['constructor parameters', HostWithParams],
+          ['properties', HostWithProperties],
+        ])(
+          'should not keep the transient instances still being created (%s)',
+          async (_, Host) => {
+            @Injectable()
+            class Created {
+              constructor(@Inject(Host) public host: unknown) {}
+            }
+
+            // From the second call on, the dependencies of the host are
+            // resolved from its metadata
+            const contextIds = [createContextId(), createContextId()];
+            for (const contextId of contextIds) {
+              await expect(
+                moduleRef.create(Created, contextId),
+              ).rejects.toThrow('failing');
+              await new Promise(resolve => setImmediate(resolve));
+            }
+
+            const wrappers = [
+              module.providers.get(OuterTransientDep)!,
+              transientWrapper,
+              nestedTransientWrapper,
+            ];
+            for (const contextId of contextIds) {
+              for (const wrapper of wrappers) {
+                expect(
+                  wrapper.getExistingInstancesByContextId(contextId),
+                ).toEqual([]);
+              }
+            }
+          },
+        );
+      });
     });
 
     describe('when a dependency is request-scoped', () => {
@@ -254,6 +419,98 @@ describe('ModuleRef', () => {
 
         expect(instance.dep).toBeInstanceOf(RequestDep);
       });
+
+      describe('and it is injected into a property', () => {
+        @Injectable()
+        class CreatedWithProperty {
+          @Inject(RequestDep)
+          public dep: RequestDep;
+        }
+
+        it('should reject without a context id', async () => {
+          await expect(
+            moduleRef.create(CreatedWithProperty),
+          ).rejects.toBeInstanceOf(RequestScopedCreateException);
+        });
+
+        it('should reject with the static context id', async () => {
+          await expect(
+            moduleRef.create(CreatedWithProperty, STATIC_CONTEXT),
+          ).rejects.toBeInstanceOf(RequestScopedCreateException);
+        });
+
+        it('should resolve with a context id', async () => {
+          const first = await moduleRef.create(
+            CreatedWithProperty,
+            createContextId(),
+          );
+          const second = await moduleRef.create(
+            CreatedWithProperty,
+            createContextId(),
+          );
+
+          expect(first.dep).toBeInstanceOf(RequestDep);
+          expect(second.dep).toBeInstanceOf(RequestDep);
+          expect(first.dep).not.toBe(second.dep);
+        });
+      });
+
+      describe('and it is injected into a property of a dependency', () => {
+        @Injectable()
+        class StaticDep {
+          @Inject(RequestDep)
+          public dep: RequestDep;
+        }
+        @Injectable()
+        class CreatedWithNestedProperty {
+          constructor(public dep: StaticDep) {}
+        }
+
+        beforeEach(() => {
+          container.addProvider(StaticDep, module.token);
+        });
+
+        it('should reject without a context id', async () => {
+          await expect(
+            moduleRef.create(CreatedWithNestedProperty),
+          ).rejects.toBeInstanceOf(RequestScopedCreateException);
+        });
+
+        it('should resolve with a context id', async () => {
+          const instance = await moduleRef.create(
+            CreatedWithNestedProperty,
+            createContextId(),
+          );
+
+          expect(instance.dep).toBeInstanceOf(StaticDep);
+          expect(instance.dep.dep).toBeInstanceOf(RequestDep);
+        });
+      });
+    });
+
+    it('should create a request-scoped class without a context id when its dependencies are static', async () => {
+      @Injectable()
+      class SingletonDep {}
+      container.addProvider(SingletonDep, module.token);
+      await new InstanceLoader(
+        container,
+        new Injector(),
+        new GraphInspector(container),
+      ).createInstancesOfDependencies(container.getModules());
+
+      @Injectable({ scope: Scope.REQUEST })
+      class Created {
+        @Inject(SingletonDep)
+        public dep: SingletonDep;
+
+        constructor(public ctorDep: SingletonDep) {}
+      }
+
+      const instance = await moduleRef.create(Created);
+
+      expect(instance).toBeInstanceOf(Created);
+      expect(instance.dep).toBeInstanceOf(SingletonDep);
+      expect(instance.ctorDep).toBe(instance.dep);
     });
   });
 

@@ -3,11 +3,13 @@ import { Injectable, Optional } from '../decorators/core/index.js';
 import { clc, yellow, isColorAllowed } from '../utils/cli-colors.util.js';
 import {
   isFunction,
+  isObject,
   isPlainObject,
   isString,
   isUndefined,
 } from '../utils/shared.utils.js';
 import { LoggerService, LogLevel } from './logger.service.js';
+import { formatLogTimestamp } from './utils/format-log-timestamp.util.js';
 import {
   getEnvLogLevels,
   LOG_LEVEL_ENV_VAR,
@@ -17,8 +19,9 @@ import { createRedactor, Redactor } from './utils/redact.util.js';
 
 const DEFAULT_DEPTH = 5;
 /**
- * How many levels of nested errors (`cause`, `AggregateError#errors`) are
- * serialized in JSON mode.
+ * How many levels of nested errors (`cause`, `AggregateError#errors`, the
+ * `error` and `suppressed` of a `SuppressedError`) are serialized in JSON
+ * mode.
  */
 const MAX_ERROR_DEPTH = 5;
 /**
@@ -105,7 +108,7 @@ export interface ConsoleLoggerOptions {
    * When `json` is enabled, colors are disabled, and `compact` is set to true, only applies to Map, Set and Error values, which are inspected; everything else is serialized as JSON.
    * @default 5
    */
-  depth?: number;
+  depth?: number | null;
   /**
    * If true, object's non-enumerable symbols and properties are included in the formatted result.
    * WeakMap and WeakSet entries are also included as well as user defined prototype properties
@@ -114,7 +117,7 @@ export interface ConsoleLoggerOptions {
   showHidden?: boolean;
   /**
    * The length at which input values are split across multiple lines. Set to Infinity to format the input as a single line (in combination with "compact" set to true).
-   * Default Infinity when "compact" is true, 80 otherwise.
+   * Default Infinity when "compact" is enabled, or when colors are off and "compact" isn't explicitly false; 80 otherwise.
    * When `json` is enabled, colors are disabled, and `compact` is set to true, only applies to Map, Set and Error values, which are inspected; everything else is serialized as JSON.
    */
   breakLength?: number;
@@ -161,15 +164,6 @@ const DEFAULT_LOG_LEVELS: LogLevel[] = [
  * sharing the environment warn about it once.
  */
 let reportedInvalidEnvLogLevel: string | undefined;
-
-const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
-  year: 'numeric',
-  hour: 'numeric',
-  minute: 'numeric',
-  second: 'numeric',
-  day: '2-digit',
-  month: '2-digit',
-});
 
 /**
  * @publicApi
@@ -218,7 +212,7 @@ export class ConsoleLogger implements LoggerService {
         ? [undefined, options]
         : [contextOrOptions?.context, contextOrOptions];
 
-    opts = opts ?? {};
+    opts = { ...opts };
     opts.colors ??= opts.colors ?? (opts.json ? false : isColorAllowed());
     opts.prefix ??= 'Nest';
 
@@ -408,7 +402,7 @@ export class ConsoleLogger implements LoggerService {
   }
 
   protected getTimestamp(): string {
-    return dateTimeFormatter.format(Date.now());
+    return formatLogTimestamp();
   }
 
   protected printMessages(
@@ -541,11 +535,11 @@ export class ConsoleLogger implements LoggerService {
     }
 
     if (options.params) {
-      if (this.options.flattenParams) {
+      if (this.options.flattenParams && isPlainObject(options.params)) {
         // Framework fields win on key collisions: a param named "message" or
         // "level" must not clobber the actual log message or severity.
         for (const [key, value] of Object.entries(options.params)) {
-          if (!(key in logObject)) {
+          if (!Object.hasOwn(logObject, key)) {
             logObject[key] = value;
           }
         }
@@ -581,8 +575,9 @@ export class ConsoleLogger implements LoggerService {
 
   /**
    * Converts an error into a plain object: `name`, `message`, `stack`, own
-   * primitive properties (e.g. `code`), and, recursively, `cause` and the
-   * `errors` of an `AggregateError`, up to a fixed depth.
+   * primitive properties (e.g. `code`), and, recursively, `cause`, the
+   * `errors` of an `AggregateError` and the `error` and `suppressed` of a
+   * `SuppressedError`, up to a fixed depth.
    */
   protected serializeError(
     error: Error,
@@ -626,6 +621,17 @@ export class ConsoleLogger implements LoggerService {
     const errors = (error as Partial<AggregateError>).errors;
     if (Array.isArray(errors)) {
       serialized.errors = errors.map(serializeNested);
+    }
+    // A SuppressedError (thrown by "using" declarations) holds the error
+    // thrown while disposing and the one it suppressed. Detected by shape, as
+    // the class is not a global before Node.js 24.
+    if (Object.hasOwn(error, 'suppressed')) {
+      const { error: thrown, suppressed } = error as Error & {
+        error: unknown;
+        suppressed: unknown;
+      };
+      serialized.error = serializeNested(thrown);
+      serialized.suppressed = serializeNested(suppressed);
     }
     ancestors.delete(error);
 
@@ -759,7 +765,9 @@ export class ConsoleLogger implements LoggerService {
     }
 
     const inspectOptions: InspectOptions = {
-      depth: this.options.depth ?? DEFAULT_DEPTH,
+      // `null` means no limit, as in `util.inspect`.
+      depth:
+        this.options.depth === undefined ? DEFAULT_DEPTH : this.options.depth,
       sorted: this.options.sorted,
       showHidden: this.options.showHidden,
       compact: this.options.compact ?? (this.options.json ? true : false),
@@ -785,10 +793,39 @@ export class ConsoleLogger implements LoggerService {
    */
   protected stringifyJsonLogObject(logObject: Record<string, unknown>) {
     const replacer = this.stringifyReplacer.bind(this);
-    // Objects on the path from the root to the value being serialized.
+    // Objects on the path from the root to the value being serialized, and
+    // what `JSON.stringify` was given in place of each of them.
     const ancestors: unknown[] = [];
+    const holders: unknown[] = [];
     // Approximate length of the output so far (array indices aren't written).
     let length = 0;
+
+    // `JSON.stringify` calls the `toJSON()` of a value before the replacer,
+    // so past the limit the replacer could only drop its result: for a
+    // `Buffer`, an array of one number per byte, built again for every
+    // reference to it. Such values are handed over behind a `toJSON()` that
+    // checks the limit first, in a shallow copy of the object holding them.
+    const hasToJSON = (item: unknown) =>
+      isObject(item) && isFunction((item as { toJSON?: unknown }).toJSON);
+    const deferToJSON = (item: unknown) =>
+      hasToJSON(item)
+        ? {
+            toJSON: (key: string) =>
+              length > MAX_JSON_LENGTH
+                ? '[Truncated]'
+                : (item as { toJSON(key: string): unknown }).toJSON(key),
+          }
+        : item;
+    const toHolder = (value: object): object => {
+      if (Array.isArray(value)) {
+        return value.some(hasToJSON) ? value.map(deferToJSON) : value;
+      }
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record);
+      return keys.some(key => hasToJSON(record[key]))
+        ? Object.fromEntries(keys.map(key => [key, deferToJSON(record[key])]))
+        : value;
+    };
 
     try {
       return JSON.stringify(
@@ -796,6 +833,9 @@ export class ConsoleLogger implements LoggerService {
         function (this: unknown, key: string, value: unknown) {
           value = replacer(key, value);
           length +=
+            // The separator. It also makes every value count: an empty string
+            // in an array would otherwise add nothing.
+            1 +
             (Array.isArray(this) ? 0 : key.length) +
             (isString(value) || typeof value === 'number'
               ? String(value).length
@@ -813,17 +853,17 @@ export class ConsoleLogger implements LoggerService {
           }
           // `this` is the object holding `key`, so everything above it on the
           // stack belongs to an already-finished sibling branch.
-          while (
-            ancestors.length > 0 &&
-            ancestors[ancestors.length - 1] !== this
-          ) {
+          while (holders.length > 0 && holders[holders.length - 1] !== this) {
+            holders.pop();
             ancestors.pop();
           }
           if (ancestors.includes(value)) {
             return '[Circular]';
           }
+          const holder = toHolder(value);
           ancestors.push(value);
-          return value;
+          holders.push(holder);
+          return holder;
         },
       );
     } catch {

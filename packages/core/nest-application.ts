@@ -15,6 +15,7 @@ import {
 } from '@nestjs/common';
 import { iterate } from 'iterare';
 import { platform } from 'os';
+import { Server as TlsServer } from 'tls';
 import { AbstractHttpAdapter } from './adapters/index.js';
 import { ApplicationConfig } from './application-config.js';
 import { MESSAGES } from './constants.js';
@@ -175,6 +176,11 @@ export class NestApplication
     if (!this.socketModule) {
       return;
     }
+    // A gateway with its own port is listening as soon as it is registered,
+    // which is before the lifecycle hooks have run. Its clients are turned
+    // away until "init()" lets them in.
+    // Optional call, as an older "@nestjs/websockets" may not implement it
+    this.socketModule.rejectClients?.();
     await this.socketModule.register(
       this.container,
       this.config,
@@ -209,6 +215,7 @@ export class NestApplication
       await this.callInitHook();
       await this.registerRouterHooks();
       await this.callBootstrapHook();
+      this.socketModule?.acceptClients?.();
 
       this.isInitialized = true;
       this.logger.log(MESSAGES.APPLICATION_READY);
@@ -272,13 +279,12 @@ export class NestApplication
 
     const routesToSkip = new Set<ResolvedRoute>();
     if (conflictPolicy) {
-      const filteredPolicy = adapterIsOrderSensitive
-        ? conflictPolicy
-        : { duplicate: conflictPolicy.duplicate };
-
       const conflicts = RouteConflictDetector.detect(
         orderedRoutes,
         this.config.getVersioning(),
+        // Paths are compared as the router matches them: in any case on
+        // Express, unless it is configured otherwise
+        this.httpAdapter.getRouteMatchingOptions?.().caseSensitive ?? true,
       );
 
       // On adapters that reject duplicate registrations the policy
@@ -303,16 +309,29 @@ export class NestApplication
       // work correctly after specificity ordering. Genuine shadows — where the
       // winner was already first in declaration order and the sort did not help
       // — are kept and still apply the configured policy.
+      //
+      // Adapters that are not order-sensitive pick the most specific route,
+      // so a shadow is only real there between routes that differ by their
+      // parameter names alone ("/users/:id" and "/users/:username").
       const effectiveConflicts = shouldSortBySpecificity
         ? RouteConflictDetector.filterSortResolvedShadows(
             conflicts,
             resolvedRoutes,
           )
-        : conflicts;
+        : adapterIsOrderSensitive
+          ? conflicts
+          : conflicts.filter(
+              conflict =>
+                conflict.kind === 'duplicate' ||
+                RouteConflictDetector.pathsHaveSameShape(
+                  conflict.winner.path,
+                  conflict.shadowed.path,
+                ),
+            );
 
       RouteConflictDetector.handle(
         effectiveConflicts,
-        filteredPolicy,
+        conflictPolicy,
         this.logger,
       );
     }
@@ -605,15 +624,17 @@ export class NestApplication
   }
 
   /**
-   * Pre-load optional packages so that createNestApplication,
-   * createNestMicroservice and createHttpAdapter can stay synchronous.
+   * Pre-loads `@nestjs/microservices` so that `connectMicroservice()` can read
+   * it synchronously from the package cache.
+   *
+   * `@nestjs/platform-express` is deliberately not preloaded here: on this path
+   * the HTTP adapter has already been created (or passed in) by
+   * `NestFactory.create()` before this runs, and `TestingModule` preloads the
+   * package itself in `compile()`. Importing it here would load Express,
+   * body-parser and multer into every process that uses another adapter.
    */
   public async preloadLazyPackages(): Promise<void> {
-    // Best-effort: silently swallow if packages are not installed
-    await tryLoadPackage(
-      '@nestjs/platform-express',
-      () => import('@nestjs/platform-express'),
-    );
+    // Best-effort: silently swallow if the package is not installed
     await tryLoadPackage(
       '@nestjs/microservices',
       () => import('@nestjs/microservices'),
@@ -648,7 +669,10 @@ export class NestApplication
   }
 
   private getProtocol(): 'http' | 'https' {
-    return this.appOptions && this.appOptions.httpsOptions ? 'https' : 'http';
+    // Read from the server: `httpsOptions` is not the only way to serve HTTPS,
+    // the Fastify adapter takes its own `https` option and ignores this one.
+    // `https.Server` and `http2.Http2SecureServer` both extend `tls.Server`.
+    return this.httpServer instanceof TlsServer ? 'https' : 'http';
   }
 
   /**

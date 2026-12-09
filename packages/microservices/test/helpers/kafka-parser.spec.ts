@@ -179,6 +179,26 @@ describe('KafkaParser', () => {
       });
     });
 
+    it('should decode each value of a repeated header', () => {
+      expect(
+        kafkaParser.parse({
+          headers: {
+            text: [Buffer.from('a'), Buffer.from('b,c')],
+            json: [Buffer.from('{"prop":"value"}'), Buffer.from('[1,2]')],
+            binary: [Buffer.from([0, 1]), Buffer.from('text')],
+          },
+          value: null,
+        }),
+      ).toEqual({
+        headers: {
+          text: ['a', 'b,c'],
+          json: [{ prop: 'value' }, [1, 2]],
+          binary: [Buffer.from([0, 1]), 'text'],
+        },
+        value: null,
+      });
+    });
+
     describe('when the message exceeds "maxMessageSize"', () => {
       beforeEach(() => {
         kafkaParser = new KafkaParser({ maxMessageSize: 16 });
@@ -238,5 +258,16 @@ describe('KafkaParser', () => {
         MaxPacketLengthExceededException,
       );
     });
+
+    it.each([NaN, Number(undefined), '16mb' as unknown as number])(
+      'should limit the message size to 16 MiB when "maxMessageSize" is %s',
+      maxMessageSize => {
+        kafkaParser = new KafkaParser({ maxMessageSize });
+        const value = { length: 16 * 1024 * 1024 + 1 };
+        expect(() => kafkaParser.parse({ value })).toThrow(
+          MaxPacketLengthExceededException,
+        );
+      },
+    );
   });
 });

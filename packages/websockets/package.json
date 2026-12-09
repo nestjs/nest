@@ -1,7 +1,17 @@
 {
   "name": "@nestjs/websockets",
-  "version": "12.2.0",
-  "description": "Nest - modern, fast, powerful node.js web framework (@websockets)",
+  "version": "12.6.3",
+  "description": "WebSockets for NestJS: gateways with message handlers, guards, pipes and interceptors, on Socket.IO or ws.",
+  "keywords": [
+    "nestjs",
+    "nest",
+    "websockets",
+    "websocket",
+    "gateway",
+    "realtime",
+    "socket.io",
+    "ws"
+  ],
   "author": "Kamil Mysliwiec",
   "license": "MIT",
   "type": "module",
@@ -24,11 +34,11 @@
   "dependencies": {
     "iterare": "1.2.1",
     "object-hash": "3.0.0",
-    "tslib": "2.8.1"
+    "tslib": "2.9.1"
   },
   "devDependencies": {
-    "@nestjs/common": "12.2.0",
-    "@nestjs/core": "12.2.0"
+    "@nestjs/common": "12.6.3",
+    "@nestjs/core": "12.6.3"
   },
   "peerDependencies": {
     "@nestjs/common": "^12.0.0",

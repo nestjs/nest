@@ -5,11 +5,15 @@ import {
   VersioningType,
 } from '@nestjs/common';
 import { iterate } from 'iterare';
-import { pathToRegexp } from 'path-to-regexp';
+import { type Token, parse, pathToRegexp } from 'path-to-regexp';
 import { uid } from 'uid';
 import { ExcludeRouteMetadata } from '../router/interfaces/exclude-route-metadata.interface.js';
 import { LegacyRouteConverter } from '../router/legacy-route-converter.js';
-import { isRouteExcluded } from '../router/utils/index.js';
+import {
+  isRequestMethodAll,
+  matchesExcludedPath,
+  toExcludedPathMatcher,
+} from '../router/utils/index.js';
 import type { HttpServer, Type } from '@nestjs/common';
 import {
   type RouteInfo,
@@ -35,20 +39,18 @@ export const mapToExcludeRoute = (
     const path = LegacyRouteConverter.tryConvert(originalPath);
 
     try {
-      const pathRegex = compileExcludedPath(path, matchingOptions);
-      if (isString(route)) {
-        return {
-          path,
-          requestMethod: RequestMethod.ALL,
-          pathRegex,
-        };
-      }
       const excludedRoute: ExcludeRouteMetadata = {
         path,
-        requestMethod: route.method,
-        pathRegex,
+        requestMethod: isString(route) ? RequestMethod.ALL : route.method,
+        ...compileExcludedPath(path, matchingOptions),
       };
-      if (route.version) {
+      if (matchingOptions && servesTrailingSlashByAnyRoute(matchingOptions)) {
+        excludedRoute.exactPathRegex = compileExcludedPath(path, {
+          ...matchingOptions,
+          ignoreTrailingSlash: false,
+        }).pathRegex;
+      }
+      if (!isString(route) && route.version) {
         excludedRoute.version = route.version;
       }
       return excludedRoute;
@@ -64,23 +66,127 @@ export const mapToExcludeRoute = (
 function compileExcludedPath(
   path: string,
   matchingOptions?: RouteMatchingOptions,
-): RegExp {
-  if (!matchingOptions) {
-    return pathToRegexp(addLeadingSlash(path)).regexp;
-  }
+): Pick<ExcludeRouteMetadata, 'pathRegex' | 'paramLimit'> {
   // Routes are registered without a trailing slash, so "users/login/" must
   // match the requests the router serves with the "users/login" route
-  const routePath = path.length > 1 ? path.replace(/\/+$/, '') : path;
-  return pathToRegexp(addLeadingSlash(routePath) || '/', {
-    sensitive: matchingOptions.caseSensitive,
-    trailing: matchingOptions.ignoreTrailingSlash,
-  }).regexp;
+  const routePath =
+    addLeadingSlash(path.length > 1 ? path.replace(/\/+$/, '') : path) || '/';
+  if (!matchingOptions) {
+    return { pathRegex: pathToRegexp(routePath).regexp };
+  }
+  // A case-insensitive router that still compares the text after a
+  // parameter as written serves "/reports/7.PNG" with another route than
+  // "reports/:id.png", so such a path only matches as it is written
+  const sensitive =
+    matchingOptions.caseSensitive ||
+    (!!matchingOptions.caseSensitiveParamSuffix &&
+      hasCasedTextAfterParam(parse(routePath).tokens));
+  return toExcludedPathMatcher(
+    pathToRegexp(routePath, {
+      sensitive,
+      trailing: matchingOptions.ignoreTrailingSlash,
+    }),
+    matchingOptions.maxParamLength,
+  );
+}
+
+/**
+ * Tells whether a parameter (or wildcard) of the path is followed by letters
+ * in its segment, such as ".png" in ":id.png" or "-details" in ":id-details".
+ */
+function hasCasedTextAfterParam(tokens: Token[]): boolean {
+  let isAfterParam = false;
+  const hasCasedText = (token: Token): boolean => {
+    if (token.type === 'group') {
+      // The group is optional, so what follows it may also follow what
+      // precedes it
+      const wasAfterParam = isAfterParam;
+      const isCased = token.tokens.some(hasCasedText);
+      isAfterParam ||= wasAfterParam;
+      return isCased;
+    }
+    if (token.type !== 'text') {
+      isAfterParam = true;
+      return false;
+    }
+    const [text, ...nextSegments] = token.value.split('/');
+    const isCased = isAfterParam && text.toLowerCase() !== text.toUpperCase();
+    if (nextSegments.length > 0) {
+      isAfterParam = false;
+    }
+    return isCased;
+  };
+  return tokens.some(hasCasedText);
 }
 
 const EXACT_ROUTE_MATCHING: RouteMatchingOptions = {
   caseSensitive: true,
   ignoreTrailingSlash: false,
 };
+
+/**
+ * Tells whether the router serves a path ending with "/" with the first
+ * route that matches it, which may be another route than the one of the path
+ * without the slash: "/x/" by "x/{*path}" rather than by "x" (Express, the
+ * node adapter). A router that removes the slash before it looks for a route
+ * (Fastify) always serves "/x/" with the "x" route.
+ */
+function servesTrailingSlashByAnyRoute(
+  matchingOptions: RouteMatchingOptions,
+): boolean {
+  return (
+    matchingOptions.ignoreTrailingSlash && !matchingOptions.removesTrailingSlash
+  );
+}
+
+/**
+ * Compiles the routes the application serves (see
+ * `MiddlewareBuilder.getServedRoutes()`) that may serve a path ending with
+ * "/" in place of the route of the path without it: those with a parameter
+ * or a wildcard ("x/{*path}", "x/{:id}"). A route without them serves "/x/"
+ * only along with "/x".
+ */
+function mapToServedRoutes(
+  routes: RouteInfo[],
+  matchingOptions: RouteMatchingOptions,
+): ExcludeRouteMetadata[] {
+  return routes
+    .filter(route => !isStaticPath(route.path))
+    .flatMap(route => {
+      const path = LegacyRouteConverter.tryConvert(route.path, { logs: false });
+      try {
+        // Without the parameter limit: a route that may serve the path
+        // makes its exclusion match less
+        const { pathRegex } = compileExcludedPath(path, {
+          ...matchingOptions,
+          maxParamLength: undefined,
+        });
+        return [{ path, requestMethod: route.method, pathRegex }];
+      } catch {
+        // A path that the router reads in another way (Fastify syntax)
+        return [];
+      }
+    });
+}
+
+/**
+ * Removes the trailing slashes of a request path in linear time: the
+ * `/\/+$/` regex is retried from every slash of the path, which takes
+ * quadratic time on a long run of slashes that does not end it.
+ */
+export function stripEndSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path.charCodeAt(end - 1) === 47 /* / */) {
+    end--;
+  }
+  return path.slice(0, end);
+}
+
+/**
+ * A line terminator (LF, CR, U+2028 or U+2029) in a request path, as it is
+ * or percent-encoded.
+ */
+export const LINE_TERMINATOR = /[\n\r\u2028\u2029]|%0[ad]|%e2%80%a[89]/i;
 
 /**
  * Characters with a meaning in a route path (parameters, wildcards, groups),
@@ -100,6 +206,7 @@ export const filterMiddleware = <T extends Function | Type<any> = any>(
   routes: RouteInfo[],
   httpAdapter: HttpServer,
   versioningOptions?: VersioningOptions,
+  getServedRoutes?: () => RouteInfo[],
 ) => {
   // Excluded routes must match exactly the requests the router serves with
   // them, as the middleware is skipped for every request they match. When
@@ -109,6 +216,17 @@ export const filterMiddleware = <T extends Function | Type<any> = any>(
   const matchingOptions =
     httpAdapter.getRouteMatchingOptions?.() ?? EXACT_ROUTE_MATCHING;
   const excludedRoutes = mapToExcludeRoute(routes, matchingOptions);
+  let servedRoutes: ExcludeRouteMetadata[] | undefined;
+  const getCompiledServedRoutes =
+    getServedRoutes &&
+    excludedRoutes.length > 0 &&
+    servesTrailingSlashByAnyRoute(matchingOptions)
+      ? () =>
+          (servedRoutes ??= mapToServedRoutes(
+            getServedRoutes(),
+            matchingOptions,
+          ))
+      : undefined;
   return iterate([])
     .concat(middleware)
     .filter(isFunction)
@@ -117,8 +235,9 @@ export const filterMiddleware = <T extends Function | Type<any> = any>(
         item,
         excludedRoutes,
         httpAdapter,
-        matchingOptions.ignoreTrailingSlash,
+        matchingOptions,
         versioningOptions,
+        getCompiledServedRoutes,
       ),
     )
     .toArray();
@@ -128,8 +247,9 @@ export const mapToClass = <T extends Function | Type<any>>(
   middleware: T,
   excludedRoutes: ExcludeRouteMetadata[],
   httpAdapter: HttpServer,
-  ignoreTrailingSlash = false,
+  matchingOptions: RouteMatchingOptions | boolean = false,
   versioningOptions?: VersioningOptions,
+  getServedRoutes?: () => ExcludeRouteMetadata[],
 ) => {
   if (isMiddlewareClass(middleware)) {
     if (excludedRoutes.length <= 0) {
@@ -142,8 +262,9 @@ export const mapToClass = <T extends Function | Type<any>>(
           req,
           excludedRoutes,
           httpAdapter,
-          ignoreTrailingSlash,
+          matchingOptions,
           versioningOptions,
+          getServedRoutes,
         );
         if (isExcluded) {
           return next();
@@ -151,6 +272,9 @@ export const mapToClass = <T extends Function | Type<any>>(
         return super.use(...params);
       }
     };
+    // The metadata bound to the "use" method (e.g. its exception filters) is
+    // read from the method of the instance, which is now the override
+    copyMetadata(middleware.prototype.use, MiddlewareHost.prototype.use);
     return assignToken(MiddlewareHost, middleware.name);
   }
   return assignToken(
@@ -161,8 +285,9 @@ export const mapToClass = <T extends Function | Type<any>>(
           req,
           excludedRoutes,
           httpAdapter,
-          ignoreTrailingSlash,
+          matchingOptions,
           versioningOptions,
+          getServedRoutes,
         );
         if (isExcluded) {
           return next();
@@ -172,6 +297,15 @@ export const mapToClass = <T extends Function | Type<any>>(
     },
   );
 };
+
+function copyMetadata(source: unknown, target: object) {
+  if (!isFunction(source)) {
+    return;
+  }
+  for (const key of Reflect.getMetadataKeys(source)) {
+    Reflect.defineMetadata(key, Reflect.getMetadata(key, source), target);
+  }
+}
 
 export function isMiddlewareClass(middleware: any): middleware is Type<any> {
   const middlewareStr = middleware.toString();
@@ -191,16 +325,29 @@ export function assignToken(metatype: Type<any>, token = uid(21)): Type<any> {
   return metatype;
 }
 
+/**
+ * Tells whether the request is served by one of the excluded routes, so that
+ * the middleware is skipped for it. `matchingOptions` tell how the router
+ * matches paths (`true` and `false` stand for `ignoreTrailingSlash`), and
+ * `getServedRoutes` returns the routes of the application that may serve a
+ * path ending with "/" on a router that serves it with the first route that
+ * matches it.
+ */
 export function isMiddlewareRouteExcluded(
   req: Record<string, any>,
   excludedRoutes: ExcludeRouteMetadata[],
   httpAdapter: HttpServer,
-  ignoreTrailingSlash = false,
+  matchingOptions: RouteMatchingOptions | boolean = false,
   versioningOptions?: VersioningOptions,
+  getServedRoutes?: () => ExcludeRouteMetadata[],
 ): boolean {
   if (excludedRoutes.length <= 0) {
     return false;
   }
+  const { ignoreTrailingSlash, removesTrailingSlash, useSemicolonDelimiter } =
+    typeof matchingOptions === 'boolean'
+      ? { ignoreTrailingSlash: matchingOptions }
+      : matchingOptions;
   const reqMethod = httpAdapter.getRequestMethod!(req);
   const originalUrl = httpAdapter.getRequestUrl!(req);
   // Such request targets are routed by another path than the one matched
@@ -211,17 +358,37 @@ export function isMiddlewareRouteExcluded(
   if (!originalUrl?.startsWith('/') || originalUrl.includes('#')) {
     return false;
   }
-  const queryParamsIndex = originalUrl.indexOf('?');
+  // A router that ends the path at ";" as it does at "?" serves
+  // "/users/42;/avatar" with "users/:id", so that request must not match an
+  // exclusion of "users/:id/avatar"
+  const queryParamsIndex = useSemicolonDelimiter
+    ? originalUrl.search(/[?;]/)
+    : originalUrl.indexOf('?');
   const pathname =
     queryParamsIndex >= 0
       ? originalUrl.slice(0, queryParamsIndex)
       : originalUrl;
+  // A parameter matches a line terminator here, while find-my-way (Fastify,
+  // the node adapter) matches a parameter next to text in its segment
+  // ("reports/:id.pdf") with a RegExp whose "." matches none, and serves
+  // "/reports/1%0A.pdf" with another route. No route path holds one, so the
+  // middleware runs for such a path
+  if (LINE_TERMINATOR.test(pathname)) {
+    return false;
+  }
 
   // HEAD requests are served by GET handlers, so a GET exclusion covers them too
-  const isRequestForRoute = (route: ExcludeRouteMetadata, path: string) =>
-    isRouteExcluded([route], path, RequestMethod[reqMethod]) ||
-    (reqMethod === RequestMethod[RequestMethod.HEAD] &&
-      isRouteExcluded([route], path, RequestMethod.GET));
+  const requestMethod = RequestMethod[reqMethod as keyof typeof RequestMethod];
+  const isHeadRequest = requestMethod === RequestMethod.HEAD;
+  const isRequestForRoute = (
+    route: ExcludeRouteMetadata,
+    path: string,
+    pathRegex = route.pathRegex,
+  ) =>
+    (isRequestMethodAll(route.requestMethod) ||
+      route.requestMethod === requestMethod ||
+      (isHeadRequest && route.requestMethod === RequestMethod.GET)) &&
+    matchesExcludedPath(route, path, pathRegex);
   const isVersionRequested = createRequestedVersionMatcher(
     req,
     versioningOptions,
@@ -235,7 +402,31 @@ export function isMiddlewareRouteExcluded(
   // which an exclusion that matches "/x/" may not cover (e.g. "x/{*path}"),
   // so the request is excluded only if its path without the slash is too
   if (ignoreTrailingSlash && pathname.length > 1 && pathname.endsWith('/')) {
-    return isExcluded(pathname) && isExcluded(pathname.replace(/\/+$/, ''));
+    const pathWithoutSlash = stripEndSlashes(pathname);
+    if (!isExcluded(pathname) || !isExcluded(pathWithoutSlash)) {
+      return false;
+    }
+    // Express and the node adapter serve "/x/" with the first route that
+    // matches it, which may be one that matches "/x/" itself ("x/{*path}",
+    // "x/{:id}") rather than the "/x" route. When the application has such
+    // a route, "/x/" is excluded only if an exclusion matches it without the
+    // optional trailing slash too, as it then covers that route
+    const isServedByAnotherRoute =
+      !removesTrailingSlash &&
+      getServedRoutes?.().some(
+        route =>
+          isRequestForRoute(route, pathname) &&
+          !isRequestForRoute(route, pathWithoutSlash),
+      );
+    if (!isServedByAnotherRoute) {
+      return true;
+    }
+    return excludedRoutes.some(
+      route =>
+        !!route.exactPathRegex &&
+        isRequestForRoute(route, pathname, route.exactPathRegex) &&
+        isVersionRequested(route),
+    );
   }
   return isExcluded(pathname);
 }

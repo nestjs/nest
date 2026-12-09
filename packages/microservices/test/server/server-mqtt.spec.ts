@@ -72,6 +72,31 @@ describe('ServerMqtt', () => {
 
       expect(handleErrorSpy).toHaveBeenCalledWith(error);
     });
+    it('should close the created client and skip startup when closed before createMqttClient resolves', async () => {
+      let resolveClient!: (value: any) => void;
+      const pendingClient = {
+        endAsync: vi.fn().mockResolvedValue(undefined),
+        on: vi.fn(),
+        once: vi.fn(),
+      };
+      vi.spyOn(server, 'createMqttClient').mockImplementation(
+        () =>
+          new Promise(resolve => {
+            resolveClient = resolve;
+          }),
+      );
+      const startSpy = vi.spyOn(server, 'start').mockImplementation(() => {});
+
+      const listenPromise = server.listen(callbackSpy);
+      await server.close();
+      resolveClient(pendingClient);
+      await listenPromise;
+
+      expect(pendingClient.endAsync).toHaveBeenCalledOnce();
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(untypedServer.mqttClient).toBeNull();
+      expect(callbackSpy).toHaveBeenCalledWith(expect.any(Error));
+    });
     it('should bind the callback with "once"', async () => {
       await server.listen(callbackSpy);
 
@@ -92,14 +117,14 @@ describe('ServerMqtt', () => {
     });
     describe('when "maxConnectionAttempts" is configured', () => {
       let emitter: any;
-      let endSpy: ReturnType<typeof vi.fn>;
+      let endAsyncSpy: ReturnType<typeof vi.fn>;
       let serverWithOptions: ServerMqtt;
       let callbackSpy: ReturnType<typeof vi.fn>;
 
       beforeEach(() => {
         emitter = new EventEmitter();
-        endSpy = vi.fn();
-        emitter.end = endSpy;
+        endAsyncSpy = vi.fn().mockResolvedValue(undefined);
+        emitter.endAsync = endAsyncSpy;
         serverWithOptions = new ServerMqtt({
           maxConnectionAttempts: 2,
         } as any);
@@ -114,7 +139,7 @@ describe('ServerMqtt', () => {
         emitter.emit('error', new Error('first failure'));
 
         expect(callbackSpy).not.toHaveBeenCalled();
-        expect(endSpy).not.toHaveBeenCalled();
+        expect(endAsyncSpy).not.toHaveBeenCalled();
       });
 
       it('should close the client and report the failure once the limit is reached', async () => {
@@ -124,7 +149,7 @@ describe('ServerMqtt', () => {
         emitter.emit('error', new Error('first failure'));
         emitter.emit('error', error);
 
-        expect(endSpy).toHaveBeenCalledOnce();
+        expect(endAsyncSpy).toHaveBeenCalledOnce();
         expect(callbackSpy).toHaveBeenCalledExactlyOnceWith(error);
       });
 
@@ -144,16 +169,16 @@ describe('ServerMqtt', () => {
         emitter.emit('error', new Error('second runtime failure'));
         emitter.emit('error', new Error('third runtime failure'));
 
-        expect(endSpy).not.toHaveBeenCalled();
+        expect(endAsyncSpy).not.toHaveBeenCalled();
       });
 
       it('should apply the limit again when the server is restarted', async () => {
         await serverWithOptions.listen(callbackSpy);
         emitter.emit('connect');
-        serverWithOptions.close();
+        await serverWithOptions.close();
 
         const restartEmitter: any = new EventEmitter();
-        restartEmitter.end = vi.fn();
+        restartEmitter.endAsync = vi.fn();
         vi.spyOn(serverWithOptions, 'createMqttClient').mockImplementation(
           () => restartEmitter,
         );
@@ -163,7 +188,7 @@ describe('ServerMqtt', () => {
         restartEmitter.emit('error', new Error('first failure'));
         restartEmitter.emit('error', new Error('second failure'));
 
-        expect(restartEmitter.end).toHaveBeenCalledOnce();
+        expect(restartEmitter.endAsync).toHaveBeenCalledOnce();
         expect(restartCallbackSpy).toHaveBeenCalledOnce();
       });
 
@@ -177,7 +202,7 @@ describe('ServerMqtt', () => {
         emitter.emit('error', new Error('failure'));
 
         expect(callbackSpy).not.toHaveBeenCalled();
-        expect(endSpy).not.toHaveBeenCalled();
+        expect(endAsyncSpy).not.toHaveBeenCalled();
       });
     });
     describe('when "start" throws an exception', () => {
@@ -193,13 +218,272 @@ describe('ServerMqtt', () => {
     });
   });
   describe('close', () => {
-    const mqttClient = { end: vi.fn() };
+    let endAsync: ReturnType<typeof vi.fn>;
+    let mqttClient: { endAsync: ReturnType<typeof vi.fn>; connected: boolean };
+
     beforeEach(() => {
+      endAsync = vi.fn().mockResolvedValue(undefined);
+      mqttClient = { endAsync, connected: true };
       untypedServer.mqttClient = mqttClient;
     });
-    it('should end mqttClient', () => {
-      server.close();
-      expect(mqttClient.end).toHaveBeenCalled();
+
+    it('should end mqttClient', async () => {
+      await server.close();
+      expect(endAsync).toHaveBeenCalledExactlyOnceWith(false);
+    });
+
+    it('should not wait for the broker to acknowledge packets while disconnected', async () => {
+      mqttClient.connected = false;
+
+      await server.close();
+
+      expect(endAsync).toHaveBeenCalledExactlyOnceWith(true);
+    });
+
+    it('should settle with a reply in flight when the broker is gone', async () => {
+      const { connect } = await import('mqtt');
+      // Nothing listens there, so the client keeps reconnecting
+      const client = connect('mqtt://127.0.0.1:1', { reconnectPeriod: 50 });
+      client.on('error', () => {});
+      // Kept for the next connection, and acknowledged by none
+      client.publish('reply', 'x', { qos: 1 });
+      untypedServer.mqttClient = client;
+
+      const settled = await Promise.race([
+        server.close().then(() => true),
+        new Promise(resolve => setTimeout(() => resolve(false), 1000)),
+      ]);
+      if (!settled) {
+        client.end(true);
+      }
+
+      expect(settled).toBe(true);
+    });
+
+    it('should settle only once the connection is closed', async () => {
+      let endConnection!: () => void;
+      endAsync.mockReturnValue(
+        new Promise<void>(resolve => (endConnection = resolve)),
+      );
+
+      let closed = false;
+      const closing = server.close().then(() => {
+        closed = true;
+      });
+
+      await Promise.resolve();
+      // mqtt ends the connection on a later tick: a close() that does not wait
+      // for it resolves here, with the connection still open
+      expect(closed).toBe(false);
+
+      endConnection();
+      await closing;
+      expect(closed).toBe(true);
+    });
+
+    it('should reset the state so a listener waits for the next listen', async () => {
+      const callback = vi.fn();
+
+      await server.close();
+      server.on('message', callback);
+
+      expect(untypedServer.mqttClient).toBeNull();
+      expect(untypedServer.pendingEventListeners).toEqual([
+        { event: 'message', callback },
+      ]);
+    });
+
+    it('should reset the state when ending the connection fails', async () => {
+      const callback = vi.fn();
+      endAsync.mockRejectedValue(new Error('end failed'));
+      untypedServer.pendingEventListeners = [{ event: 'message', callback }];
+
+      await expect(server.close()).rejects.toThrow('end failed');
+
+      expect(untypedServer.mqttClient).toBeNull();
+      expect(untypedServer.pendingEventListeners).toEqual([]);
+    });
+
+    it('should not unsubscribe nor wait without "gracefulShutdown"', async () => {
+      const unsubscribeAsync = vi.fn();
+      Object.assign(mqttClient, { connected: true, unsubscribeAsync });
+      untypedServer.messageHandlers = objectToMap({ test: vi.fn() });
+      const waitSpy = vi.spyOn(untypedServer, 'waitForHandlersInFlight');
+
+      await server.close();
+
+      expect(unsubscribeAsync).not.toHaveBeenCalled();
+      expect(waitSpy).not.toHaveBeenCalled();
+    });
+
+    describe('with "gracefulShutdown"', () => {
+      function createGracefulServer(
+        options: Record<string, unknown> = {},
+        ServerClass: typeof ServerMqtt = ServerMqtt,
+      ) {
+        const gracefulServer = new ServerClass({
+          gracefulShutdown: true,
+          ...options,
+        });
+        const client = {
+          connected: true,
+          options: { resubscribe: true },
+          on: vi.fn(),
+          subscribe: vi.fn(),
+          unsubscribeAsync: vi.fn().mockResolvedValue(undefined),
+          endAsync: vi.fn().mockResolvedValue(undefined),
+        };
+        Object.assign(gracefulServer, {
+          mqttClient: client,
+          messageHandlers: objectToMap({
+            'orders/create': vi.fn(),
+            'orders/created': Object.assign(vi.fn(), { isEventHandler: true }),
+            '$share/workers/jobs/+': Object.assign(vi.fn(), {
+              isEventHandler: true,
+            }),
+          }),
+        });
+        const waitSpy = vi
+          .spyOn(gracefulServer as any, 'waitForHandlersInFlight')
+          .mockResolvedValue(undefined);
+        return { gracefulServer, client, waitSpy };
+      }
+
+      it('should stop receiving messages, wait for the handlers in flight, then end the connection', async () => {
+        const { gracefulServer, client, waitSpy } = createGracefulServer();
+
+        await gracefulServer.close();
+
+        const [unsubscribed] = client.unsubscribeAsync.mock.invocationCallOrder;
+        const [waited] = waitSpy.mock.invocationCallOrder;
+        const [ended] = client.endAsync.mock.invocationCallOrder;
+        expect(unsubscribed).toBeLessThan(waited);
+        expect(waited).toBeLessThan(ended);
+      });
+
+      it('should unsubscribe from every topic it subscribed to', async () => {
+        class PrefixedServerMqtt extends ServerMqtt {
+          public getRequestPattern(pattern: string) {
+            return `requests/${pattern}`;
+          }
+        }
+        const { gracefulServer, client } = createGracefulServer(
+          {},
+          PrefixedServerMqtt,
+        );
+        gracefulServer.bindEvents(client);
+        const subscribed = client.subscribe.mock.calls.map(([topic]) => topic);
+
+        await gracefulServer.close();
+
+        expect(subscribed).toEqual([
+          'requests/orders/create',
+          'orders/created',
+          '$share/workers/jobs/+',
+        ]);
+        expect(client.unsubscribeAsync).toHaveBeenCalledExactlyOnceWith(
+          subscribed,
+        );
+      });
+
+      it('should keep the connection open while handlers are in flight', async () => {
+        const { gracefulServer, client, waitSpy } = createGracefulServer();
+        let finish!: () => void;
+        waitSpy.mockReturnValue(new Promise<void>(res => (finish = res)));
+
+        const closing = gracefulServer.close();
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(client.endAsync).not.toHaveBeenCalled();
+
+        finish();
+        await closing;
+
+        expect(client.endAsync).toHaveBeenCalledOnce();
+      });
+
+      it('should reset the state before it waits, so a listener waits for the next listen', async () => {
+        const { gracefulServer, waitSpy } = createGracefulServer();
+        let finish!: () => void;
+        waitSpy.mockReturnValue(new Promise<void>(res => (finish = res)));
+        const callback = vi.fn();
+
+        const closing = gracefulServer.close();
+        gracefulServer.on('message', callback);
+
+        expect((gracefulServer as any).mqttClient).toBeNull();
+        expect((gracefulServer as any).pendingEventListeners).toEqual([
+          { event: 'message', callback },
+        ]);
+
+        finish();
+        await closing;
+      });
+
+      it('should wait for "gracePeriod" at most', async () => {
+        const { gracefulServer, waitSpy } = createGracefulServer({
+          gracePeriod: 500,
+        });
+
+        await gracefulServer.close();
+
+        expect(waitSpy).toHaveBeenCalledExactlyOnceWith(500);
+      });
+
+      it('should still end the connection when it is lost before the broker answers', async () => {
+        const { gracefulServer, client, waitSpy } = createGracefulServer();
+        client.unsubscribeAsync.mockRejectedValue(
+          new Error('Connection closed'),
+        );
+
+        await expect(gracefulServer.close()).resolves.toBeUndefined();
+
+        expect(waitSpy).toHaveBeenCalledOnce();
+        expect(client.endAsync).toHaveBeenCalledOnce();
+      });
+
+      it('should not unsubscribe while disconnected, as mqtt would hold the packet and never end', async () => {
+        const { gracefulServer, client, waitSpy } = createGracefulServer();
+        client.connected = false;
+
+        await gracefulServer.close();
+
+        expect(client.unsubscribeAsync).not.toHaveBeenCalled();
+        expect(waitSpy).toHaveBeenCalledOnce();
+        expect(client.endAsync).toHaveBeenCalledOnce();
+      });
+
+      it('should keep mqtt from resubscribing on a reconnect when closed while disconnected', async () => {
+        const { gracefulServer, client } = createGracefulServer();
+        client.connected = false;
+
+        await gracefulServer.close();
+
+        expect(client.options.resubscribe).toBe(false);
+        expect(client.unsubscribeAsync).not.toHaveBeenCalled();
+      });
+
+      it('should not unsubscribe when there is no handler', async () => {
+        const { gracefulServer, client } = createGracefulServer();
+        Object.assign(gracefulServer, { messageHandlers: new Map() });
+
+        await gracefulServer.close();
+
+        expect(client.unsubscribeAsync).not.toHaveBeenCalled();
+        expect(client.endAsync).toHaveBeenCalledOnce();
+      });
+
+      it('should close a server that never listened', async () => {
+        const neverListened = new ServerMqtt({ gracefulShutdown: true });
+        const waitSpy = vi.spyOn(
+          neverListened as any,
+          'waitForHandlersInFlight',
+        );
+
+        await expect(neverListened.close()).resolves.toBeUndefined();
+
+        expect(waitSpy).not.toHaveBeenCalled();
+      });
     });
   });
   describe('createMqttClient', () => {
@@ -434,6 +718,20 @@ describe('ServerMqtt', () => {
       expect(context.getTopic()).toBe('sport/');
       expect(context.getPacket()).toBe(originalPacket);
     });
+    it('should expose the MQTT 5 user properties as packet metadata on the context', async () => {
+      const handler = vi.fn().mockResolvedValue(undefined);
+      server.addHandler(channel, handler, true);
+
+      await server.handleMessage(
+        channel,
+        Buffer.from(JSON.stringify({ pattern: channel, data })),
+        null,
+        { properties: { userProperties: { 'x-request-id': 'trace-1' } } },
+      );
+
+      const context = handler.mock.calls[0][1] as MqttContext;
+      expect(context.getMetadata()).toEqual({ 'x-request-id': 'trace-1' });
+    });
     it('should dispatch system topics to the explicit system event handler', async () => {
       const wildcardHandler = vi.fn().mockResolvedValue(undefined);
       const systemHandler = vi.fn().mockResolvedValue(undefined);
@@ -525,6 +823,113 @@ describe('ServerMqtt', () => {
       expect(handler).not.toHaveBeenCalled();
       expect(getPublisherSpy).not.toHaveBeenCalled();
       expect(error).toBeInstanceOf(InvalidPacketIdException);
+    });
+    describe('and the server receives its own reply', () => {
+      // The broker hands the server the reply it published whenever one of its
+      // filters (here "orders/#") also matches the reply topic
+      const replyTopic = 'orders/1/reply';
+      const reply = Buffer.from(
+        JSON.stringify({ id, response: data, isDisposed: true }),
+      );
+
+      it.each([
+        ['a message handler', false],
+        ['an event handler', true],
+      ])('should not dispatch it to %s of "orders/#"', async (_, isEvent) => {
+        const handler = vi.fn().mockResolvedValue(data);
+        server.addHandler('orders/#', handler, isEvent);
+
+        await server.handleMessage(replyTopic, reply, null);
+
+        expect(handler).not.toHaveBeenCalled();
+        expect(getPublisherSpy).not.toHaveBeenCalled();
+      });
+      it('should not dispatch it to a shared "orders/#" subscription', async () => {
+        const handler = vi.fn().mockResolvedValue(data);
+        server.addHandler('$share/group/orders/#', handler, false);
+
+        await server.handleMessage(replyTopic, reply, null);
+
+        expect(handler).not.toHaveBeenCalled();
+      });
+      it('should still dispatch a request to "orders/#"', async () => {
+        const handler = vi.fn().mockResolvedValue(data);
+        server.addHandler('orders/#', handler, false);
+
+        await server.handleMessage(
+          'orders/1',
+          Buffer.from(JSON.stringify({ id, pattern: 'orders/1', data })),
+          null,
+        );
+
+        expect(handler).toHaveBeenCalledExactlyOnceWith(
+          data,
+          expect.any(MqttContext),
+        );
+      });
+      it('should still dispatch a request published to a reply topic', async () => {
+        const handler = vi.fn().mockResolvedValue(data);
+        server.addHandler('orders/#', handler, false);
+
+        await server.handleMessage(
+          replyTopic,
+          Buffer.from(JSON.stringify({ id, pattern: replyTopic, data })),
+          null,
+        );
+
+        expect(handler).toHaveBeenCalledTimes(1);
+      });
+      it.each(['orders/+/reply', 'orders/1/reply', '+/+/reply'])(
+        'should dispatch it to a handler on the reply filter "%s"',
+        async filter => {
+          const handler = vi.fn().mockResolvedValue(undefined);
+          server.addHandler(filter, handler, true);
+
+          await server.handleMessage(replyTopic, reply, null);
+
+          expect(handler).toHaveBeenCalledTimes(1);
+        },
+      );
+      it('should dispatch it to a shared subscription on a reply filter', async () => {
+        const handler = vi.fn().mockResolvedValue(undefined);
+        server.addHandler('$share/group/orders/+/reply', handler, true);
+
+        await server.handleMessage(replyTopic, reply, null);
+
+        expect(handler).toHaveBeenCalledTimes(1);
+      });
+      it('should not dispatch it to "users/#" because "orders/+/reply" has a handler', async () => {
+        const users = vi.fn();
+        server.addHandler('users/#', users, false);
+        server.addHandler('orders/+/reply', vi.fn(), true);
+
+        await server.handleMessage('users/1/reply', reply, null);
+
+        expect(users).not.toHaveBeenCalled();
+      });
+      it('should dispatch an event without an id published to a reply topic', async () => {
+        const handler = vi.fn().mockResolvedValue(undefined);
+        server.addHandler('orders/#', handler, true);
+
+        await server.handleMessage(
+          replyTopic,
+          Buffer.from(JSON.stringify({ data })),
+          null,
+        );
+
+        expect(handler).toHaveBeenCalledTimes(1);
+      });
+      it('should not dispatch it to "orders/+" nor to the exact topic of the request', async () => {
+        const plus = vi.fn();
+        const exact = vi.fn();
+        server.addHandler('orders/+', plus, false);
+        server.addHandler('orders/1', exact, false);
+
+        await server.handleMessage(replyTopic, reply, null);
+
+        expect(plus).not.toHaveBeenCalled();
+        expect(exact).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -895,6 +1300,38 @@ describe('ServerMqtt', () => {
       expect(
         server.getHandlerByPattern('{ "role": "math", "cmd": "sum" }'),
       ).toBe(handler);
+    });
+    describe('when the topic of an object pattern also matches a wildcard filter', () => {
+      // A broker ACL that lets a peer publish on "+/telemetry/#" only
+      let telemetryHandler: ReturnType<typeof vi.fn>;
+      let adminHandler: ReturnType<typeof vi.fn>;
+
+      beforeEach(() => {
+        telemetryHandler = vi.fn();
+        adminHandler = vi.fn();
+        server.addHandler('+/admin/#', adminHandler);
+        server.addHandler('+/telemetry/#', telemetryHandler);
+      });
+
+      it.each([
+        ['with its keys out of order', '{"b":"/telemetry/","a":"/admin/"}'],
+        [
+          'with escaped "/" characters',
+          '{"b":"/telemetry/","a":"\\u002fadmin\\u002f"}',
+        ],
+        ['with a duplicate key', '{"a":"/telemetry/","b":"/admin/","a":"x"}'],
+      ])('should match the topic %s as the broker delivered it', (_, topic) => {
+        expect(server.getHandlerByPattern(topic)).toBe(telemetryHandler);
+      });
+
+      it('should still route the topic to the handler of its object pattern', () => {
+        const objectHandler = vi.fn();
+        server.addHandler({ b: '/telemetry/', a: '/admin/' }, objectHandler);
+
+        expect(
+          server.getHandlerByPattern('{"b":"/telemetry/","a":"/admin/"}'),
+        ).toBe(objectHandler);
+      });
     });
   });
 });

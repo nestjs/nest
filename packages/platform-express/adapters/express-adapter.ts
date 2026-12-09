@@ -16,7 +16,9 @@ import type { Server } from 'http';
 import * as http from 'http';
 import * as https from 'https';
 import { pathToRegexp } from 'path-to-regexp';
-import { Duplex, finished, Writable } from 'stream';
+import { Duplex, Readable, Transform, Writable } from 'stream';
+import { types } from 'util';
+import type { NestExpressApplication } from '../interfaces/nest-express-application.interface.js';
 import {
   NestExpressBodyParserOptionsFor,
   NestExpressBodyParserType,
@@ -24,6 +26,7 @@ import {
 import { ServeStaticOptions } from '../interfaces/serve-static-options.interface.js';
 import { getBodyParserOptions } from './utils/get-body-parser-options.util.js';
 import { getMediaTypeVersion } from './utils/get-media-type-version.util.js';
+import { onResponseClose } from './utils/on-response-close.util.js';
 import {
   type CorsOptions,
   type CorsOptionsDelegate,
@@ -53,6 +56,10 @@ type VersionedRoute = <
   next: () => void,
 ) => any;
 
+// Set to `true` on the HTTP server once the application shuts down: from then
+// on, responses close their connection
+const SHUTTING_DOWN = Symbol('nestjs.express.shuttingDown');
+
 // Covers "application/json" and the "+json" structured syntax suffix (RFC 6839),
 // e.g. "application/problem+json", with or without parameters.
 function isJsonContentType(contentType: string): boolean {
@@ -68,11 +75,13 @@ function isJsonContentType(contentType: string): boolean {
 export class ExpressAdapter extends AbstractHttpAdapter<
   http.Server | https.Server
 > {
+  declare protected readonly __nestApplicationType: NestExpressApplication;
   private readonly routerMethodFactory = new RouterMethodFactory();
   private readonly logger = new Logger(ExpressAdapter.name);
   private readonly openConnections = new Set<Duplex>();
   private readonly registeredPrefixes = new Set<string>();
   private isShuttingDown = false;
+  private return503OnClosing = false;
   private onRequestHook?: (
     req: express.Request,
     res: express.Response,
@@ -172,19 +181,28 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     }
     if (body instanceof StreamableFile) {
       // A stream that failed before the reply (e.g. while an interceptor
-      // awaited) has already emitted its 'error' event.
-      const { errored } = body.getStream();
-      if (errored) {
-        return body.errorHandler(errored, response);
+      // awaited) has already emitted its 'error' event, and one destroyed
+      // without an error emits nothing more, so piping either of them would
+      // never end the response.
+      const earlyError = getEarlyStreamError(body.getStream());
+      if (earlyError) {
+        return body.errorHandler(earlyError, response);
+      }
+      // No body for a 204, 205 or 304 (RFC 9110): res.send() strips it and
+      // the headers describing it, as for any other body
+      if ([204, 205, 304].includes(response.statusCode)) {
+        body.getStream().destroy();
+        return response.send();
       }
       this.applyStreamHeaders(response, body);
       const stream = body.getStream();
       stream.once('error', err => {
-        body.errorHandler(err, response);
+        this.handleStreamError(body, err, response);
       });
       // pipe() leaves the source open when the client disconnects early,
-      // also before reply() runs ("close" has already fired by then)
-      finished(response, () => {
+      // also before reply() runs ("close" has already fired by then), or
+      // while the response waits behind others pipelined on the connection
+      onResponseClose(response, () => {
         if (!stream.readableEnded) {
           stream.destroy();
         }
@@ -202,7 +220,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         }
         return response.on('error', (err: Error) => body.errorLogger(err));
       }
-      return stream
+      return this.toWritableChunks(stream)
         .pipe<Writable>(response)
         .on('error', (err: Error) => body.errorLogger(err));
     }
@@ -245,7 +263,11 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   }
 
   public render(response: any, view: string, options: any) {
-    return response.render(view, options);
+    // res.render() assigns "_locals" (the res.locals of this request) to the
+    // object it is given. Here that is the value the handler returned, which
+    // may outlive the request (e.g. a cached view model). The view gets the
+    // same variables from a copy, as app.render() spreads them anyway.
+    return response.render(view, isObject(options) ? { ...options } : options);
   }
 
   public redirect(response: any, statusCode: number, url: string) {
@@ -354,11 +376,11 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   }
 
   public beforeClose() {
-    this.isShuttingDown = true;
+    this.markShuttingDown();
   }
 
   public close() {
-    this.isShuttingDown = true;
+    this.markShuttingDown();
     this.closeOpenConnections();
 
     if (!this.httpServer) {
@@ -464,6 +486,8 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     } else {
       this.httpServer = http.createServer(this.getInstance());
     }
+    this.return503OnClosing = !!options?.return503OnClosing;
+    this.closeConnectionsOnShutdown();
 
     if (options?.return503OnClosing) {
       this.instance.use((req: any, res: any, next: any) => {
@@ -571,6 +595,14 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         const extractedVersion = versioningOptions.extractor(req);
 
         if (Array.isArray(version)) {
+          // No version was supplied
+          if (
+            version.includes(VERSION_NEUTRAL) &&
+            (isUndefined(extractedVersion) ||
+              (Array.isArray(extractedVersion) && !extractedVersion.length))
+          ) {
+            return handler(req, res, next);
+          }
           if (
             Array.isArray(extractedVersion) &&
             version.filter(v => extractedVersion.includes(v as string)).length
@@ -689,8 +721,13 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       // SyntaxError is thrown by Express body-parser when given invalid JSON (#422, #430)
       // URIError is thrown by Express when given a path parameter with an invalid percentage
       // encoding, e.g. '%FF' (#8915)
-      case error instanceof SyntaxError || error instanceof URIError:
-        return new BadRequestException(error.message);
+      // Both set a 400 status. One without it comes from server code (e.g. a view, or a
+      // middleware passed to "app.use()"), and its message may hold internal details (a
+      // template engine adds the path and lines of the view). It stays unmapped, so the
+      // built-in filter answers it with a generic 500 and logs it.
+      case (error instanceof SyntaxError || error instanceof URIError) &&
+        (error as { status?: unknown }).status === HttpStatus.BAD_REQUEST:
+        return new BadRequestException(error.message, { cause: error });
       // http-errors (used by body-parser, Express itself, etc.) carry a numeric statusCode
       // and an expose flag. Without this case, errors like PayloadTooLargeError reach custom
       // exception filters as a raw http-errors instance rather than an HttpException, so a
@@ -714,6 +751,32 @@ export class ExpressAdapter extends AbstractHttpAdapter<
 
   private normalizePrefix(prefix?: string): string {
     return stripEndSlash(addLeadingSlash(prefix));
+  }
+
+  // From now on, responses close their connection (see
+  // closeConnectionsOnShutdown()), unless return503OnClosing is to answer the
+  // requests that reuse it
+  private markShuttingDown() {
+    this.isShuttingDown = true;
+    if (this.httpServer && !this.return503OnClosing) {
+      (this.httpServer as any)[SHUTTING_DOWN] = true;
+    }
+  }
+
+  // Once the application shuts down, responses go out with `Connection: close`:
+  // a kept-alive connection would otherwise idle until `keepAliveTimeout`,
+  // which closing the server waits for, and the client would reuse a
+  // connection about to be closed. Every response passes through writeHead()
+  // (end() and write() call it), so the requests in flight are covered too.
+  private closeConnectionsOnShutdown() {
+    const response = this.instance.response;
+    const writeHead = response.writeHead;
+    response.writeHead = function (this: http.ServerResponse, ...args: any[]) {
+      if ((this.socket as any)?.server?.[SHUTTING_DOWN]) {
+        this.shouldKeepAlive = false;
+      }
+      return writeHead.apply(this, args);
+    };
   }
 
   private trackOpenConnections() {
@@ -754,6 +817,67 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     }
   }
 
+  /**
+   * Runs the error handler of a StreamableFile whose stream failed after its
+   * headers were applied, from an "error" listener, where nothing catches
+   * what the handler throws.
+   */
+  private handleStreamError(
+    streamable: StreamableFile,
+    err: Error,
+    response: any,
+  ) {
+    // The answer is not the file. res.send() also parses the Content-Type it
+    // finds to add a charset, and throws on a malformed one (e.g. "image/").
+    if (!response.headersSent) {
+      response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    }
+    try {
+      streamable.errorHandler(err, response);
+    } catch (handlerError) {
+      this.logger.error(handlerError);
+      if (!response.writableEnded) {
+        response.destroy();
+      }
+    }
+  }
+
+  /**
+   * response.write() throws for a chunk that is neither a string nor bytes,
+   * inside the "data" listener of pipe(), where nothing catches it. A source
+   * in object mode (e.g. "Readable.from()" over values) is checked as it is
+   * read instead, and fails like any other stream on such a chunk.
+   */
+  private toWritableChunks(stream: Readable): Readable {
+    if (!stream.readableObjectMode) {
+      return stream;
+    }
+    // Passes the chunks on as they are (an empty string, too, which sends
+    // the headers early), one at a time, so that it does not read ahead of
+    // the response
+    const checked = new Transform({
+      objectMode: true,
+      highWaterMark: 1,
+      transform(chunk, _encoding, callback) {
+        callback(null, isWritableChunk(chunk) ? chunk : undefined);
+      },
+    });
+    // Registered before pipe(), so the source fails as it emits the chunk,
+    // before it can end. Its error handler then answers the request, or
+    // aborts a response that has started, as for a file that fails midway.
+    stream.on('data', chunk => {
+      if (!isWritableChunk(chunk)) {
+        checked.destroy();
+        stream.destroy(
+          new TypeError(
+            `A StreamableFile can only send string and Uint8Array chunks, received ${typeof chunk}`,
+          ),
+        );
+      }
+    });
+    return stream.pipe(checked);
+  }
+
   private applyStreamHeaders(response: any, streamable: StreamableFile) {
     const headers = streamable.getHeaders();
 
@@ -763,8 +887,33 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       'Content-Disposition',
       headers.disposition,
     );
-    this.setHeaderIfNotExists(response, 'Content-Length', headers.length);
+    // A "Transfer-Encoding" forbids a "Content-Length" (RFC 9112)
+    if (response.getHeader('Transfer-Encoding') === undefined) {
+      this.setHeaderIfNotExists(response, 'Content-Length', headers.length);
+    }
   }
+}
+
+function isWritableChunk(chunk: unknown): chunk is string | Uint8Array {
+  return typeof chunk === 'string' || types.isUint8Array(chunk);
+}
+
+/**
+ * Returns the error a StreamableFile source can no longer be piped for. That
+ * is the error it failed with, or for a source destroyed before it ended
+ * without one (e.g. "fs.ReadStream#close()"), a premature close error like
+ * the one `stream.finished()` reports.
+ */
+function getEarlyStreamError(stream: Readable): Error | undefined {
+  if (stream.errored) {
+    return stream.errored;
+  }
+  if (stream.destroyed && !stream.readableEnded) {
+    return Object.assign(new Error('Premature close'), {
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+    });
+  }
+  return undefined;
 }
 
 /**

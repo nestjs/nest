@@ -1,4 +1,5 @@
-import { of } from 'rxjs';
+import { EMPTY, of } from 'rxjs';
+import { registerClassRef } from '../../helpers/class-ref-registry.js';
 import { GuardsConsumer } from '../../guards/guards-consumer.js';
 import { AsyncLocalStorage } from 'async_hooks';
 
@@ -72,6 +73,17 @@ describe('GuardsConsumer', () => {
           expect(canActivate).toBe(false);
         });
       });
+      describe('when a guard returns an Observable that completes without emitting', () => {
+        it('should return false', async () => {
+          const canActivate = await consumer.tryActivate(
+            [...guards, { canActivate: () => EMPTY }],
+            [],
+            { constructor: null },
+            null!,
+          );
+          expect(canActivate).toBe(false);
+        });
+      });
       describe('when sync guards initialize AsyncLocalStorages', () => {
         it('should keep local storages accessible', async () => {
           const storage1 = new AsyncLocalStorage<number>();
@@ -108,9 +120,45 @@ describe('GuardsConsumer', () => {
         expect(await consumer.pickResult(of(true))).toBe(true);
       });
     });
+    describe('when result is an Observable that completes without emitting', () => {
+      it('should return false', async () => {
+        expect(await consumer.pickResult(EMPTY)).toBe(false);
+      });
+    });
     describe('when result is Promise', () => {
       it('should await promise', async () => {
         expect(await consumer.pickResult(Promise.resolve(true))).toBe(true);
+      });
+    });
+  });
+  describe('createContext', () => {
+    it('should return execution context object', () => {
+      const instance = { constructor: {} };
+      const callback = () => null;
+      const context = consumer.createContext([], instance, callback);
+
+      expect(context.getClass()).toEqual(instance.constructor);
+      expect(context.getHandler()).toEqual(callback);
+    });
+    describe('when a mixin helper overwrote the "constructor" of the host prototype', () => {
+      class Mixin {
+        public mixedIn() {}
+      }
+      class Host {
+        public own() {}
+      }
+      // What the TypeScript handbook's `applyMixins()` does
+      Object.defineProperties(
+        Host.prototype,
+        Object.getOwnPropertyDescriptors(Mixin.prototype),
+      );
+      registerClassRef(Host);
+
+      it('should return the registered class, not the overwritten "constructor"', () => {
+        const context = consumer.createContext([], new Host(), () => null);
+
+        expect(Host.prototype.constructor).toBe(Mixin);
+        expect(context.getClass()).toBe(Host);
       });
     });
   });

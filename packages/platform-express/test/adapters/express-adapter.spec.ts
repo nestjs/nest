@@ -6,9 +6,13 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ExpressAdapter } from '@nestjs/platform-express';
+import { EventEmitter } from 'events';
 import express from 'express';
+import * as http from 'http';
 import createHttpError from 'http-errors';
+import type { AddressInfo } from 'net';
 import { PassThrough, Readable, Writable } from 'stream';
+import request from 'supertest';
 
 describe('ExpressAdapter', () => {
   afterEach(() => vi.restoreAllMocks());
@@ -394,6 +398,29 @@ describe('ExpressAdapter', () => {
         expect(errorLogger).not.toHaveBeenCalled();
       });
 
+      it('should destroy the source streams of pipelined responses when the connection closes', async () => {
+        // Responses queued behind an unread one on the same connection: they
+        // have no socket of their own, and may never be closed themselves
+        const connection = Object.assign(new EventEmitter(), {
+          destroyed: false,
+        });
+        const sources = Array.from({ length: 3 }, () => new PassThrough());
+        for (const source of sources) {
+          const response = Object.assign(createStreamResponse(), {
+            req: { method: 'GET', socket: connection },
+          });
+          expressAdapter.reply(response, new StreamableFile(source));
+          source.write('partial');
+        }
+        expect(connection.listenerCount('close')).toBe(1);
+
+        connection.emit('close');
+
+        await vi.waitFor(() =>
+          expect(sources.every(source => source.destroyed)).toBe(true),
+        );
+      });
+
       it('should destroy the source stream when the client disconnected before the reply', async () => {
         const source = new PassThrough();
         const response = createStreamResponse();
@@ -419,6 +446,154 @@ describe('ExpressAdapter', () => {
 
         expect(errorHandler).toHaveBeenCalledWith(error, response);
         expect(response.setHeader).not.toHaveBeenCalled();
+      });
+
+      it('should report a source destroyed before the reply without an error to the error handler', async () => {
+        // e.g. a file stream closed while an interceptor awaits, which emits
+        // no 'error', nor anything else that would end the response
+        const source = new PassThrough();
+        const errorHandler = vi.fn();
+        const file = new StreamableFile(source).setErrorHandler(errorHandler);
+        const response = createStreamResponse();
+        source.destroy();
+        await new Promise(resolve => setImmediate(resolve));
+
+        expressAdapter.reply(response, file);
+
+        expect(errorHandler).toHaveBeenCalledWith(
+          expect.objectContaining({ code: 'ERR_STREAM_PREMATURE_CLOSE' }),
+          response,
+        );
+        expect(response.setHeader).not.toHaveBeenCalled();
+      });
+
+      it.each(['get', 'head'] as const)(
+        'should answer a source destroyed before the reply with a 400 (%s)',
+        async method => {
+          expressAdapter.getInstance().get('/', async (_req, res) => {
+            const source = new PassThrough();
+            const file = new StreamableFile(source).setErrorLogger(() => {});
+            source.destroy();
+            await new Promise(resolve => setImmediate(resolve));
+            expressAdapter.reply(res, file);
+          });
+
+          await request(expressAdapter.getInstance())
+            [method]('/')
+            .timeout(2000)
+            .expect(400);
+        },
+      );
+
+      it.each(['image/', 'pdf', 'image/png'])(
+        'should answer a source that fails with a plain-text 400 (type "%s")',
+        async type => {
+          // e.g. a type built from a file name without an extension, and a
+          // file that does not exist
+          expressAdapter.getInstance().get('/', (_req, res) => {
+            const source = new PassThrough();
+            const file = new StreamableFile(source, { type }).setErrorLogger(
+              () => {},
+            );
+            expressAdapter.reply(res, file);
+            source.destroy(new Error('ENOENT'));
+          });
+
+          await request(expressAdapter.getInstance())
+            .get('/')
+            .timeout(2000)
+            .expect(400, 'Bad Request')
+            .expect('Content-Type', 'text/plain; charset=utf-8');
+        },
+      );
+
+      it('should destroy the response when the error handler throws', async () => {
+        const logger = vi
+          .spyOn((expressAdapter as any).logger, 'error')
+          .mockImplementation(() => {});
+        const source = new PassThrough();
+        const handlerError = new TypeError('invalid media type');
+        const file = new StreamableFile(source).setErrorHandler(() => {
+          throw handlerError;
+        });
+        const response = createStreamResponse();
+
+        expressAdapter.reply(response, file);
+        source.destroy(new Error('ENOENT'));
+
+        await vi.waitFor(() => expect(response.destroyed).toBe(true));
+        expect(logger).toHaveBeenCalledWith(handlerError);
+      });
+
+      it.each([204, 304])(
+        'should send a %i response with no body, Content-Type or Content-Length',
+        async statusCode => {
+          const source = Readable.from(['abcd']);
+          expressAdapter.getInstance().get('/', (_req, res) => {
+            expressAdapter.reply(
+              res,
+              new StreamableFile(source, { type: 'text/csv', length: 4 }),
+              statusCode,
+            );
+          });
+
+          const res = await request(expressAdapter.getInstance())
+            .get('/')
+            .expect(statusCode);
+
+          expect(res.headers['content-type']).toBeUndefined();
+          expect(res.headers['content-length']).toBeUndefined();
+          expect(res.text).toBe('');
+          expect(source.destroyed).toBe(true);
+        },
+      );
+
+      it('should send a 205 response with no body or Content-Type, and a zero Content-Length', async () => {
+        const source = Readable.from(['abcd']);
+        expressAdapter.getInstance().get('/', (_req, res) => {
+          expressAdapter.reply(
+            res,
+            new StreamableFile(source, { type: 'text/csv', length: 4 }),
+            205,
+          );
+        });
+
+        const res = await request(expressAdapter.getInstance())
+          .get('/')
+          .expect(205);
+
+        expect(res.headers['content-type']).toBeUndefined();
+        expect(res.headers['content-length']).toBe('0');
+        expect(res.text).toBe('');
+        expect(source.destroyed).toBe(true);
+      });
+
+      it('should set the Content-Length of the file', () => {
+        const response = createStreamResponse();
+
+        expressAdapter.reply(
+          response,
+          new StreamableFile(Buffer.from('hello world'), { length: 11 }),
+        );
+
+        expect(response.setHeader).toHaveBeenCalledWith('Content-Length', 11);
+      });
+
+      it('should leave out the Content-Length when the Transfer-Encoding is set', () => {
+        const response = createStreamResponse();
+        response.getHeader.mockImplementation(name =>
+          name === 'Transfer-Encoding' ? 'chunked' : undefined,
+        );
+
+        expressAdapter.reply(
+          response,
+          new StreamableFile(Buffer.from('hello world'), { length: 11 }),
+        );
+
+        expect(response.setHeader).not.toHaveBeenCalledWith(
+          'Content-Length',
+          expect.anything(),
+        );
       });
 
       it('should not destroy a source that has ended', async () => {
@@ -449,6 +624,131 @@ describe('ExpressAdapter', () => {
         source.end('second');
         await new Promise(resolve => response.once('end', resolve));
         expect(Buffer.concat(chunks).toString()).toBe('firstsecond');
+      });
+
+      describe('when the source is in object mode', () => {
+        it('should send the strings and bytes it emits', async () => {
+          const source = Readable.from([
+            'first ',
+            Buffer.from('second '),
+            new Uint8Array([116, 104, 105, 114, 100]),
+          ]);
+          const response = createStreamResponse();
+          const chunks: Buffer[] = [];
+          response.on('data', chunk => chunks.push(chunk));
+
+          expressAdapter.reply(response, new StreamableFile(source));
+          await new Promise(resolve => response.once('end', resolve));
+
+          expect(Buffer.concat(chunks).toString()).toBe('first second third');
+        });
+
+        it('should write an empty first chunk, which sends the headers early', async () => {
+          const source = Readable.from(['', 'later']);
+          const response = createStreamResponse();
+          const write = vi.spyOn(response, 'write');
+          response.resume();
+
+          expressAdapter.reply(response, new StreamableFile(source));
+          await new Promise(resolve => response.once('end', resolve));
+
+          expect(write.mock.calls.map(([chunk]) => chunk)).toEqual([
+            '',
+            'later',
+          ]);
+        });
+
+        it.each([
+          ['an object', { id: 1 }],
+          ['an array', ['a', 'b']],
+          ['a number', 42],
+        ])(
+          'should fail the stream on %s without writing it',
+          async (_, chunk) => {
+            const errorHandler = vi.fn();
+            const response = createStreamResponse();
+            const write = vi.spyOn(response, 'write');
+            response.resume();
+            // The chunk first, last (the source may have ended before it
+            // is written) and in between
+            const sources = [
+              Readable.from([chunk]),
+              Readable.from(['first', chunk]),
+              Readable.from(['first', chunk, 'last']),
+            ];
+
+            for (const source of sources) {
+              const file = new StreamableFile(source).setErrorHandler(
+                errorHandler,
+              );
+              expressAdapter.reply(response, file);
+            }
+
+            await vi.waitFor(() =>
+              expect(errorHandler).toHaveBeenCalledTimes(sources.length),
+            );
+            expect(errorHandler).toHaveBeenCalledWith(
+              expect.objectContaining({
+                name: 'TypeError',
+                message: expect.stringContaining(
+                  'A StreamableFile can only send string and Uint8Array chunks',
+                ),
+              }),
+              response,
+            );
+            expect(write).not.toHaveBeenCalledWith(chunk, expect.anything());
+            expect(write).not.toHaveBeenCalledWith(chunk);
+            for (const source of sources) {
+              expect(source.destroyed).toBe(true);
+              expect(source.readableEnded).toBe(false);
+            }
+          },
+        );
+
+        it('should answer 400 for such a chunk before any data', async () => {
+          expressAdapter.getInstance().get('/', (_req, res) => {
+            const file = new StreamableFile(
+              Readable.from([{ id: 1 }]),
+            ).setErrorLogger(() => {});
+            expressAdapter.reply(res, file);
+          });
+
+          await request(expressAdapter.getInstance())
+            .get('/')
+            .timeout(2000)
+            .expect(400, 'Bad Request');
+        });
+
+        it('should abort the response for such a chunk after some data', async () => {
+          const response = createStreamResponse();
+          const end = vi.spyOn(response, 'end');
+          let headersSent = false;
+          Object.defineProperty(response, 'headersSent', {
+            get: () => headersSent,
+          });
+          response.on('data', () => (headersSent = true));
+          const file = new StreamableFile(
+            Readable.from(['first', ['a', 'b']]),
+          ).setErrorLogger(() => {});
+
+          expressAdapter.reply(response, file);
+
+          await vi.waitFor(() => expect(response.destroyed).toBe(true));
+          expect(headersSent).toBe(true);
+          expect(end).not.toHaveBeenCalled();
+        });
+
+        it('should end the response for a source that has already ended', async () => {
+          const source = Readable.from([]);
+          source.resume();
+          await new Promise(resolve => source.once('end', resolve));
+          const response = createStreamResponse();
+          response.resume();
+
+          expressAdapter.reply(response, new StreamableFile(source));
+
+          await new Promise(resolve => response.once('end', resolve));
+        });
       });
 
       describe('for a HEAD request', () => {
@@ -536,17 +836,101 @@ describe('ExpressAdapter', () => {
     });
   });
 
+  describe('render', () => {
+    // Renders "<view>:<variables>" without a template on disk
+    class InlineView {
+      readonly path: string;
+      constructor(readonly name: string) {
+        this.path = name;
+      }
+      render(
+        options: Record<string, unknown>,
+        callback: (err: Error | null, html?: string) => void,
+      ) {
+        const { name, user } = options;
+        callback(null, `${this.name}:${JSON.stringify({ name, user })}`);
+      }
+    }
+
+    beforeEach(() => {
+      expressAdapter.getInstance().set('view', InlineView);
+    });
+
+    it('should render the variables the handler returned with res.locals', async () => {
+      const viewModel = { name: 'Corner Shop' };
+      expressAdapter.getInstance().get('/', (_req, res) => {
+        res.locals.user = 'alice';
+        expressAdapter.render(res, 'index', viewModel);
+      });
+
+      await request(expressAdapter.getInstance())
+        .get('/')
+        .expect(200, 'index:{"name":"Corner Shop","user":"alice"}');
+    });
+
+    it('should not add the res.locals of the request to the returned value', async () => {
+      // e.g. a view model the controller keeps between requests
+      const viewModel = { name: 'Corner Shop' };
+      expressAdapter.getInstance().get('/', (_req, res) => {
+        res.locals.user = 'alice';
+        expressAdapter.render(res, 'index', viewModel);
+      });
+
+      await request(expressAdapter.getInstance()).get('/').expect(200);
+
+      expect(viewModel).toEqual({ name: 'Corner Shop' });
+      expect(JSON.stringify(viewModel)).toBe('{"name":"Corner Shop"}');
+    });
+
+    it('should pass on a value that is not an object as it is', () => {
+      const response = { render: vi.fn() };
+
+      expressAdapter.render(response, 'index', undefined);
+
+      expect(response.render).toHaveBeenCalledWith('index', undefined);
+    });
+  });
+
   describe('mapException', () => {
     it('should map URIError with status code to BadRequestException', () => {
-      const error = new URIError();
+      // What the router throws for a malformed parameter
+      const error = Object.assign(new URIError("Failed to decode param '%'"), {
+        status: 400,
+      });
       const result = expressAdapter.mapException(error) as BadRequestException;
       expect(result).toBeInstanceOf(BadRequestException);
+      expect(result.getResponse()).toEqual(
+        expect.objectContaining({ message: "Failed to decode param '%'" }),
+      );
+      expect(result.cause).toBe(error);
     });
 
     it('should map SyntaxError with status code to BadRequestException', () => {
-      const error = new SyntaxError();
+      // What body-parser throws for malformed JSON
+      const error = createHttpError(400, new SyntaxError('Unexpected token'));
       const result = expressAdapter.mapException(error) as BadRequestException;
       expect(result).toBeInstanceOf(BadRequestException);
+      expect(result.cause).toBe(error);
+    });
+
+    it.each([
+      // e.g. a view that decodes a query param, as a template engine reports it
+      [
+        'URIError',
+        new URIError(
+          'views/login.ejs:3\n 1| <%# internal note %>\n\nURI malformed',
+        ),
+      ],
+      ['SyntaxError', new SyntaxError('views/login.ejs:5\n\nUnexpected token')],
+    ])('should not map a %s without a status code', (_, error) => {
+      expect(expressAdapter.mapException(error)).toBe(error);
+    });
+
+    it('should not map a SyntaxError of another status code', () => {
+      const error = Object.assign(new SyntaxError('internal detail'), {
+        status: 500,
+      });
+      expect(expressAdapter.mapException(error)).toBe(error);
     });
 
     it('should return error if it is not handler Error', () => {
@@ -578,5 +962,69 @@ describe('ExpressAdapter', () => {
         expect(expressAdapter.mapException(error)).toBe(error);
       },
     );
+  });
+
+  describe('kept-alive connections while shutting down', () => {
+    let agent: http.Agent;
+
+    beforeEach(() => {
+      agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    });
+
+    afterEach(async () => {
+      agent.destroy();
+      await expressAdapter.close();
+    });
+
+    const listen = async () => {
+      expressAdapter.initHttpServer({});
+      await new Promise<void>(resolve =>
+        expressAdapter.listen(0, '127.0.0.1', resolve),
+      );
+      return (expressAdapter.getHttpServer().address() as AddressInfo).port;
+    };
+
+    const get = (port: number) =>
+      new Promise<http.IncomingMessage>((resolve, reject) => {
+        http
+          .get({ host: '127.0.0.1', port, path: '/', agent }, res =>
+            res.resume().on('end', () => resolve(res)),
+          )
+          .on('error', reject);
+      });
+
+    it('should close the connection of a response sent once shutting down', async () => {
+      expressAdapter.get('/', (req, res) => res.send('ok'));
+      const port = await listen();
+
+      const before = await get(port);
+      expressAdapter.beforeClose();
+      const during = await get(port);
+
+      expect(before.headers.connection).toBe('keep-alive');
+      expect(during.statusCode).toBe(200);
+      expect(during.headers.connection).toBe('close');
+    });
+
+    it('should close once the requests in flight are answered, without waiting for their connections to time out', async () => {
+      let answer!: () => void;
+      const received = new Promise<void>(resolve =>
+        expressAdapter.get('/', (req, res) => {
+          answer = () => res.send('done');
+          resolve();
+        }),
+      );
+      const port = await listen();
+      // Far longer than the test may take
+      expressAdapter.getHttpServer().keepAliveTimeout = 60_000;
+
+      const response = get(port);
+      await received;
+      const closing = expressAdapter.close();
+      answer();
+
+      expect((await response).headers.connection).toBe('close');
+      await closing;
+    });
   });
 });

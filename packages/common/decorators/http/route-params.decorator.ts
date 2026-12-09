@@ -6,6 +6,7 @@ import {
 import { RouteParamtypes } from '../../enums/route-paramtypes.enum.js';
 import { PipeTransform } from '../../index.js';
 import { Type } from '../../interfaces/index.js';
+import { getParamArgsMetadata } from '../../utils/extend-metadata.util.js';
 import { isNil, isString } from '../../utils/shared.utils.js';
 import { isParameterDecoratorOptions } from '../../utils/parameter-decorator-options.util.js';
 
@@ -82,9 +83,12 @@ export function assignMetadata<TParamtype = any, TArgs = any>(
 function createRouteParamDecorator(paramtype: RouteParamtypes) {
   return (data?: ParamData): ParameterDecorator =>
     (target, key, index) => {
-      const args =
-        Reflect.getMetadata(ROUTE_ARGS_METADATA, target.constructor, key!) ||
-        {};
+      const args = getParamArgsMetadata(
+        ROUTE_ARGS_METADATA,
+        target,
+        key!,
+        index,
+      );
       Reflect.defineMetadata(
         ROUTE_ARGS_METADATA,
         assignMetadata<RouteParamtypes, Record<number, RouteParamMetadata>>(
@@ -109,8 +113,7 @@ const createPipesRouteParamDecorator =
     schema,
   }: ParameterDecoratorOptions & { data?: unknown }): ParameterDecorator =>
   (target, key, index) => {
-    const args =
-      Reflect.getMetadata(ROUTE_ARGS_METADATA, target.constructor, key!) || {};
+    const args = getParamArgsMetadata(ROUTE_ARGS_METADATA, target, key!, index);
     const hasParamData = isNil(data) || isString(data);
     const paramData = hasParamData ? data : undefined;
     const paramPipes = hasParamData
@@ -157,10 +160,19 @@ export const Response: (
   options?: ResponseDecoratorOptions,
 ) => ParameterDecorator =
   (options?: ResponseDecoratorOptions) => (target, key, index) => {
-    if (options?.passthrough) {
+    // An overriding method would otherwise inherit the passthrough of the
+    // @Res() it replaces, and Nest would send its return value as well
+    if (
+      options?.passthrough ||
+      Reflect.getMetadata(
+        RESPONSE_PASSTHROUGH_METADATA,
+        target.constructor,
+        key!,
+      )
+    ) {
       Reflect.defineMetadata(
         RESPONSE_PASSTHROUGH_METADATA,
-        options?.passthrough,
+        !!options?.passthrough,
         target.constructor,
         key!,
       );
@@ -491,13 +503,9 @@ export function Query(options: ParameterDecoratorOptions): ParameterDecorator;
  */
 export function Query(
   property?:
-    | string
-    | (Type<PipeTransform> | PipeTransform)
-    | ParameterDecoratorOptions,
+    string | (Type<PipeTransform> | PipeTransform) | ParameterDecoratorOptions,
   optionsOrPipe?:
-    | ParameterDecoratorOptions
-    | Type<PipeTransform>
-    | PipeTransform,
+    ParameterDecoratorOptions | Type<PipeTransform> | PipeTransform,
   ...pipes: (Type<PipeTransform> | PipeTransform)[]
 ): ParameterDecorator {
   const isPropertyOptions = isParameterDecoratorOptions(property);
@@ -513,8 +521,7 @@ export function Query(
   const actualPipes = isOptions
     ? [...(optionsOrPipe.pipes ?? []), ...pipes]
     : ([optionsOrPipe, ...pipes].filter(Boolean) as (
-        | Type<PipeTransform>
-        | PipeTransform
+        Type<PipeTransform> | PipeTransform
       )[]);
   return createPipesRouteParamDecorator(RouteParamtypes.QUERY)({
     data: property,
@@ -647,13 +654,9 @@ export function Body(
  */
 export function Body(
   property?:
-    | string
-    | (Type<PipeTransform> | PipeTransform)
-    | ParameterDecoratorOptions,
+    string | (Type<PipeTransform> | PipeTransform) | ParameterDecoratorOptions,
   optionsOrPipe?:
-    | ParameterDecoratorOptions
-    | Type<PipeTransform>
-    | PipeTransform,
+    ParameterDecoratorOptions | Type<PipeTransform> | PipeTransform,
   ...pipes: (Type<PipeTransform> | PipeTransform)[]
 ): ParameterDecorator {
   const isPropertyOptions = isParameterDecoratorOptions(property);
@@ -669,8 +672,7 @@ export function Body(
   const actualPipes = isOptions
     ? [...(optionsOrPipe.pipes ?? []), ...pipes]
     : ([optionsOrPipe, ...pipes].filter(Boolean) as (
-        | Type<PipeTransform>
-        | PipeTransform
+        Type<PipeTransform> | PipeTransform
       )[]);
   return createPipesRouteParamDecorator(RouteParamtypes.BODY)({
     data: property,
@@ -716,8 +718,7 @@ export function RawBody(): ParameterDecorator;
  */
 export function RawBody(
   ...pipes: (
-    | Type<PipeTransform<Buffer | undefined>>
-    | PipeTransform<Buffer | undefined>
+    Type<PipeTransform<Buffer | undefined>> | PipeTransform<Buffer | undefined>
   )[]
 ): ParameterDecorator;
 
@@ -767,16 +768,14 @@ export function RawBody(
     | Type<PipeTransform<Buffer | undefined>>
     | PipeTransform<Buffer | undefined>,
   ...pipes: (
-    | Type<PipeTransform<Buffer | undefined>>
-    | PipeTransform<Buffer | undefined>
+    Type<PipeTransform<Buffer | undefined>> | PipeTransform<Buffer | undefined>
   )[]
 ): ParameterDecorator {
   const isOptions = isParameterDecoratorOptions(optionsOrPipe);
   const actualPipes = isOptions
     ? [...(optionsOrPipe.pipes ?? []), ...pipes]
     : ([optionsOrPipe, ...pipes].filter(Boolean) as (
-        | Type<PipeTransform>
-        | PipeTransform
+        Type<PipeTransform> | PipeTransform
       )[]);
   return createPipesRouteParamDecorator(RouteParamtypes.RAW_BODY)({
     pipes: actualPipes,
@@ -932,13 +931,9 @@ export function Param(options: ParameterDecoratorOptions): ParameterDecorator;
  */
 export function Param(
   property?:
-    | string
-    | (Type<PipeTransform> | PipeTransform)
-    | ParameterDecoratorOptions,
+    string | (Type<PipeTransform> | PipeTransform) | ParameterDecoratorOptions,
   optionsOrPipe?:
-    | ParameterDecoratorOptions
-    | Type<PipeTransform>
-    | PipeTransform,
+    ParameterDecoratorOptions | Type<PipeTransform> | PipeTransform,
   ...pipes: (Type<PipeTransform> | PipeTransform)[]
 ): ParameterDecorator {
   const isPropertyOptions = isParameterDecoratorOptions(property);
@@ -954,8 +949,7 @@ export function Param(
   const actualPipes = isOptions
     ? [...(optionsOrPipe.pipes ?? []), ...pipes]
     : ([optionsOrPipe, ...pipes].filter(Boolean) as (
-        | Type<PipeTransform>
-        | PipeTransform
+        Type<PipeTransform> | PipeTransform
       )[]);
   return createPipesRouteParamDecorator(RouteParamtypes.PARAM)({
     data: property,

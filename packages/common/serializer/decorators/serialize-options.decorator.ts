@@ -8,6 +8,5 @@ import { StandardSchemaSerializerContextOptions } from '../standard-schema-seria
  */
 export const SerializeOptions = (
   options:
-    | ClassSerializerContextOptions
-    | StandardSchemaSerializerContextOptions,
+    ClassSerializerContextOptions | StandardSchemaSerializerContextOptions,
 ) => SetMetadata(CLASS_SERIALIZER_OPTIONS, options);

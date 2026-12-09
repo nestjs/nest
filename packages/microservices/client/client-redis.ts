@@ -12,7 +12,7 @@ import {
 } from '../interfaces/index.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
-import { loadPackage } from '@nestjs/common/internal';
+import { isNumber, isString, loadPackage } from '@nestjs/common/internal';
 
 // To enable type safety for Redis. This cant be uncommented by default
 // because it would require the user to install the ioredis package even if they dont use Redis
@@ -30,11 +30,14 @@ type RedisOutputOptions = {
 export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
   protected readonly logger = new Logger(ClientProxy.name);
   protected readonly subscriptionsCount = new Map<string, number>();
+  // The reply channels whose subscription Redis has not acknowledged yet
+  protected readonly pendingSubscriptions = new Set<string>();
   protected pubClient: Redis;
   protected subClient: Redis;
   protected connectionPromise: Promise<any> | null = null;
   protected isManuallyClosed = false;
   protected wasInitialConnectionSuccessful = false;
+  private closeCount = 0;
   protected pendingEventListeners: Array<{
     event: keyof RedisEvents;
     callback: RedisEvents[keyof RedisEvents];
@@ -59,15 +62,21 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
   }
 
   public async close() {
+    this.closeCount++;
     this.isManuallyClosed = true;
     this.handleClose();
-    this.pubClient && (await this.quitClient(this.pubClient));
-    this.subClient && (await this.quitClient(this.subClient));
+    const pubClient = this.pubClient;
+    const subClient = this.subClient;
     this.pubClient = this.subClient = null;
     this.connectionPromise = null;
-    this.isManuallyClosed = false;
     this.wasInitialConnectionSuccessful = false;
     this.pendingEventListeners = [];
+    // The dropped clients get no more retries (see `getClientOptions()`) and
+    // their events are ignored, so a `connect()` call made while they quit
+    // must not be treated as closed
+    this.isManuallyClosed = false;
+    pubClient && (await this.quitClient(pubClient));
+    subClient && (await this.quitClient(subClient));
   }
   // `quit()` rejects when the command cannot be sent (e.g., while
   // reconnecting with the offline queue disabled), which would leave the
@@ -127,10 +136,22 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
   }
 
   private async handleConnection(): Promise<any> {
-    this.pubClient = await this.createClient();
-    this.subClient = await this.createClient();
+    // `close()` may run while the clients are being created. It has no client
+    // to quit then, so the ones created afterwards must not be connected (or
+    // replace the clients of a newer `connect()` call).
+    const closeCount = this.closeCount;
+    const pubClient = await this.createClient();
+    if (this.closeCount !== closeCount) {
+      throw new Error('Connection closed');
+    }
+    this.pubClient = pubClient;
+    const subClient = await this.createClient();
+    if (this.closeCount !== closeCount) {
+      throw new Error('Connection closed');
+    }
+    this.subClient = subClient;
 
-    [this.pubClient, this.subClient].forEach((client, index) => {
+    [pubClient, subClient].forEach((client, index) => {
       const type = index === 0 ? 'pub' : 'sub';
       this.registerErrorListener(client);
       this.registerReconnectListener(client);
@@ -141,7 +162,10 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
       );
     });
 
-    await Promise.all([this.subClient.connect(), this.pubClient.connect()]);
+    await Promise.all([subClient.connect(), pubClient.connect()]);
+    if (this.closeCount !== closeCount) {
+      throw new Error('Connection closed');
+    }
   }
 
   public async createClient(): Promise<Redis> {
@@ -208,9 +232,15 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
 
       if (!this.wasInitialConnectionSuccessful) {
         this.wasInitialConnectionSuccessful = true;
+        const handleResponse = this.createResponseCallback();
         this.subClient.on(
           this.options.returnBuffers ? 'messageBuffer' : 'message',
-          this.createResponseCallback(),
+          // ioredis does not handle the promise, so a rejection would crash
+          // the process
+          (channel: string, buffer: string) =>
+            handleResponse(channel, buffer).catch(err =>
+              this.logger.error(err),
+            ),
         );
       }
     });
@@ -251,10 +281,17 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
       }
     }
     this.subscriptionsCount.clear();
+    this.pendingSubscriptions.clear();
   }
 
   public getClientOptions(): Partial<RedisOptions['options']> {
-    const retryStrategy = (times: number) => this.createRetryStrategy(times);
+    // Clients created before a `close()` call must not reconnect after it,
+    // unlike the ones a later `connect()` call creates
+    const closeCount = this.closeCount;
+    const retryStrategy = (times: number) =>
+      this.closeCount === closeCount
+        ? this.createRetryStrategy(times)
+        : undefined;
 
     return {
       ...(this.options || {}),
@@ -334,8 +371,13 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
           this.logger.debug(
             'You have to parse your buffer on your own to get id from it, because it is not in json format',
           );
+        // Whoever can publish on the reply channel chooses the id. Request
+        // ids are strings, and an object can throw when converted to one
+        // (`{"toString":1}`), so only a string or a number is printed.
+        const printableId =
+          isString(id) || isNumber(id) ? id : `(${typeof id})`;
         this.logger.debug(
-          'No matching callback found for Redis response packet with id: ' + id,
+          `No matching callback found for Redis response packet with id: ${printableId}`,
         );
         return;
       }
@@ -357,19 +399,27 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     partialPacket: ReadPacket,
     callback: (packet: WritePacket) => any,
   ): () => void {
+    let undoBookkeeping = () => {};
     try {
       const packet = this.assignPacketId(partialPacket);
       const pattern = this.normalizePattern(partialPacket.pattern);
       const serializedPacket = this.serializer.serialize(packet);
       const responseChannel = this.getReplyPattern(pattern);
-      let subscriptionsCount =
-        this.subscriptionsCount.get(responseChannel) || 0;
-      let isPublished = false;
-      let isTornDown = false;
 
-      const undoBookkeeping = () => {
-        isTornDown = true;
-        isPublished = false;
+      // Counted right away rather than once published, as in ClientMqtt: a
+      // request that waits for Redis to acknowledge the subscription depends
+      // on it as well. Torn down meanwhile, it gives the subscription up, and
+      // a concurrent request that finishes first does not unsubscribe.
+      const subscriptionsCount =
+        this.subscriptionsCount.get(responseChannel) || 0;
+      this.subscriptionsCount.set(responseChannel, subscriptionsCount + 1);
+      let isCounted = true;
+
+      undoBookkeeping = () => {
+        if (!isCounted) {
+          return;
+        }
+        isCounted = false;
         this.setSubscriptionsCount(
           responseChannel,
           (this.subscriptionsCount.get(responseChannel) || 1) - 1,
@@ -378,20 +428,16 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
       };
 
       const publishPacket = () => {
-        if (isTornDown) {
+        if (!isCounted) {
           return;
         }
-        subscriptionsCount = this.subscriptionsCount.get(responseChannel) || 0;
-        this.subscriptionsCount.set(responseChannel, subscriptionsCount + 1);
-        this.routingMap.set(packet.id, callback);
-        isPublished = true;
 
         try {
           this.pubClient.publish(
             this.getRequestPattern(pattern),
             JSON.stringify(serializedPacket),
             err => {
-              if (err && !isTornDown) {
+              if (err && isCounted) {
                 undoBookkeeping();
                 callback({ err });
               }
@@ -400,34 +446,57 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
         } catch (err) {
           // The broker can acknowledge the subscription later, so this runs
           // outside the outer catch and has to undo its own work. Only the
-          // bookkeeping though: a concurrent request on this pattern may still
-          // be waiting for its own subscribe reply, so the broker subscription
-          // is left to self-heal, as in #17671.
+          // bookkeeping though, as in #17822: the next request on this
+          // pattern subscribes again.
           undoBookkeeping();
           callback({ err });
         }
       };
 
       const cleanup = () => {
-        isTornDown = true;
-        if (!isPublished) {
+        if (!isCounted) {
           return;
         }
-        isPublished = false;
+        isCounted = false;
+        // Sent on the connection that subscribes, so after the SUBSCRIBE of
+        // a request that is torn down before its acknowledgement
         this.unsubscribeFromChannel(responseChannel);
         this.routingMap.delete(packet.id);
       };
 
-      if (subscriptionsCount <= 0) {
-        this.subClient.subscribe(responseChannel, (err: any) =>
-          err ? callback({ err }) : publishPacket(),
-        );
+      // Registered before the subscription is acknowledged, so that
+      // `handleClose()` fails a request that still waits for it as well
+      this.routingMap.set(packet.id, callback);
+
+      // Requests are published on another connection than the one that
+      // subscribes, so a request that finds the channel still waiting for its
+      // acknowledgement subscribes as well rather than publishing right away,
+      // which the reply could overtake.
+      if (
+        subscriptionsCount <= 0 ||
+        this.pendingSubscriptions.has(responseChannel)
+      ) {
+        this.pendingSubscriptions.add(responseChannel);
+        this.subClient.subscribe(responseChannel, (err: any) => {
+          if (!isCounted) {
+            // Torn down meanwhile (e.g., failed by `handleClose()`), which
+            // gave the subscription up
+            return;
+          }
+          if (err) {
+            undoBookkeeping();
+            return callback({ err });
+          }
+          this.pendingSubscriptions.delete(responseChannel);
+          publishPacket();
+        });
       } else {
         publishPacket();
       }
 
       return cleanup;
     } catch (err) {
+      undoBookkeeping();
       callback({ err });
       return () => {};
     }
@@ -464,6 +533,7 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
       this.subscriptionsCount.set(channel, count);
     } else {
       this.subscriptionsCount.delete(channel);
+      this.pendingSubscriptions.delete(channel);
     }
   }
 }

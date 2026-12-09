@@ -10,6 +10,10 @@ import type {
   WebSocketAdapter,
 } from '@nestjs/common';
 import type { GlobalPrefixOptions } from '@nestjs/common/internal';
+import {
+  assertEnhancer,
+  warnOnInvalidFilter,
+} from './helpers/assert-enhancer.js';
 import type { CookieSigner } from './helpers/cookies/cookie-signer.js';
 import { InstanceWrapper } from './injector/instance-wrapper.js';
 import { ExcludeRouteMetadata } from './router/interfaces/exclude-route-metadata.interface.js';
@@ -66,6 +70,7 @@ export class ApplicationConfig {
   }
 
   public useGlobalPipes(...pipes: PipeTransform<any>[]) {
+    pipes.forEach(item => item != null && assertEnhancer(item, 'pipe'));
     this.globalPipes = this.globalPipes.concat(pipes);
   }
 
@@ -78,6 +83,7 @@ export class ApplicationConfig {
   }
 
   public useGlobalFilters(...filters: ExceptionFilter[]) {
+    filters.forEach(item => item != null && warnOnInvalidFilter(item));
     this.globalFilters = this.globalFilters.concat(filters);
   }
 
@@ -94,6 +100,9 @@ export class ApplicationConfig {
   }
 
   public useGlobalInterceptors(...interceptors: NestInterceptor[]) {
+    interceptors.forEach(
+      item => item != null && assertEnhancer(item, 'interceptor'),
+    );
     this.globalInterceptors = this.globalInterceptors.concat(interceptors);
   }
 
@@ -106,6 +115,7 @@ export class ApplicationConfig {
   }
 
   public useGlobalGuards(...guards: CanActivate[]) {
+    guards.forEach(item => item != null && assertEnhancer(item, 'guard'));
     this.globalGuards = this.globalGuards.concat(guards);
   }
 
@@ -152,12 +162,13 @@ export class ApplicationConfig {
   }
 
   public enableVersioning(options: VersioningOptions): void {
-    if (Array.isArray(options.defaultVersion)) {
-      // Drop duplicated versions
-      options.defaultVersion = Array.from(new Set(options.defaultVersion));
-    }
-
-    this.versioningOptions = options;
+    // Drop duplicated versions, on a copy: the options belong to the caller
+    this.versioningOptions = Array.isArray(options.defaultVersion)
+      ? {
+          ...options,
+          defaultVersion: Array.from(new Set(options.defaultVersion)),
+        }
+      : options;
   }
 
   public getVersioning(): VersioningOptions | undefined {

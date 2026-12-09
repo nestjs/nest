@@ -26,8 +26,8 @@ export interface MultipartStorageEngine {
  * Same keys as platform-express's `MulterLimits`.
  *
  * Limits that are not set, or set to `null` or `undefined`, fall back to the
- * options `@fastify/multipart` was registered with, and then to its own
- * defaults. Unlike multer (which defaults `fileSize` and `parts` to
+ * limits of `MultipartModule`, then to the options `@fastify/multipart` was
+ * registered with, and then to its own defaults. Unlike multer (which defaults `fileSize` and `parts` to
  * `Infinity`), `@fastify/multipart` caps `fileSize` at the Fastify
  * instance's `bodyLimit` (1 MiB unless configured) and `parts` at 1000.
  *
@@ -66,6 +66,16 @@ export interface MultipartLimits {
    * to the options `@fastify/multipart` was registered with.
    */
   fieldArrayIndexLimit?: number;
+  /**
+   * Max total size in bytes, as JSON text, of the text fields of one request
+   * that are sent as `application/json` (Default: 1 MiB, the Fastify
+   * `bodyLimit` default). `@fastify/multipart` hands such fields over parsed,
+   * which can take many times the memory of their text; multer hands them
+   * over as text, so this limit only exists on Fastify. Set it to `Infinity`
+   * to lift the limit. Like `fieldNameSize`, it does not fall back to the
+   * options `@fastify/multipart` was registered with.
+   */
+  jsonFieldsSize?: number;
 }
 
 /**
@@ -90,7 +100,9 @@ export interface MultipartOptions {
   defParamCharset?: string;
   /**
    * Decides which files are stored. Call `callback(null, false)` to skip a
-   * file, or `callback(error, false)` to fail the request with `error`.
+   * file, or `callback(error, false)` to fail the request with `error`. An
+   * error the filter throws, or an async filter rejects with, fails the
+   * request in the same way.
    */
   fileFilter?(
     req: any,

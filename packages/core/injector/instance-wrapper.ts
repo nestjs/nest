@@ -1,4 +1,8 @@
-import type { FactoryProvider, InjectionToken } from '@nestjs/common';
+import type {
+  FactoryProvider,
+  InjectionToken,
+  ValueProvider,
+} from '@nestjs/common';
 import {
   Logger,
   type LoggerService,
@@ -24,7 +28,6 @@ import { isDebugMode } from './helpers/is-debug-mode.util.js';
 import {
   isClassProvider,
   isFactoryProvider,
-  isValueProvider,
 } from './helpers/provider-classifier.js';
 import { Module } from './module.js';
 import { SettlementSignal } from './settlement-signal.js';
@@ -83,7 +86,7 @@ export class InstanceWrapper<T = any> {
   public readonly token: InjectionToken;
   public readonly async?: boolean;
   public readonly host?: Module;
-  public readonly isAlias: boolean = false;
+  public isAlias: boolean = false;
   public readonly subtype?: EnhancerSubtype;
   public scope?: Scope = Scope.DEFAULT;
   public metatype: Type<T> | Function | null;
@@ -102,6 +105,13 @@ export class InstanceWrapper<T = any> {
     Map<string, WeakMap<ContextId, InstancePerContext<T>>> | undefined;
   private isTreeStatic: boolean | undefined;
   private isTreeDurable: boolean | undefined;
+  /**
+   * Whether either flag was computed since the last reset. Unlike the flags,
+   * it is not cleared by `invalidateDependencyTreeParents`, so a wrapper whose
+   * flag was only invalidated still passes a reset on to its parents.
+   */
+  private isTreeIntrospected = false;
+  private _isDetached = false;
   private _hierarchyLevel = 0;
 
   get hierarchyLevel(): number {
@@ -119,7 +129,8 @@ export class InstanceWrapper<T = any> {
   private rootInquirer: InstanceWrapper | undefined;
 
   constructor(
-    metadata: Partial<InstanceWrapper<T>> & Partial<InstancePerContext<T>> = {},
+    metadata: Partial<InstanceWrapper<T>> &
+      Partial<InstancePerContext<T>> & { [INSTANCE_ID_SYMBOL]?: string } = {},
   ) {
     this.initialize(metadata);
     if (this.isNewable()) {
@@ -245,6 +256,9 @@ export class InstanceWrapper<T = any> {
     if (!this[INSTANCE_METADATA_SYMBOL].dependencies) {
       this[INSTANCE_METADATA_SYMBOL].dependencies = [];
     }
+    if (this[INSTANCE_METADATA_SYMBOL].dependencies[index] === wrapper) {
+      return;
+    }
     this[INSTANCE_METADATA_SYMBOL].dependencies[index] = wrapper;
     this.registerDependencyTreeParent(wrapper);
     this.resetDependencyTreeState();
@@ -292,6 +306,7 @@ export class InstanceWrapper<T = any> {
     if (!isUndefined(this.isTreeDurable)) {
       return this.isTreeDurable;
     }
+    this.isTreeIntrospected = true;
     if (this.scope === Scope.REQUEST) {
       this.isTreeDurable = this.durable === undefined ? false : this.durable;
       if (this.isTreeDurable) {
@@ -360,6 +375,7 @@ export class InstanceWrapper<T = any> {
     if (!isUndefined(this.isTreeStatic)) {
       return this.isTreeStatic;
     }
+    this.isTreeIntrospected = true;
     if (this.scope === Scope.REQUEST) {
       this.isTreeStatic = false;
       this.printIntrospectedAsRequestScoped();
@@ -500,7 +516,23 @@ export class InstanceWrapper<T = any> {
     return false;
   }
 
+  /**
+   * Whether `detachFromDependencies` was called, i.e., the wrapper is no
+   * longer in use (e.g., its module was removed from the container, or it
+   * served a single `ModuleRef#create()` call).
+   */
+  get isDetached(): boolean {
+    return this._isDetached;
+  }
+
+  /**
+   * Makes the dependencies of this wrapper (constructor, property and
+   * enhancer ones) forget it: that it depends on them, and the transient
+   * instances they hold for it. The wrapper stays detached, so that a load of
+   * it that is still running does not register it as a dependent again.
+   */
   public detachFromDependencies() {
+    this._isDetached = true;
     this.getDependencyWrappers().forEach(dependency => {
       dependencyTreeParents.get(dependency)?.delete(this);
       dependency.removeTransientInstancesOf(this);
@@ -563,14 +595,14 @@ export class InstanceWrapper<T = any> {
   }
 
   public mergeWith(provider: Provider) {
-    if (isValueProvider(provider)) {
+    if (Object.hasOwn(provider, 'useValue')) {
       this.metatype = null;
       this.inject = null;
 
       this.scope = Scope.DEFAULT;
 
       this.setInstanceByContextId(STATIC_CONTEXT, {
-        instance: provider.useValue,
+        instance: (provider as ValueProvider).useValue,
         isResolved: true,
         isPending: false,
       });
@@ -587,8 +619,14 @@ export class InstanceWrapper<T = any> {
     } else if (isFactoryProvider(provider)) {
       this.metatype = provider.useFactory;
       this.inject = provider.inject || [];
+      this.scope = provider.scope ?? Scope.DEFAULT;
+      this.durable = provider.durable;
+      if (this.scope === Scope.TRANSIENT && !this.transientMap) {
+        this.transientMap = new Map();
+      }
       this.resetStaticInstance();
     }
+    this.isAlias = false;
     this.resetDependencyTreeState();
   }
 
@@ -605,6 +643,9 @@ export class InstanceWrapper<T = any> {
   }
 
   private registerDependencyTreeParent(wrapper: InstanceWrapper) {
+    if (this._isDetached) {
+      return;
+    }
     if (wrapper instanceof InstanceWrapper) {
       const parents = dependencyTreeParents.get(wrapper) ?? new Set();
       parents.add(this);
@@ -613,11 +654,15 @@ export class InstanceWrapper<T = any> {
   }
 
   private getDependencyWrappers(): InstanceWrapper[] {
-    const { dependencies = [], properties = [] } =
-      this[INSTANCE_METADATA_SYMBOL];
+    const {
+      dependencies = [],
+      properties = [],
+      enhancers = [],
+    } = this[INSTANCE_METADATA_SYMBOL];
     return [
       ...dependencies,
       ...properties.map(({ wrapper }) => wrapper),
+      ...enhancers,
     ].filter(dependency => dependency instanceof InstanceWrapper);
   }
 
@@ -643,7 +688,11 @@ export class InstanceWrapper<T = any> {
     if (lookupRegistry.has(this[INSTANCE_ID_SYMBOL])) {
       return;
     }
+    if (!this.isTreeIntrospected) {
+      return;
+    }
     lookupRegistry.add(this[INSTANCE_ID_SYMBOL]);
+    this.isTreeIntrospected = false;
     this.isTreeStatic = undefined;
     this.isTreeDurable = undefined;
     dependencyTreeParents

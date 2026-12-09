@@ -1,7 +1,18 @@
 {
   "name": "@nestjs/microservices",
-  "version": "12.2.0",
-  "description": "Nest - modern, fast, powerful node.js web framework (@microservices)",
+  "version": "12.6.3",
+  "description": "Microservices for NestJS: message and event handlers over Kafka, RabbitMQ, NATS, Redis, MQTT, gRPC or TCP.",
+  "keywords": [
+    "nestjs",
+    "nest",
+    "microservices",
+    "kafka",
+    "rabbitmq",
+    "nats",
+    "redis",
+    "mqtt",
+    "grpc"
+  ],
   "author": "Kamil Mysliwiec",
   "license": "MIT",
   "type": "module",
@@ -27,11 +38,11 @@
   },
   "dependencies": {
     "iterare": "1.2.1",
-    "tslib": "2.8.1"
+    "tslib": "2.9.1"
   },
   "devDependencies": {
-    "@nestjs/common": "12.2.0",
-    "@nestjs/core": "12.2.0"
+    "@nestjs/common": "12.6.3",
+    "@nestjs/core": "12.6.3"
   },
   "peerDependencies": {
     "@grpc/grpc-js": "*",

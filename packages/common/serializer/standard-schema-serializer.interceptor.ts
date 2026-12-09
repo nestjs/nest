@@ -1,6 +1,5 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import { Observable } from 'rxjs';
-import { concatMap } from 'rxjs/operators';
+import { Observable, type OperatorFunction } from 'rxjs';
 import { Inject, Injectable, Optional } from '../decorators/core/index.js';
 import { StreamableFile } from '../file-stream/index.js';
 import {
@@ -8,6 +7,8 @@ import {
   ExecutionContext,
   NestInterceptor,
 } from '../interfaces/index.js';
+import { isStreamingBody } from '../utils/is-streaming-body.util.js';
+import { mapStreamingBody } from '../utils/map-streaming-body.util.js';
 import { isObject } from '../utils/shared.utils.js';
 import { CLASS_SERIALIZER_OPTIONS } from './class-serializer.constants.js';
 import { StandardSchemaSerializerContextOptions } from './standard-schema-serializer.interfaces.js';
@@ -20,6 +21,73 @@ interface PlainLiteralObject {
 // We need to deduplicate them here due to the circular dependency
 // between core and common packages
 const REFLECTOR = 'Reflector';
+
+interface WaitingValue<T> {
+  value: T;
+  next?: WaitingValue<T>;
+}
+
+/**
+ * `concatMap(project)` for a `project` that returns a promise: values are
+ * projected one at a time, in order. `concatMap()` `shift()`s each waiting
+ * value off an array of all the waiting ones, so a stream that emits many
+ * values at once (e.g. `from()` an array) took time quadratic in their
+ * number, without the event loop running in between. Here they wait in a
+ * linked list.
+ */
+function concatMapAsync<T, R>(
+  project: (value: T) => Promise<R>,
+): OperatorFunction<T, R> {
+  return source =>
+    new Observable<R>(subscriber => {
+      let head: WaitingValue<T> | undefined;
+      let tail: WaitingValue<T> | undefined;
+      let isProjecting = false;
+      let isSourceComplete = false;
+
+      const projectNext = () => {
+        if (subscriber.closed) {
+          return;
+        }
+        if (!head) {
+          isProjecting = false;
+          if (isSourceComplete) {
+            subscriber.complete();
+          }
+          return;
+        }
+        const { value } = head;
+        head = head.next;
+        isProjecting = true;
+        project(value).then(
+          result => {
+            subscriber.next(result);
+            projectNext();
+          },
+          err => subscriber.error(err),
+        );
+      };
+
+      subscriber.add(
+        source.subscribe({
+          next: value => {
+            const waiting: WaitingValue<T> = { value };
+            tail = head ? (tail!.next = waiting) : (head = waiting);
+            if (!isProjecting) {
+              projectNext();
+            }
+          },
+          error: err => subscriber.error(err),
+          complete: () => {
+            isSourceComplete = true;
+            if (!isProjecting) {
+              projectNext();
+            }
+          },
+        }),
+      );
+    });
+}
 
 /**
  * @publicApi
@@ -66,17 +134,30 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     const validateOptions =
       contextOptions?.validateOptions ?? this.defaultOptions.validateOptions;
 
+    // The router sends each object a stream yields as a line of JSON, so these
+    // are serialized as the stream yields them. Other transports leave what a
+    // stream yields to whatever consumes it (e.g. a GraphQL subscription).
+    const isHttp = context.getType?.() === 'http';
     return next
       .handle()
       .pipe(
-        concatMap(async (res: PlainLiteralObject | Array<PlainLiteralObject>) =>
-          this.serialize(res, schema, validateOptions),
+        concatMapAsync(
+          async (res: PlainLiteralObject | Array<PlainLiteralObject>) =>
+            isHttp && schema && isStreamingBody(res)
+              ? mapStreamingBody(res, chunk =>
+                  this.serialize(
+                    chunk as PlainLiteralObject,
+                    schema,
+                    validateOptions,
+                  ),
+                )
+              : this.serialize(res, schema, validateOptions),
         ),
       );
   }
 
   /**
-   * Serializes responses that are non-null objects nor streamable files.
+   * Serializes responses that are non-null objects nor streams.
    */
   serialize(
     response: PlainLiteralObject | Array<PlainLiteralObject>,
@@ -86,7 +167,12 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     | PlainLiteralObject
     | Array<PlainLiteralObject>
     | Promise<PlainLiteralObject | Array<PlainLiteralObject>> {
-    if (!schema || !isObject(response) || response instanceof StreamableFile) {
+    if (
+      !schema ||
+      !isObject(response) ||
+      response instanceof StreamableFile ||
+      isStreamingBody(response)
+    ) {
       return response;
     }
 

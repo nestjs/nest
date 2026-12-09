@@ -1,7 +1,20 @@
 {
   "name": "@nestjs/core",
-  "version": "12.2.0",
-  "description": "Nest - modern, fast, powerful node.js web framework (@core)",
+  "version": "12.6.3",
+  "description": "The core of NestJS, a TypeScript framework for Node.js backends: modules, dependency injection and the request pipeline, on Express, Fastify or node:http.",
+  "keywords": [
+    "nestjs",
+    "nest",
+    "framework",
+    "web-framework",
+    "typescript",
+    "node",
+    "nodejs",
+    "backend",
+    "api",
+    "rest-api",
+    "dependency-injection"
+  ],
   "author": "Kamil Mysliwiec",
   "license": "MIT",
   "type": "module",
@@ -30,14 +43,15 @@
     "access": "public"
   },
   "dependencies": {
+    "@standard-schema/spec": "1.1.0",
     "fast-safe-stringify": "2.1.1",
     "iterare": "1.2.1",
     "path-to-regexp": "8.4.2",
-    "tslib": "2.8.1",
+    "tslib": "2.9.1",
     "uid": "2.0.2"
   },
   "devDependencies": {
-    "@nestjs/common": "12.2.0"
+    "@nestjs/common": "12.6.3"
   },
   "peerDependencies": {
     "@nestjs/common": "^12.0.0",

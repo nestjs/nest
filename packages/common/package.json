@@ -1,7 +1,16 @@
 {
   "name": "@nestjs/common",
-  "version": "12.2.0",
-  "description": "Nest - modern, fast, powerful node.js web framework (@common)",
+  "version": "12.6.3",
+  "description": "Decorators, pipes, exceptions and utilities for NestJS applications: @Controller(), @Injectable(), @Body(), ValidationPipe, HttpException and more.",
+  "keywords": [
+    "nestjs",
+    "nest",
+    "framework",
+    "typescript",
+    "decorators",
+    "validation",
+    "backend"
+  ],
   "author": "Kamil Mysliwiec",
   "homepage": "https://nestjs.com",
   "funding": {
@@ -28,10 +37,10 @@
   },
   "dependencies": {
     "@standard-schema/spec": "1.1.0",
-    "file-type": "22.1.1",
+    "file-type": "22.3.0",
     "iterare": "1.2.1",
     "load-esm": "1.0.3",
-    "tslib": "2.8.1",
+    "tslib": "2.9.1",
     "uid": "2.0.2"
   },
   "peerDependencies": {

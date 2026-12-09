@@ -39,11 +39,11 @@ export class SocketModule<
   private readonly socketsContainer = new SocketsContainer();
   private applicationConfig: ApplicationConfig;
   private webSocketsController: WebSocketsController;
-  private isAdapterInitialized: boolean;
   private adapterInitPromise: Promise<void> | null = null;
   private httpServer: THttpServer | undefined;
   private appOptions: TAppOptions;
   private injector: Injector;
+  private isAcceptingClients = true;
 
   public register(
     container: NestContainer,
@@ -57,7 +57,7 @@ export class SocketModule<
     this.httpServer = httpServer;
 
     this.injector = new Injector({
-      preview: container.contextOptions?.preview!,
+      preview: container.contextOptions?.preview ?? false,
       instanceDecorator:
         container.contextOptions?.instrument?.instanceDecorator,
     });
@@ -71,6 +71,7 @@ export class SocketModule<
     const serverProvider = new SocketServerProvider(
       this.socketsContainer,
       applicationConfig,
+      !!httpServer,
     );
     this.webSocketsController = new WebSocketsController(
       serverProvider,
@@ -81,6 +82,7 @@ export class SocketModule<
       exceptionFiltersContext,
       graphInspector,
       this.appOptions,
+      () => this.isAcceptingClients,
     );
     const modules = container.getModules();
     return Promise.all(
@@ -113,19 +115,38 @@ export class SocketModule<
     if (!metadataKeys.includes(GATEWAY_METADATA)) {
       return;
     }
-    if (!this.isAdapterInitialized) {
-      // Memoize the initialization promise so concurrent gateway connections
-      // share a single adapter instead of racing to create their own.
-      this.adapterInitPromise ??= this.initializeAdapter();
-      await this.adapterInitPromise;
-    }
+    // Memoize the initialization promise so concurrent gateway connections
+    // share a single adapter instead of racing to create their own. Every
+    // gateway waits for it, even once the adapter is ready, so that gateways
+    // connect in the order they are declared in: of gateways that share a
+    // server, the one connected first creates it with its own options.
+    this.adapterInitPromise ??= this.initializeAdapter();
+    await this.adapterInitPromise;
     this.webSocketsController.connectGatewayToServer(
       wrapper as InstanceWrapper<NestGateway>,
       moduleName,
     );
   }
 
+  /**
+   * Makes the gateways turn away the clients that connect to them, until
+   * "acceptClients()" is called. The servers of the gateways are created, and
+   * those with their own port are listening, as soon as the gateways are
+   * registered. The application calls this before it registers them, and
+   * "acceptClients()" once its lifecycle hooks ("onModuleInit",
+   * "onApplicationBootstrap") have completed, so that no client is served by
+   * providers that are not initialized yet.
+   */
+  public rejectClients() {
+    this.isAcceptingClients = false;
+  }
+
+  public acceptClients() {
+    this.isAcceptingClients = true;
+  }
+
   public async close(): Promise<any> {
+    this.rejectClients();
     if (!this.applicationConfig) {
       return;
     }
@@ -139,7 +160,7 @@ export class SocketModule<
         .filter(({ server }) => server)
         .map(async ({ server }) => adapter.close(server)),
     );
-    await (adapter as AbstractWsAdapter)?.dispose();
+    await (adapter as AbstractWsAdapter).dispose?.();
 
     this.socketsContainer.clear();
   }
@@ -151,7 +172,6 @@ export class SocketModule<
     if (adapter) {
       (adapter as AbstractWsAdapter).forceCloseConnections =
         forceCloseConnections!;
-      this.isAdapterInitialized = true;
       return;
     }
     const { IoAdapter } = await loadAdapter(
@@ -162,8 +182,6 @@ export class SocketModule<
     const ioAdapter = new IoAdapter(this.httpServer);
     ioAdapter.forceCloseConnections = forceCloseConnections;
     this.applicationConfig.setIoAdapter(ioAdapter);
-
-    this.isAdapterInitialized = true;
   }
 
   private getContextCreator(

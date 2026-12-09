@@ -1,8 +1,12 @@
 import { iterate } from 'iterare';
+import { getClassRef } from '../helpers/class-ref-registry.js';
 import { ContextCreator } from '../helpers/context-creator.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
 import { NestContainer } from '../injector/container.js';
-import { InstanceWrapper } from '../injector/instance-wrapper.js';
+import {
+  type InstancePerContext,
+  InstanceWrapper,
+} from '../injector/instance-wrapper.js';
 import {
   FILTER_CATCH_EXCEPTIONS,
   isEmpty,
@@ -44,19 +48,39 @@ export class BaseExceptionFilterContext extends ContextCreator {
     contextId = STATIC_CONTEXT,
     inquirerId?: string,
   ): ExceptionFilter | null {
-    const isObject = !!(filter as ExceptionFilter).catch;
-    if (isObject) {
-      return filter as ExceptionFilter;
+    if (!isFunction(filter)) {
+      return filter;
     }
     const instanceWrapper = this.getInstanceByMetatype(filter as Type<unknown>);
     if (!instanceWrapper) {
-      return null;
+      return this.pickEnhancer<ExceptionFilter>(filter, null, 'catch');
     }
     const instanceHost = instanceWrapper.getInstanceByContextId(
       this.getContextId(contextId, instanceWrapper),
       inquirerId,
     );
-    return instanceHost && instanceHost.instance;
+    if (instanceHost && !this.isInstantiated(instanceWrapper, instanceHost)) {
+      return null;
+    }
+    return this.pickEnhancer<ExceptionFilter>(
+      filter,
+      instanceHost && instanceHost.instance,
+      'catch',
+    );
+  }
+
+  /**
+   * A filter class that has not been instantiated in a context (or for an
+   * inquirer) is represented there by an object created from its prototype,
+   * e.g. a request-scoped filter of a controller that failed to resolve for
+   * the request. Its "catch()" would run without its constructor having been
+   * called, i.e. without its dependencies.
+   */
+  protected isInstantiated(
+    instanceWrapper: InstanceWrapper,
+    instanceHost: InstancePerContext<unknown>,
+  ): boolean {
+    return instanceWrapper.isNotMetatype || !!instanceHost.isConstructorCalled;
   }
 
   public getInstanceByMetatype(
@@ -74,9 +98,18 @@ export class BaseExceptionFilterContext extends ContextCreator {
   }
 
   public reflectCatchExceptions(instance: ExceptionFilter): Type<any>[] {
-    const prototype = Object.getPrototypeOf(instance);
+    // `@Catch()` also stores the types on the prototype of the filter class,
+    // because the "constructor" of that prototype may name another class (see
+    // `getClassRef`), and a filter the application instantiated itself is not
+    // a registered class. The class lookup serves filters that an older
+    // `@Catch()` decorated.
     return (
-      Reflect.getMetadata(FILTER_CATCH_EXCEPTIONS, prototype.constructor) || []
+      Reflect.getMetadata(
+        FILTER_CATCH_EXCEPTIONS,
+        Object.getPrototypeOf(instance),
+      ) ??
+      Reflect.getMetadata(FILTER_CATCH_EXCEPTIONS, getClassRef(instance)) ??
+      []
     );
   }
 }

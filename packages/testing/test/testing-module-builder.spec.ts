@@ -1,8 +1,10 @@
 import {
+  Controller,
   Module as ModuleDecorator,
   Inject,
   Injectable,
   Scope,
+  UseGuards,
 } from '@nestjs/common';
 import { UndefinedDependencyException } from '@nestjs/core/errors/exceptions/undefined-dependency.exception.js';
 import {
@@ -142,6 +144,81 @@ describe('TestingModuleBuilder', () => {
     });
   });
 
+  describe('instrument', () => {
+    function createInstrument() {
+      const decorated = new WeakSet<object>();
+      return {
+        decorated,
+        instrument: {
+          instanceDecorator: (instance: unknown) => {
+            if (typeof instance === 'object' && instance !== null) {
+              decorated.add(instance);
+            }
+            return instance;
+          },
+        },
+      };
+    }
+
+    it('should decorate providers with the instanceDecorator', async () => {
+      @Injectable()
+      class Service {}
+
+      const { decorated, instrument } = createInstrument();
+      const module = await Test.createTestingModule(
+        { providers: [Service] },
+        { instrument },
+      ).compile();
+
+      expect(decorated.has(module.get(Service))).toBe(true);
+    });
+
+    it('should decorate overridden providers', async () => {
+      @Injectable()
+      class Service {}
+      @Injectable()
+      class FakeService {}
+
+      const { decorated, instrument } = createInstrument();
+      const module = await Test.createTestingModule(
+        { providers: [Service] },
+        { instrument },
+      )
+        .overrideProvider(Service)
+        .useClass(FakeService)
+        .compile();
+
+      const service = module.get(Service);
+      expect(service).toBeInstanceOf(FakeService);
+      expect(decorated.has(service)).toBe(true);
+    });
+
+    it('should decorate request-scoped providers when they are resolved', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class RequestService {}
+
+      const { decorated, instrument } = createInstrument();
+      const module = await Test.createTestingModule(
+        { providers: [RequestService] },
+        { instrument },
+      ).compile();
+
+      expect(decorated.has(await module.resolve(RequestService))).toBe(true);
+    });
+
+    it('should not decorate anything without the option', async () => {
+      @Injectable()
+      class Service {}
+
+      const { decorated } = createInstrument();
+      const module = await Test.createTestingModule({
+        providers: [Service],
+      }).compile();
+
+      expect(decorated.has(module.get(Service))).toBe(false);
+    });
+  });
+
   describe('compile', () => {
     it('should return a TestingModule instance', async () => {
       @ModuleDecorator({})
@@ -181,6 +258,54 @@ describe('TestingModuleBuilder', () => {
         .compile();
 
       expect(module.get('DATABASE_CONNECTION')).toBe('mock-db');
+    });
+
+    it('should support overriding a provider with useValue undefined', async () => {
+      const constructed = vi.fn();
+
+      @Injectable()
+      class Foo {
+        constructor() {
+          constructed();
+        }
+      }
+
+      @ModuleDecorator({ providers: [Foo] })
+      class TestModule {}
+
+      const module = await Test.createTestingModule({
+        imports: [TestModule],
+      })
+        .overrideProvider(Foo)
+        .useValue(undefined)
+        .compile();
+
+      expect(module.get(Foo)).toBeUndefined();
+      expect(constructed).not.toHaveBeenCalled();
+    });
+
+    it('should support overriding a provider with useValue null', async () => {
+      const constructed = vi.fn();
+
+      @Injectable()
+      class Foo {
+        constructor() {
+          constructed();
+        }
+      }
+
+      @ModuleDecorator({ providers: [Foo] })
+      class TestModule {}
+
+      const module = await Test.createTestingModule({
+        imports: [TestModule],
+      })
+        .overrideProvider(Foo)
+        .useValue(null)
+        .compile();
+
+      expect(module.get(Foo)).toBeNull();
+      expect(constructed).not.toHaveBeenCalled();
     });
 
     it('should support overriding a provider with useClass', async () => {
@@ -248,6 +373,35 @@ describe('TestingModuleBuilder', () => {
       expect(first).not.toBe(second);
     });
 
+    it('should support overriding a request-scoped provider with useFactory', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class OriginalService {}
+
+      @Injectable()
+      class Consumer {
+        constructor(@Inject('SERVICE') readonly service: unknown) {}
+      }
+
+      @ModuleDecorator({
+        providers: [
+          { provide: 'SERVICE', useClass: OriginalService },
+          Consumer,
+        ],
+      })
+      class TestModule {}
+
+      const mock = { mocked: true };
+      const module = await Test.createTestingModule({
+        imports: [TestModule],
+      })
+        .overrideProvider('SERVICE')
+        .useFactory({ factory: () => mock })
+        .compile();
+
+      expect(module.get('SERVICE')).toBe(mock);
+      expect(module.get(Consumer).service).toBe(mock);
+    });
+
     it('should support overriding a value provider with useClass', async () => {
       @ModuleDecorator({
         providers: [{ provide: 'SERVICE', useValue: 'real-service' }],
@@ -280,6 +434,106 @@ describe('TestingModuleBuilder', () => {
         .compile();
 
       expect(module.get('SERVICE')).toBe('mock-service');
+    });
+
+    it('should run the lifecycle hooks of the class that overrides a useExisting provider', async () => {
+      const onModuleInitStub = vi.fn();
+      const onModuleDestroyStub = vi.fn();
+
+      class OriginalService {}
+
+      class MockService {
+        onModuleInit() {
+          onModuleInitStub();
+        }
+
+        onModuleDestroy() {
+          onModuleDestroyStub();
+        }
+      }
+
+      @ModuleDecorator({
+        providers: [
+          OriginalService,
+          { provide: 'SERVICE', useExisting: OriginalService },
+        ],
+      })
+      class TestModule {}
+
+      const module = await Test.createTestingModule({
+        imports: [TestModule],
+      })
+        .overrideProvider('SERVICE')
+        .useClass(MockService)
+        .compile();
+
+      await module.init();
+      await module.close();
+
+      expect(module.get('SERVICE')).toBeInstanceOf(MockService);
+      expect(onModuleInitStub).toHaveBeenCalledOnce();
+      expect(onModuleDestroyStub).toHaveBeenCalledOnce();
+    });
+
+    describe('when a class is both a provider and a guard', () => {
+      class AuthGuard {
+        canActivate() {
+          return true;
+        }
+      }
+
+      @Controller()
+      @UseGuards(AuthGuard)
+      class TestController {}
+
+      @ModuleDecorator({
+        controllers: [TestController],
+        providers: [AuthGuard],
+      })
+      class TestModule {}
+
+      const providerMock = { canActivate: () => true };
+      const guardMock = { canActivate: () => false };
+
+      const getInstances = (testingModule: TestingModule) => {
+        const moduleRef = [
+          ...testingModule['container'].getModules().values(),
+        ].find(moduleRef => moduleRef.metatype === TestModule)!;
+        return {
+          provider: moduleRef.getProviderByKey(AuthGuard).instance,
+          guard: moduleRef.injectables.get(AuthGuard)!.instance,
+        };
+      };
+
+      it('should apply both overrides when the provider is overridden first', async () => {
+        const module = await Test.createTestingModule({
+          imports: [TestModule],
+        })
+          .overrideProvider(AuthGuard)
+          .useValue(providerMock)
+          .overrideGuard(AuthGuard)
+          .useValue(guardMock)
+          .compile();
+
+        const { provider, guard } = getInstances(module);
+        expect(provider).toBe(providerMock);
+        expect(guard).toBe(guardMock);
+      });
+
+      it('should apply both overrides when the guard is overridden first', async () => {
+        const module = await Test.createTestingModule({
+          imports: [TestModule],
+        })
+          .overrideGuard(AuthGuard)
+          .useValue(guardMock)
+          .overrideProvider(AuthGuard)
+          .useValue(providerMock)
+          .compile();
+
+        const { provider, guard } = getInstances(module);
+        expect(provider).toBe(providerMock);
+        expect(guard).toBe(guardMock);
+      });
     });
 
     it('should use mocker for unresolved providers', async () => {

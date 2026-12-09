@@ -1,8 +1,5 @@
 import { type Abstract, Scope, type Type } from '@nestjs/common';
-import {
-  InvalidClassScopeException,
-  UnknownElementException,
-} from '../errors/exceptions/index.js';
+import { InvalidClassScopeException } from '../errors/exceptions/index.js';
 import { Injector } from './injector.js';
 import { InstanceLink, InstanceLinksHost } from './instance-links-host.js';
 import { ContextId } from './instance-wrapper.js';
@@ -42,6 +39,9 @@ export abstract class AbstractInstanceResolver {
     return pluckInstance(instanceLinkOrArray);
   }
 
+  /**
+   * Resolves a registered provider, including falsy values returned by factories.
+   */
   protected async resolvePerContext<TInput = any, TResult = TInput>(
     typeOrToken: Type<TInput> | Abstract<TInput> | string | symbol,
     contextModule: Module,
@@ -58,23 +58,25 @@ export abstract class AbstractInstanceResolver {
         });
 
     const pluckInstance = async (instanceLink: InstanceLink) => {
-      const { wrapperRef, collection } = instanceLink;
+      let { wrapperRef, collection } = instanceLink;
+      if (wrapperRef.isAlias) {
+        // An alias (`useExisting`) is default-scoped whatever the scope of
+        // the provider it stands for, so that provider is resolved instead
+        wrapperRef = this.injector.getAliasedWrapper(wrapperRef);
+        collection = wrapperRef.host?.providers ?? collection;
+      }
       if (wrapperRef.isDependencyTreeStatic() && !wrapperRef.isTransient) {
         return wrapperRef.instance;
       }
 
       const ctorHost = wrapperRef.instance || { constructor: typeOrToken };
-      const instance = await this.injector.loadPerContext(
+      return this.injector.loadPerContext(
         ctorHost,
         wrapperRef.host!,
         collection,
         contextId,
         wrapperRef,
       );
-      if (!instance) {
-        throw new UnknownElementException();
-      }
-      return instance;
     };
 
     if (Array.isArray(instanceLinkOrArray)) {
