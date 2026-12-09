@@ -770,7 +770,7 @@ describe('WsAdapter', () => {
       });
     }
 
-    function expectReject(pathname: string) {
+    function expectReject(pathname: string, statusCode?: number) {
       return new Promise<void>((resolve, reject) => {
         const ws = new WebSocket(`ws://127.0.0.1:${port}${pathname}`);
         sockets.push(ws);
@@ -778,7 +778,15 @@ describe('WsAdapter', () => {
           reject(new Error(`Should not connect to ${pathname}`)),
         );
         ws.once('error', () => resolve());
-        ws.once('unexpected-response', () => resolve());
+        ws.once('unexpected-response', (_request, response) =>
+          statusCode === undefined || response.statusCode === statusCode
+            ? resolve()
+            : reject(
+                new Error(
+                  `Expected ${pathname} to be answered with ${statusCode}, got ${response.statusCode}`,
+                ),
+              ),
+        );
         ws.once('close', () => resolve());
       });
     }
@@ -856,9 +864,12 @@ describe('WsAdapter', () => {
       await expectReject('/CHAT/room-1/socket');
     });
 
-    it('should reject malformed percent-encoding with a 400', async () => {
+    it('should reject malformed percent-encoding with a 500, without telling the client what failed', async () => {
       adapter.create(0, { path: '/chat/:roomId/socket' });
-      await expectReject('/chat/%E0%A4%A/socket');
+      // The path is decoded while it is matched, which throws on what the
+      // client sent. Like any other failure of an upgrade, that is for the
+      // logs, so the client is only told that the handshake failed.
+      await expectReject('/chat/%E0%A4%A/socket', 500);
     });
 
     it('should match a dynamic path on a separate HTTP port', async () => {
