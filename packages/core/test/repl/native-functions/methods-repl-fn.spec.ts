@@ -83,13 +83,13 @@ Methods:
 `);
       });
 
-      it('should print the methods of the class the token is provided with', () => {
+      it('should print instance and prototype methods of the resolved class', () => {
         abstract class AbstractLogger {
           abstract log(message: string): void;
         }
         class PinoLogger extends AbstractLogger {
+          flush = () => {};
           log() {}
-          flush() {}
         }
         let outputText = '';
 
@@ -104,8 +104,8 @@ Methods:
         expect(mockApp.get).toHaveBeenCalledWith(AbstractLogger);
         expect(outputText).toBe(`
 Methods:
- ◻ log
  ◻ flush
+ ◻ log
 
 `);
       });
