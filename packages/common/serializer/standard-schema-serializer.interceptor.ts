@@ -1,4 +1,7 @@
-import type { StandardSchemaV1 } from '@standard-schema/spec';
+import type {
+  StandardJSONSchemaV1,
+  StandardSchemaV1,
+} from '@standard-schema/spec';
 import { Observable, type OperatorFunction } from 'rxjs';
 import { Inject, Injectable, Optional } from '../decorators/core/index.js';
 import { StreamableFile } from '../file-stream/index.js';
@@ -9,6 +12,7 @@ import {
 } from '../interfaces/index.js';
 import { isStreamingBody } from '../utils/is-streaming-body.util.js';
 import { mapStreamingBody } from '../utils/map-streaming-body.util.js';
+import { pickJsonSchemaProperties } from '../utils/pick-json-schema-properties.util.js';
 import { isObject } from '../utils/shared.utils.js';
 import { CLASS_SERIALIZER_OPTIONS } from './class-serializer.constants.js';
 import { StandardSchemaSerializerContextOptions } from './standard-schema-serializer.interfaces.js';
@@ -103,6 +107,22 @@ export interface StandardSchemaSerializerInterceptorOptions {
    * Can be overridden per-handler via `@SerializeOptions({ validateOptions })`.
    */
   validateOptions?: StandardSchemaV1.Options;
+  /**
+   * Called when a response does not match the schema. If it returns, the
+   * response is not failed: it is sent with only the properties the schema
+   * declares (taken from its Standard JSON Schema), so nothing undeclared
+   * gets out. The values themselves are sent as they are. Throw from the
+   * handler to fail the request instead.
+   *
+   * A schema that cannot give its JSON Schema still fails the request.
+   *
+   * @param issues The issues returned by the standard schema validation
+   * @param context The execution context, when called from `intercept()`
+   */
+  onIssues?: (
+    issues: readonly StandardSchemaV1.Issue[],
+    context?: ExecutionContext,
+  ) => void | Promise<void>;
 }
 
 /**
@@ -114,7 +134,7 @@ export interface StandardSchemaSerializerInterceptorOptions {
  *
  * When a schema is present, the interceptor validates/transforms the response
  * through the schema's `~standard.validate()` method. If validation fails,
- * the issues are thrown as an error.
+ * the issues are thrown as an error, unless the `onIssues` option is set.
  *
  * @see [Standard Schema](https://github.com/standard-schema/standard-schema)
  *
@@ -149,9 +169,10 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
                     chunk as PlainLiteralObject,
                     schema,
                     validateOptions,
+                    context,
                   ),
                 )
-              : this.serialize(res, schema, validateOptions),
+              : this.serialize(res, schema, validateOptions, context),
         ),
       );
   }
@@ -163,6 +184,7 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     response: PlainLiteralObject | Array<PlainLiteralObject>,
     schema: StandardSchemaV1 | undefined,
     validateOptions?: StandardSchemaV1.Options,
+    context?: ExecutionContext,
   ):
     | PlainLiteralObject
     | Array<PlainLiteralObject>
@@ -179,16 +201,17 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     return Array.isArray(response)
       ? Promise.all(
           response.map(item =>
-            this.transformToPlain(item, schema, validateOptions),
+            this.transformToPlain(item, schema, validateOptions, context),
           ),
         )
-      : this.transformToPlain(response, schema, validateOptions);
+      : this.transformToPlain(response, schema, validateOptions, context);
   }
 
   async transformToPlain(
     plainOrClass: any,
     schema: StandardSchemaV1,
     validateOptions?: StandardSchemaV1.Options,
+    context?: ExecutionContext,
   ): Promise<PlainLiteralObject> {
     if (!plainOrClass) {
       return plainOrClass;
@@ -200,11 +223,39 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     );
 
     if (result.issues) {
+      const { onIssues } = this.defaultOptions;
+      if (onIssues) {
+        await onIssues(result.issues, context);
+        const jsonSchema = this.toJsonSchema(schema);
+        if (jsonSchema) {
+          return pickJsonSchemaProperties(
+            plainOrClass,
+            jsonSchema,
+          ) as PlainLiteralObject;
+        }
+      }
       throw new Error(
         `Serialization failed: ${result.issues.map(i => i.message).join(', ')}`,
       );
     }
     return result.value as PlainLiteralObject;
+  }
+
+  /**
+   * The JSON Schema of what the schema outputs, when it implements Standard
+   * JSON Schema and can represent itself in it.
+   */
+  protected toJsonSchema(
+    schema: StandardSchemaV1,
+  ): Record<string, unknown> | undefined {
+    const { jsonSchema } = schema[
+      '~standard'
+    ] as Partial<StandardJSONSchemaV1.Props>;
+    try {
+      return jsonSchema?.output({ target: 'draft-2020-12' });
+    } catch {
+      return undefined;
+    }
   }
 
   protected getContextOptions(

@@ -376,6 +376,95 @@ describe('StandardSchemaSerializerInterceptor', () => {
       });
     });
 
+    describe('when onIssues is provided', () => {
+      const issues = [{ message: 'invalid email' }];
+      const response = { id: 1, email: 'nope', password: 'secret' };
+      const jsonSchema = {
+        type: 'object',
+        properties: { id: { type: 'number' }, email: { type: 'string' } },
+        additionalProperties: false,
+      };
+      const failing = (output?: () => Record<string, unknown>) => {
+        const schema: any = createSchema(() => ({ issues }));
+        if (output) {
+          schema['~standard'].jsonSchema = { input: output, output };
+        }
+        return schema as StandardSchemaV1;
+      };
+
+      beforeEach(() => {
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of(response),
+        );
+      });
+
+      it('should send only the properties the schema declares', async () => {
+        const onIssues = vi.fn();
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: failing(() => jsonSchema),
+          onIssues,
+        });
+
+        const result = await lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        );
+
+        expect(result).toEqual({ id: 1, email: 'nope' });
+        expect(onIssues).toHaveBeenCalledWith(issues, mockExecutionContext);
+      });
+
+      it('should fail with the error the handler throws', async () => {
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: failing(() => jsonSchema),
+          onIssues: () => {
+            throw new Error('custom');
+          },
+        });
+
+        await expect(
+          lastValueFrom(
+            interceptor.intercept(mockExecutionContext, mockCallHandler),
+          ),
+        ).rejects.toThrow('custom');
+      });
+
+      it('should still fail when the schema has no JSON Schema', async () => {
+        const onIssues = vi.fn();
+        for (const schema of [
+          failing(),
+          failing(() => {
+            throw new Error('unsupported');
+          }),
+        ]) {
+          interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+            schema,
+            onIssues,
+          });
+          await expect(
+            lastValueFrom(
+              interceptor.intercept(mockExecutionContext, mockCallHandler),
+            ),
+          ).rejects.toThrow('Serialization failed: invalid email');
+        }
+        expect(onIssues).toHaveBeenCalledTimes(2);
+      });
+
+      it('should not be called when validation passes', async () => {
+        const onIssues = vi.fn();
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: createSchema(value => ({ value })),
+          onIssues,
+        });
+
+        const result = await lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        );
+
+        expect(result).toBe(response);
+        expect(onIssues).not.toHaveBeenCalled();
+      });
+    });
+
     describe('when async schema is used', () => {
       it('should resolve the async validation result', async () => {
         const schema = createSchema(async value => ({
