@@ -168,6 +168,7 @@ describe('ServerNats', () => {
       });
 
       it('should wait for "gracePeriod" at most', async () => {
+        vi.useFakeTimers();
         const waitSpy = vi
           .spyOn(untypedServer, 'waitForHandlersInFlight')
           .mockResolvedValue(undefined);
@@ -213,6 +214,53 @@ describe('ServerNats', () => {
         finish();
         await closing;
         expect(natsClient.close).toHaveBeenCalledOnce();
+      });
+
+      describe('when both the drain and a handler are slow', () => {
+        const startStuckHandler = () => {
+          untypedServer.messageHandlers = new Map([
+            [
+              'stuck',
+              Object.assign(() => new Promise<void>(() => {}), {
+                isEventHandler: true,
+              }),
+            ],
+          ]);
+          void server.handleEvent(
+            'stuck',
+            { pattern: 'stuck', data: null },
+            new BaseRpcContext([]),
+          );
+        };
+
+        it('should close within one "gracePeriod"', async () => {
+          vi.useFakeTimers();
+          untypedServer.options.gracePeriod = 1000;
+          subscriptions[0].drain.mockReturnValue(
+            new Promise(resolve => setTimeout(resolve, 600)),
+          );
+          startStuckHandler();
+
+          const closing = server.close();
+          await vi.advanceTimersByTimeAsync(999);
+          expect(natsClient.close).not.toHaveBeenCalled();
+
+          await vi.advanceTimersByTimeAsync(1);
+          await closing;
+          expect(natsClient.close).toHaveBeenCalledOnce();
+        });
+
+        it('should not wait for the handlers once the drain took the whole "gracePeriod"', async () => {
+          vi.useFakeTimers();
+          untypedServer.options.gracePeriod = 1000;
+          subscriptions[0].drain.mockReturnValue(new Promise(() => {}));
+          startStuckHandler();
+
+          const closing = server.close();
+          await vi.advanceTimersByTimeAsync(1000);
+          await closing;
+          expect(natsClient.close).toHaveBeenCalledOnce();
+        });
       });
 
       it('should close after "gracePeriod" when a handler is still running', async () => {
