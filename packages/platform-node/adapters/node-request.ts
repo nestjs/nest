@@ -17,6 +17,7 @@ import { isAbsolute } from 'path';
 import send from 'send';
 import { Readable } from 'stream';
 import typeIs from 'type-is';
+import { types } from 'util';
 import { getRoutingPath } from '../router/utils.js';
 import { getHostname } from './utils/hostname.util.js';
 import { onResponseClose } from './utils/on-response-close.util.js';
@@ -460,9 +461,10 @@ export class NodeResponse<
 
   /**
    * Sends a response: objects, numbers and booleans as JSON, buffers, typed
-   * arrays and `DataView`s as binary, a `Readable` stream piped as binary,
-   * anything else as text. Unlike Express, strings default to `text/plain` (as
-   * with the values route handlers return) and streams are not sent as JSON;
+   * arrays, `DataView`s and `ArrayBuffer`s as binary, a `Readable` stream
+   * piped as binary, anything else as text. Unlike Express, strings default
+   * to `text/plain` (as with the values route handlers return) and streams
+   * are not sent as JSON;
    * set the `Content-Type` first to send HTML.
    */
   send(body?: unknown): this {
@@ -478,7 +480,7 @@ export class NodeResponse<
     } else if (typeof body === 'string') {
       setTextContentType(this, 'text/plain; charset=utf-8');
       endWithBody(this, body);
-    } else if (ArrayBuffer.isView(body)) {
+    } else if (isBinaryBody(body)) {
       if (!this.hasHeader('Content-Type')) {
         this.setHeader('Content-Type', 'application/octet-stream');
       }
@@ -872,13 +874,26 @@ function escapeHtml(text: string) {
 }
 
 /**
- * The bytes of a `Buffer`, a typed array or a `DataView`, which are sent as
- * binary (as Fastify does) rather than serialized to JSON.
+ * Whether a body is binary data: a `Buffer`, a typed array, a `DataView` or
+ * a bare `ArrayBuffer`. The last is not a view, so it would otherwise be
+ * serialized to JSON as `{}` and its bytes lost.
  */
-export function toBytes(view: ArrayBufferView): Uint8Array {
-  return view instanceof Uint8Array
-    ? view
-    : new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+export function isBinaryBody(
+  body: unknown,
+): body is ArrayBufferView | ArrayBufferLike {
+  return ArrayBuffer.isView(body) || types.isAnyArrayBuffer(body);
+}
+
+/**
+ * The bytes of a binary body (see {@link isBinaryBody}), which are sent as
+ * they are (as Fastify does for views) rather than serialized to JSON.
+ */
+export function toBytes(body: ArrayBufferView | ArrayBufferLike): Uint8Array {
+  return ArrayBuffer.isView(body)
+    ? body instanceof Uint8Array
+      ? body
+      : new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+    : new Uint8Array(body);
 }
 
 // With an explicit "Content-Length", which Node.js leaves out in answer to

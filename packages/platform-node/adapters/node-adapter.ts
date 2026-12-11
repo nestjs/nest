@@ -63,6 +63,7 @@ import { createRequestClass } from './configured-request.js';
 import { type NodeViewOptions, ViewRenderer } from '../views/view-renderer.js';
 import {
   endWithoutBody,
+  isBinaryBody,
   NodeRequest,
   NodeResponse,
   ROUTE_ERROR_HANDLER,
@@ -321,6 +322,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
         // A custom error body (e.g. "new HttpException({ ... }, 404)") need
         // not have a "statusCode" of its own
         (isObject(body) &&
+          !isBinaryBody(body) &&
           !isNil(statusCode) &&
           statusCode >= HttpStatus.BAD_REQUEST))
     ) {
@@ -336,12 +338,13 @@ export class NodeAdapter extends AbstractHttpAdapter<
       response.send !== NodeResponse.prototype.send ||
       response.json !== NodeResponse.prototype.json
     ) {
-      return isObject(body) && !ArrayBuffer.isView(body)
+      return isObject(body) && !isBinaryBody(body)
         ? response.json(body)
-        : response.send(ArrayBuffer.isView(body) ? body : String(body));
+        : response.send(isBinaryBody(body) ? body : String(body));
     }
-    // Buffers, typed arrays and DataViews go out as binary, as with Fastify
-    if (ArrayBuffer.isView(body)) {
+    // Buffers, typed arrays, DataViews and ArrayBuffers go out as binary,
+    // as with Fastify
+    if (isBinaryBody(body)) {
       return this.writeBody(
         response,
         toBytes(body),

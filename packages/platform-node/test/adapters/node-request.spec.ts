@@ -1186,6 +1186,10 @@ describe('NodeResponse', () => {
         kind: 'a DataView',
         body: new DataView(new Uint8Array([9, 0, 1, 2, 255, 9]).buffer, 1, 4),
       },
+      {
+        kind: 'an ArrayBuffer',
+        body: new Uint8Array([0, 1, 2, 255]).buffer,
+      },
     ])('should send $kind as binary', async ({ body }) => {
       const response = await respond((req, res) => res.send(body));
 
