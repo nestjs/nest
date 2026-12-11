@@ -20,6 +20,7 @@ import {
   ERROR_EVENT,
 } from '@nestjs/websockets/internal';
 import type { MessageMappingProperties } from '@nestjs/websockets';
+import { match } from 'path-to-regexp';
 import { mergeMapBounded } from '../utils/merge-map-bounded.util.js';
 
 enum READY_STATE {
@@ -120,6 +121,14 @@ const DEFAULT_GRACE_PERIOD = 10000;
 const MAX_TIMEOUT = 2_147_483_647;
 const WS_GOING_AWAY_CODE = 1001;
 const WS_GOING_AWAY_REASON = 'Going Away';
+// `WS_PATH_PARAMS` of `@nestjs/websockets`, the key the path params of a client
+// are stored under. Taken from the symbol registry rather than imported, so
+// that this package still loads with an older `@nestjs/websockets`.
+const WS_PATH_PARAMS = Symbol.for('nestjs:ws-path-params');
+
+function isDynamicPath(path: string): boolean {
+  return path.includes(':') || path.includes('*') || path.includes('{');
+}
 
 /**
  * A limit that is missing, or that is not a number (e.g. NaN from
@@ -836,19 +845,31 @@ export class WsAdapter extends AbstractWsAdapter {
 
         let isRequestDelegated = false;
         for (const wsServer of wsServersCollection) {
-          if (pathname === wsServer.path) {
-            if (this.closingServers.has(wsServer)) {
-              this.abortUpgrade(socket, 503);
-              isRequestDelegated = true;
-              break;
-            }
-            wsServer.handleUpgrade(request, socket, head, (ws: any) => {
-              client = ws;
-              wsServer.emit('connection', ws, request);
-            });
+          // A gateway with a dynamic path is matched with path-to-regexp, one
+          // with a literal path is compared as it was before
+          const matched = wsServer.matchPath
+            ? wsServer.matchPath(pathname)
+            : pathname === wsServer.path
+              ? { params: {} }
+              : undefined;
+          if (!matched) {
+            continue;
+          }
+          if (this.closingServers.has(wsServer)) {
+            this.abortUpgrade(socket, 503);
             isRequestDelegated = true;
             break;
           }
+
+          const params = { ...matched.params };
+          (request as any).params = params;
+          wsServer.handleUpgrade(request, socket, head, (ws: any) => {
+            client = ws;
+            (ws as any)[WS_PATH_PARAMS] = params;
+            wsServer.emit('connection', ws, request);
+          });
+          isRequestDelegated = true;
+          break;
         }
         // Another upgrade listener on the same server (e.g. GraphQL
         // subscriptions) may own this path, so the socket is closed only when
@@ -915,9 +936,25 @@ export class WsAdapter extends AbstractWsAdapter {
     path: string,
   ) {
     const entries = this.wsServersRegistry.get(port) ?? [];
-    entries.push(wsServer);
+    const normalizedPath = normalizePath(path);
+    wsServer.path = normalizedPath;
 
-    wsServer.path = normalizePath(path);
+    if (isDynamicPath(normalizedPath)) {
+      try {
+        (wsServer as any).matchPath = match(normalizedPath, {
+          sensitive: true,
+          trailing: false,
+        });
+      } catch (err) {
+        const error = new Error(
+          `Invalid WebSocket gateway path "${normalizedPath}": ${(err as Error).message}. path-to-regexp v8 requires named wildcards (e.g. "/files/*path") and brace optional groups (e.g. "/files{/id}").`,
+        );
+        this.logger.error(error);
+        throw error;
+      }
+    }
+
+    entries.push(wsServer);
     this.wsServersRegistry.set(port, entries);
   }
 }
