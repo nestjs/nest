@@ -8,6 +8,7 @@ import {
   merge,
   Observable,
   ReplaySubject,
+  Subscription,
 } from 'rxjs';
 import { first, map, retryWhen, scan, skip, switchMap } from 'rxjs/operators';
 import {
@@ -88,6 +89,7 @@ const SHORT_STRING_PROPERTIES = [
 export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
   protected readonly logger = new Logger(ClientProxy.name);
   protected connection$: ReplaySubject<any>;
+  private connectionSubscription: Subscription | null = null;
   protected connectionPromise: Promise<void> | null;
   protected client: AmqpConnectionManager | null = null;
   private closeCount = 0;
@@ -143,11 +145,17 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
     // `connect()` from reusing stale channel or connection references.
     const channel = this.channel;
     const client = this.client;
+    const connection$ = this.connection$;
+    const connectionSubscription = this.connectionSubscription;
     this.channel = null;
     this.client = null;
     this.connectionPromise = null;
+    this.connectionSubscription = null;
     this.isInitialConnect = true;
     this.pendingEventListeners = [];
+
+    connectionSubscription?.unsubscribe();
+    connection$?.complete();
 
     // The channel goes first, as amqplib settles its close on the broker's
     // reply, which never arrives once the connection is closed. The
@@ -235,8 +243,10 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
     );
     const source$ = merge(withDisconnect$, withReconnect$);
 
-    this.connection$ = new ReplaySubject(1);
-    source$.subscribe(this.connection$);
+    const connection$ = new ReplaySubject(1);
+    this.connection$ = connection$;
+    const connectionSubscription = source$.subscribe(connection$);
+    this.connectionSubscription = connectionSubscription;
     const connectionPromise = this.convertConnectionToPromise()
       .then(result => {
         if (this.closeCount !== closeCount) {
@@ -248,7 +258,11 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
         // A rejected attempt must not be cached: the next `connect()` call
         // has to try again once the broker is reachable, instead of failing
         // forever with the error of the first attempt.
-        await this.discardPartialConnection(client);
+        await this.discardPartialConnection(
+          client,
+          connection$,
+          connectionSubscription,
+        );
         throw err;
       });
     this.connectionPromise = connectionPromise;
@@ -265,6 +279,8 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
    */
   private async discardPartialConnection(
     client: AmqpConnectionManager,
+    connection$?: ReplaySubject<any>,
+    connectionSubscription?: Subscription,
   ): Promise<void> {
     let channel: ChannelWrapper | null = null;
     // Compared by client, not by promise: the disconnect listener replaces
@@ -274,8 +290,11 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       this.client = null;
       this.channel = null;
       this.connectionPromise = null;
+      this.connectionSubscription = null;
       this.isInitialConnect = true;
     }
+    connectionSubscription?.unsubscribe();
+    connection$?.complete();
     // The channel is closed first, for the same reason as in close().
     await channel?.close().catch(() => {});
     await client.close().catch(() => {});

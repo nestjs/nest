@@ -288,6 +288,43 @@ describe('ClientRMQ', function () {
       );
     });
 
+    it('should settle an in-flight connect() and unsubscribe from the manager on close()', async () => {
+      const closingManager = Object.assign(new EventEmitter(), {
+        close: vi.fn().mockResolvedValue(undefined),
+      });
+      vi.mocked(rmqClient.createClient).mockReturnValueOnce(
+        closingManager as any,
+      );
+
+      const connecting = rmqClient.connect();
+      const listenersBeforeClose = closingManager.listenerCount('connect');
+
+      await rmqClient.close();
+
+      await expect(connecting).rejects.toThrow('Connection closed');
+      expect(rmqClient['connection$'].isStopped).toBe(true);
+      expect(closingManager.listenerCount('connect')).toBeLessThan(
+        listenersBeforeClose,
+      );
+    });
+
+    it('should allow a subsequent connect() after close() completes connection$', async () => {
+      const firstManager = Object.assign(new EventEmitter(), {
+        close: vi.fn().mockResolvedValue(undefined),
+      });
+      vi.mocked(rmqClient.createClient)
+        .mockReturnValueOnce(firstManager as any)
+        .mockReturnValueOnce(manager);
+
+      const firstAttempt = rmqClient.connect();
+      await rmqClient.close();
+      await expect(firstAttempt).rejects.toThrow('Connection closed');
+
+      const secondAttempt = rmqClient.connect();
+      manager.emit('connect');
+      await expect(secondAttempt).resolves.toBeUndefined();
+    });
+
     it('should ignore a "disconnect" of the manager that the next attempt replaced', async () => {
       let finishChannelClose!: () => void;
       const previousChannel = Object.assign(new EventEmitter(), {
@@ -1718,8 +1755,8 @@ describe('ClientRMQ', function () {
 
       const firstAttempt = client.connect();
       await client.close();
+      await expect(firstAttempt).rejects.toThrow('Connection closed');
       const secondAttempt = client.connect();
-      await failToConnect(firstManager, firstAttempt);
       secondManager.emit('connect');
       await secondAttempt;
       secondManager.emit('disconnect');
