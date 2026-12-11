@@ -7,6 +7,7 @@
   },
   "include": [
     "nest-factory.spec.ts",
-    "../../common/test/decorators/apply-decorators.types.spec.ts"
+    "../../common/test/decorators/apply-decorators.types.spec.ts",
+    "../../microservices/test/client/client-proxy-factory.spec.ts"
   ]
 }

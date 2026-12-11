@@ -249,6 +249,13 @@ export interface RedisOptions {
      * the requests and events being handled. (default: 10000)
      */
     gracePeriod?: number;
+    /**
+     * Applies only to the client configuration. When enabled, the client
+     * listens to ioredis's `messageBuffer` event instead of `message` so
+     * non-JSON reply payloads reach the deserializer as raw `Buffer`
+     * instances rather than UTF-8 strings. (default: false)
+     */
+    returnBuffers?: boolean;
     serializer?: Serializer;
     deserializer?: Deserializer;
   } & IORedisOptions;
