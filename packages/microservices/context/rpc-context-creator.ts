@@ -2,7 +2,6 @@ import type {
   ArgumentMetadata,
   ContextType,
   PipeTransform,
-  PreRequestHook,
 } from '@nestjs/common';
 import {
   type Controller,
