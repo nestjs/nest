@@ -618,10 +618,18 @@ export class NodeResponse<
   redirect(url: string): void;
   redirect(statusCode: number, url: string): void;
   redirect(statusCodeOrUrl: number | string, url?: string): void {
-    const statusCode =
-      typeof statusCodeOrUrl === 'number' ? statusCodeOrUrl : 302;
+    // The overload is told by the number of arguments, as in Express: a
+    // status code that is not a number (from a config value, for example)
+    // must not be taken as the URL
+    const hasStatusCode = url !== undefined;
+    if (hasStatusCode && !Number.isInteger(statusCodeOrUrl)) {
+      throw new TypeError(
+        `Invalid status code: ${JSON.stringify(statusCodeOrUrl)}. Status code must be an integer.`,
+      );
+    }
+    const statusCode = hasStatusCode ? (statusCodeOrUrl as number) : 302;
     const location = encodeUrl(
-      typeof statusCodeOrUrl === 'number' ? url! : statusCodeOrUrl,
+      hasStatusCode ? url : (statusCodeOrUrl as string),
     );
     const message = STATUS_CODES[statusCode] ?? String(statusCode);
     let body = '';
