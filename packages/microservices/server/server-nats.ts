@@ -116,11 +116,17 @@ export class ServerNats<
     }
     const graceful = this.getOptionsProp(this.options, 'gracefulShutdown');
     if (graceful) {
-      this.subscriptions.forEach(sub => sub.unsubscribe());
-      this.subscriptions = [];
-      await this.waitForHandlersInFlight(
+      // Both waits share one deadline, so that "close()" ends within the
+      // grace period (e.g. sized to fit a termination window)
+      const gracePeriod = this.normalizeGracePeriod(
         this.getOptionsProp(this.options, 'gracePeriod'),
       );
+      const deadline = Date.now() + gracePeriod;
+      await this.stopReceivingMessages(gracePeriod);
+      const remaining = deadline - Date.now();
+      if (remaining > 0) {
+        await this.waitForHandlersInFlight(remaining);
+      }
     }
     // Reset first, so that the status updates do not take this close for a
     // connection that gave up
@@ -132,6 +138,33 @@ export class ServerNats<
     } finally {
       this.statusEventEmitter.removeAllListeners();
     }
+  }
+
+  // Draining, unlike unsubscribing, still delivers the messages the server
+  // routed to a subscription before it processed the unsubscription. It ends
+  // with a round trip to the server, which a client that is reconnecting may
+  // not complete, so it is not waited for longer than "timeout".
+  private async stopReceivingMessages(timeout: number) {
+    const subscriptions = this.subscriptions;
+    this.subscriptions = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeout);
+    });
+    await Promise.race([
+      Promise.all(
+        subscriptions.map(async sub => {
+          try {
+            await sub.drain();
+          } catch {
+            // A subscription of a closed connection cannot be drained, and
+            // receives nothing either way.
+          }
+        }),
+      ),
+      timedOut,
+    ]);
+    clearTimeout(timer);
   }
 
   public async createNatsClient(): Promise<Client> {
