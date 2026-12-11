@@ -62,6 +62,25 @@ describe('KafkaRequestSerializer', () => {
       });
     });
 
+    it('bigint', async () => {
+      expect(await instance.serialize(42n)).toEqual({
+        headers: {},
+        value: '42',
+      });
+    });
+
+    it('object with bigint offsets', async () => {
+      expect(
+        await instance.serialize({
+          offsets: [9007199254740993n],
+          timestamp: 1700000000000n,
+        }),
+      ).toEqual({
+        headers: {},
+        value: '{"offsets":["9007199254740993"],"timestamp":"1700000000000"}',
+      });
+    });
+
     it('complex object with .toString()', async () => {
       class Complex {
         private readonly name = 'complex';
@@ -166,6 +185,15 @@ describe('KafkaRequestSerializer', () => {
       ).toEqual({
         headers: {},
         value: '{"name":"Ada","createdAt":"1970-01-01T00:00:00.000Z"}',
+      });
+    });
+
+    it('should send the bigint values of the returned object as decimal strings', async () => {
+      expect(
+        await instance.serialize(new DocumentLike({ offset: 42n })),
+      ).toEqual({
+        headers: {},
+        value: '{"offset":"42"}',
       });
     });
 
