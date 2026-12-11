@@ -21,9 +21,6 @@ import { isNumber, isString, loadPackage } from '@nestjs/common/internal';
 // type Redis = import('ioredis').Redis;
 type Redis = any;
 
-type RedisOutputOptions = {
-  returnBuffers?: boolean;
-};
 /**
  * @publicApi
  */
@@ -43,10 +40,7 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     callback: RedisEvents[keyof RedisEvents];
   }> = [];
 
-  constructor(
-    protected readonly options: Required<RedisOptions>['options'] &
-      RedisOutputOptions,
-  ) {
+  constructor(protected readonly options: Required<RedisOptions>['options']) {
     super();
 
     this.initializeSerializer(options);
