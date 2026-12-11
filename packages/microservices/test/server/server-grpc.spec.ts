@@ -1609,6 +1609,30 @@ describe('ServerGrpc', () => {
       expect(requestErrors).toEqual([]);
     });
 
+    it('should deliver buffered requests before a transport error', async () => {
+      const call = createCall();
+      const transportError = new Error('transport failed');
+      const seen: unknown[] = [];
+      const handler = (stream: Observable<string>) =>
+        stream.pipe(
+          tap({
+            next: value => seen.push(value),
+            error: err => seen.push(err),
+          }),
+        );
+
+      const result = server.createRequestStreamMethod(handler, false)(
+        call as any,
+        vi.fn(),
+      );
+      call.emit('data', 'first');
+      call.emit('data', 'second');
+      call.emit('error', transportError);
+      await result;
+
+      expect(seen).toEqual(['first', 'second', transportError]);
+    });
+
     it('should still pass a transport error on to the request stream', async () => {
       const call = createCall();
       const transportError = new Error('transport failed');

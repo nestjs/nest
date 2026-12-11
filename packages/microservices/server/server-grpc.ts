@@ -1293,7 +1293,12 @@ export class ServerGrpc extends Server<never, never> {
         }
       },
       error: (err: any) => {
-        replayBuffer?.error(err);
+        if (replayBuffer) {
+          // Let replay deliver the error after the buffered requests.
+          // Erroring the subject now would discard those requests.
+          replayBuffer.error(err);
+          return;
+        }
         subject.error(err);
       },
       complete: () => {
