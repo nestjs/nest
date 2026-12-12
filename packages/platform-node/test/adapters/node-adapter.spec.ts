@@ -650,6 +650,7 @@ describe('NodeAdapter', () => {
         'a DataView, as Fastify does',
         new DataView(new Uint8Array([7, 0x00, 0xff, 0x10, 0x80]).buffer, 1, 4),
       ],
+      ['an ArrayBuffer', new Uint8Array([0x00, 0xff, 0x10, 0x80]).buffer],
     ])('should send %s as binary data', async (_, body) => {
       const res = await replyWith(body);
 
