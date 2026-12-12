@@ -542,15 +542,34 @@ export class Module {
     if (options.isProvider && this.hasProvider(toReplace)) {
       const originalProvider = this._providers.get(toReplace);
 
-      return originalProvider!.mergeWith({ provide: toReplace, ...options });
+      return originalProvider!.mergeWith(
+        this.decorateValueOverride({ provide: toReplace, ...options }),
+      );
     } else if (!options.isProvider && this.hasInjectable(toReplace)) {
       const originalInjectable = this._injectables.get(toReplace);
 
-      return originalInjectable!.mergeWith({
-        provide: toReplace,
-        ...options,
-      });
+      return originalInjectable!.mergeWith(
+        this.decorateValueOverride({ provide: toReplace, ...options }),
+      );
     }
+  }
+
+  /**
+   * A value that replaces a provider is decorated with the container's
+   * instrument, like a value provider is in `addCustomValue()`.
+   */
+  private decorateValueOverride<T extends object>(provider: T): T {
+    const instanceDecorator =
+      this.container.contextOptions?.instrument?.instanceDecorator;
+    if (!instanceDecorator || !Object.hasOwn(provider, 'useValue')) {
+      return provider;
+    }
+    return {
+      ...provider,
+      useValue: makeSafeInstanceDecorator(instanceDecorator)(
+        (provider as ValueProvider).useValue,
+      ),
+    };
   }
 
   public hasProvider(token: InjectionToken): boolean {
