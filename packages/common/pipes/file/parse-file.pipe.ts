@@ -80,7 +80,14 @@ export class ParseFilePipe implements PipeTransform {
 
   private thereAreNoFilesIn(value: unknown): boolean {
     const isEmptyObject = isObject(value) && isEmptyArray(Object.keys(value));
-    return isNil(value) || isEmptyArray(value) || isEmptyObject;
+    // Files grouped by field (`{ avatar: [], documents: [] }`) hold no
+    // file at all when every field is empty, like `{}` and `[]` do.
+    const areAllFieldsEmpty =
+      this.isFilesByField(value) &&
+      Object.values(value).every(files => isEmptyArray(files));
+    return (
+      isNil(value) || isEmptyArray(value) || isEmptyObject || areAllFieldsEmpty
+    );
   }
 
   protected async validate(file: unknown): Promise<any> {
