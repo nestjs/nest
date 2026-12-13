@@ -14,24 +14,26 @@ const intervalMs = readPositiveInteger(
   process.env.RABBITMQ_WAIT_INTERVAL_MS,
   1000,
 );
-const startedAt = Date.now();
+const deadline = Date.now() + timeoutMs;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function waitForRabbitMQ() {
   let lastError;
 
-  while (Date.now() - startedAt < timeoutMs) {
+  let remaining = deadline - Date.now();
+  while (remaining > 0) {
     try {
-      const connection = await amqp.connect(url);
+      const connection = await amqp.connect(url, { timeout: remaining });
       await connection.close();
       console.log(`[rabbitmq] Ready at ${url}`);
       return;
     } catch (err) {
       lastError = err;
       console.log(`[rabbitmq] Waiting for ${url}...`);
-      await sleep(intervalMs);
+      await sleep(Math.max(0, Math.min(intervalMs, deadline - Date.now())));
     }
+    remaining = deadline - Date.now();
   }
 
   console.error(
