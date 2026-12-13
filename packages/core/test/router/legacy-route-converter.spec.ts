@@ -124,6 +124,36 @@ describe('LegacyRouteConverter', () => {
           LegacyRouteConverter.tryConvert('/a/*/b/+', { logs: false }),
         ).toBe('/a/*path2/b/*path');
       });
+
+      it('should convert a mid-path + segment to a named param', () => {
+        expect(LegacyRouteConverter.tryConvert('/a/+/b', { logs: false })).toBe(
+          '/a/*path2/b',
+        );
+      });
+
+      it('should convert a trailing /+ when an earlier + is present', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/+/b/+', { logs: false }),
+        ).toBe('/a/*path2/b/*path');
+      });
+
+      it('should convert mixed mid-path * and + segments', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/*/+/b', { logs: false }),
+        ).toBe('/a/*path2/*path4/b');
+        expect(
+          LegacyRouteConverter.tryConvert('/a/+/*/b', { logs: false }),
+        ).toBe('/a/*path2/*path4/b');
+      });
+
+      it('should not corrupt a plus inside a segment', () => {
+        expect(
+          LegacyRouteConverter.tryConvert('/a/b+/c', { logs: false }),
+        ).toBe('/a/b+/c');
+        expect(
+          LegacyRouteConverter.tryConvert('/a/+b/c', { logs: false }),
+        ).toBe('/a/+b/c');
+      });
     });
 
     describe('mid-path wildcards', () => {
