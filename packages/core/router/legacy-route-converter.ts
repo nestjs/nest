@@ -64,7 +64,11 @@ export class LegacyRouteConverter {
     }
 
     // When route includes any wildcard segments in the middle.
-    if (normalizedRoute.includes('/*/') || normalizedRoute.includes('/(.*)/')) {
+    if (
+      normalizedRoute.includes('/*/') ||
+      normalizedRoute.includes('/(.*)/') ||
+      normalizedRoute.includes('/+/')
+    ) {
       const convertedRoute = this.convertMidPathWildcards(route);
       printWarning(route, convertedRoute);
       return convertedRoute;
@@ -88,7 +92,7 @@ export class LegacyRouteConverter {
 
   private static convertMidPathWildcards(route: string): string {
     return route.replaceAll(
-      /\/(?:\(\.\*\)|\*)(?=\/)/g,
+      /\/(?:\(\.\*\)|\*|\+)(?=\/)/g,
       (_match, offset) => `/*path${offset}`,
     );
   }
