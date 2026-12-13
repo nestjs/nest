@@ -286,6 +286,28 @@ describe('ParseFilePipe', () => {
           'current file size is 1000',
         );
       });
+
+      it('should throw when every field is empty and a file is required', async () => {
+        await expect(parseFilePipe.transform({ avatar: [] })).rejects.toThrow(
+          'File is required',
+        );
+        await expect(
+          parseFilePipe.transform({ avatar: [], documents: [] }),
+        ).rejects.toThrow('File is required');
+      });
+
+      it('should return the files when only some fields are empty', async () => {
+        const files = { avatar: [], documents: [{ size: 10 }] };
+
+        await expect(parseFilePipe.transform(files)).resolves.toBe(files);
+      });
+
+      it('should return empty fields when no file is required', async () => {
+        const pipe = new ParseFilePipe({ fileIsRequired: false });
+        const files = { avatar: [] };
+
+        await expect(pipe.transform(files)).resolves.toBe(files);
+      });
     });
   });
 });
