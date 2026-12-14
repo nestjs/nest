@@ -119,9 +119,11 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
     }
 
     if (
-      // Fastify's schema validation errors are plain errors with this code
+      // Fastify's schema validation errors are plain errors with this code.
+      // Fastify also puts it on an error thrown inside a validator, with a
+      // 500 status: that one is the application's, not the client's
       (err.constructor?.name === 'FastifyError' ||
-        err.code === 'FST_ERR_VALIDATION') &&
+        (err.code === 'FST_ERR_VALIDATION' && err.statusCode < 500)) &&
       typeof err.code === 'string' &&
       typeof err.statusCode === 'number'
     ) {

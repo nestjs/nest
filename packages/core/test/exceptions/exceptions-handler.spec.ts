@@ -84,6 +84,21 @@ describe('ExceptionsHandler', () => {
         message: "body must have required property 'name'",
       });
     });
+    it('should not send the message of an error thrown inside a fastify validator', () => {
+      // What Fastify passes on when a validator throws instead of returning
+      // the validation errors
+      const thrownError = Object.assign(new Error('connect ECONNREFUSED'), {
+        statusCode: 500,
+        code: 'FST_ERR_VALIDATION',
+      });
+      handler.next(thrownError, new ExecutionContextHost([0, response]));
+
+      expect(statusStub).toHaveBeenCalledWith(500);
+      expect(jsonStub).toHaveBeenCalledWith({
+        statusCode: 500,
+        message: 'Internal server error',
+      });
+    });
     it('should not treat errors from external API calls with statusCode as http errors', () => {
       const apiCallError = Object.assign(
         new Error('Some external API call failed'),
