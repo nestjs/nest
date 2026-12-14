@@ -112,8 +112,111 @@ describe('ServerMqtt', () => {
       emitter.emit('connect');
       emitter.emit('connect');
       emitter.emit('connect');
+      await vi.waitFor(() => expect(callbackSpy).toHaveBeenCalled());
 
       expect(callbackSpy).toHaveBeenCalledExactlyOnceWith();
+    });
+    describe('when the server subscribes to its patterns', () => {
+      const flushPromises = () => new Promise(resolve => setImmediate(resolve));
+      let emitter: any;
+      let subscribeCallbacks: Array<(...args: unknown[]) => void>;
+
+      beforeEach(() => {
+        subscribeCallbacks = [];
+        emitter = new EventEmitter();
+        emitter.subscribe = vi.fn((_topic, _options, callback) =>
+          subscribeCallbacks.push(callback),
+        );
+        emitter.endAsync = vi.fn().mockResolvedValue(undefined);
+        vi.spyOn(server, 'createMqttClient').mockImplementation(() => emitter);
+        untypedServer.messageHandlers = objectToMap({
+          'sensors/+/temp': Object.assign(vi.fn(), { isEventHandler: true }),
+          sum: vi.fn(),
+        });
+      });
+
+      it('should run the callback once the broker has acknowledged every subscription', async () => {
+        await server.listen(callbackSpy);
+        emitter.emit('connect');
+        subscribeCallbacks[0](null, [], { cmd: 'suback' });
+        await flushPromises();
+
+        expect(callbackSpy).not.toHaveBeenCalled();
+
+        subscribeCallbacks[1](null, [], { cmd: 'suback' });
+        await vi.waitFor(() => expect(callbackSpy).toHaveBeenCalled());
+
+        expect(callbackSpy).toHaveBeenCalledExactlyOnceWith();
+      });
+      it('should pass a subscription the broker rejects to the callback, naming its topic', async () => {
+        const error = new Error('Subscribe error: Not authorized');
+
+        await server.listen(callbackSpy);
+        emitter.emit('connect');
+        subscribeCallbacks[0](null, [], { cmd: 'suback' });
+        subscribeCallbacks[1](error, [], { cmd: 'suback' });
+        await vi.waitFor(() => expect(callbackSpy).toHaveBeenCalled());
+
+        expect(callbackSpy).toHaveBeenCalledOnce();
+        const [reason] = callbackSpy.mock.calls[0];
+        expect(reason.message).toContain('"sum"');
+        expect(reason.message).toContain(error.message);
+        expect(reason.cause).toBe(error);
+      });
+      it('should close the client when the broker rejects a subscription', async () => {
+        await server.listen(callbackSpy);
+        emitter.emit('connect');
+        subscribeCallbacks[1](
+          new Error('Subscribe error: Not authorized'),
+          [],
+          {
+            cmd: 'suback',
+          },
+        );
+        await vi.waitFor(() => expect(callbackSpy).toHaveBeenCalled());
+
+        expect(emitter.endAsync).toHaveBeenCalledOnce();
+        expect(untypedServer.mqttClient).toBeNull();
+      });
+      it('should not close the client of a later listen() when a rejection arrives late', async () => {
+        await server.listen(callbackSpy);
+        emitter.emit('connect');
+        await server.close();
+        const nextClient: any = new EventEmitter();
+        nextClient.subscribe = vi.fn();
+        nextClient.endAsync = vi.fn().mockResolvedValue(undefined);
+        vi.spyOn(server, 'createMqttClient').mockImplementation(
+          () => nextClient,
+        );
+        await server.listen(vi.fn());
+
+        subscribeCallbacks[1](
+          new Error('Subscribe error: Not authorized'),
+          [],
+          {
+            cmd: 'suback',
+          },
+        );
+        await vi.waitFor(() => expect(callbackSpy).toHaveBeenCalled());
+
+        expect(nextClient.endAsync).not.toHaveBeenCalled();
+        expect(untypedServer.mqttClient).toBe(nextClient);
+      });
+      it('should not fail on subscriptions a lost connection cut off, as mqtt sends them again once reconnected', async () => {
+        await server.listen(callbackSpy);
+        // e.g., the broker is not up yet when the server starts
+        subscribeCallbacks.forEach(callback =>
+          callback(new Error('Connection closed'), [], undefined),
+        );
+        await flushPromises();
+
+        expect(callbackSpy).not.toHaveBeenCalled();
+
+        emitter.emit('connect');
+        await vi.waitFor(() => expect(callbackSpy).toHaveBeenCalled());
+
+        expect(callbackSpy).toHaveBeenCalledExactlyOnceWith();
+      });
     });
     describe('when "maxConnectionAttempts" is configured', () => {
       let emitter: any;
@@ -158,6 +261,7 @@ describe('ServerMqtt', () => {
         emitter.emit('connect');
         emitter.emit('error', new Error('post-connect failure'));
         emitter.emit('error', new Error('post-connect failure'));
+        await vi.waitFor(() => expect(callbackSpy).toHaveBeenCalled());
 
         expect(callbackSpy).toHaveBeenCalledExactlyOnceWith();
       });
@@ -540,7 +644,11 @@ describe('ServerMqtt', () => {
         [pattern]: handler,
       });
       server.bindEvents(mqttClient);
-      expect(subscribeSpy).toHaveBeenCalledWith(pattern, undefined);
+      expect(subscribeSpy).toHaveBeenCalledWith(
+        pattern,
+        undefined,
+        expect.any(Function),
+      );
     });
 
     describe('per-handler QoS via extras.qos', () => {

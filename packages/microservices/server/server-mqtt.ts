@@ -109,33 +109,75 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
       this.mqttClient.on(event, callback),
     );
     this.pendingEventListeners = [];
-    this.bindEvents(this.mqttClient);
+    const mqttClient = this.mqttClient;
+    const subscriptions = this.bindEvents(mqttClient);
 
-    this.mqttClient.once(MqttEventsMap.CONNECT, () => settleListenCallback());
+    // Also waits for the broker to answer the subscriptions, so that a rejected
+    // one (e.g., an ACL without access to the topic) fails listen() instead of
+    // going unnoticed
+    void Promise.all([
+      new Promise(resolve =>
+        this.mqttClient.once(MqttEventsMap.CONNECT, resolve),
+      ),
+      subscriptions,
+    ]).then(
+      () => settleListenCallback(),
+      (err: unknown) => {
+        // As when the attempts limit is reached, a server that failed to start
+        // does not keep consuming the topics the broker accepted. Unless it no
+        // longer uses this client (closed meanwhile, or listening again)
+        if (this.mqttClient === mqttClient) {
+          this.close().catch(closeErr => this.logger.error(closeErr));
+        }
+        settleListenCallback(err);
+      },
+    );
   }
 
-  public bindEvents(mqttClient: MqttClient) {
+  public async bindEvents(mqttClient: MqttClient): Promise<void> {
     mqttClient.on('message', this.getMessageHandler(mqttClient).bind(this));
 
     const registeredPatterns = [...this.messageHandlers.keys()];
-    registeredPatterns.forEach(pattern => {
-      const handler = this.messageHandlers.get(pattern)!;
-      const { extras } = handler;
+    await Promise.all(
+      registeredPatterns.map(pattern => {
+        const handler = this.messageHandlers.get(pattern)!;
+        const { extras } = handler;
 
-      const globalSubscribeOptions = this.getOptionsProp(
-        this.options,
-        'subscribeOptions',
-      );
-      const subscribeOptions =
-        extras?.qos !== undefined
-          ? { ...globalSubscribeOptions, qos: extras.qos }
-          : globalSubscribeOptions;
+        const globalSubscribeOptions = this.getOptionsProp(
+          this.options,
+          'subscribeOptions',
+        );
+        const subscribeOptions =
+          extras?.qos !== undefined
+            ? { ...globalSubscribeOptions, qos: extras.qos }
+            : globalSubscribeOptions;
 
-      mqttClient.subscribe(
-        this.getSubscriptionTopic(pattern, handler),
-        subscribeOptions,
-      );
-    });
+        const topic = this.getSubscriptionTopic(pattern, handler);
+        return new Promise<void>((resolve, reject) =>
+          mqttClient.subscribe(
+            topic,
+            subscribeOptions,
+            (err: Error | null, _granted: unknown, suback: unknown) => {
+              // Only an answer of the broker (SUBACK) fails a subscription. One
+              // that a lost connection cut off (e.g., the broker is not up yet)
+              // is left to mqtt, as before: depending on its options, it sends
+              // it again once connected, without reporting the answer.
+              if (err && suback) {
+                return reject(
+                  new Error(
+                    `Failed to subscribe to "${topic}": ${err.message}`,
+                    {
+                      cause: err,
+                    },
+                  ),
+                );
+              }
+              resolve();
+            },
+          ),
+        );
+      }),
+    );
   }
 
   public async close() {
