@@ -52,6 +52,8 @@ interface MultipartPart {
   value?: unknown;
   fieldnameTruncated?: boolean;
   valueTruncated?: boolean;
+  /** All the parts parsed up to now, keyed by field name, read or not. */
+  fields?: Record<string, MultipartPart | MultipartPart[]>;
 }
 
 type MultipartRequest = FastifyRequest & {
@@ -525,6 +527,8 @@ function checkFieldNameShape(
  */
 interface FieldBudget {
   jsonFieldsSize: number;
+  /** The fields already charged to the budget. */
+  counted: WeakSet<MultipartPart>;
 }
 
 function createFieldBudget(limits: MultipartLimits | undefined): FieldBudget {
@@ -533,6 +537,7 @@ function createFieldBudget(limits: MultipartLimits | undefined): FieldBudget {
       limits?.jsonFieldsSize,
       DEFAULT_JSON_FIELDS_SIZE,
     ),
+    counted: new WeakSet(),
   };
 }
 
@@ -543,12 +548,14 @@ function createFieldBudget(limits: MultipartLimits | undefined): FieldBudget {
  * `fieldSize` bounds, for as long as the request lasts, so the total size of
  * these fields in one request is bounded by `limits.jsonFieldsSize`. The
  * plugin does not expose the text it parsed, so the size is that of the
- * value serialized again.
+ * value serialized again. Each field is charged a single time: either by
+ * `rejectWhenOverBudget()`, or later, when the parse loop reads it.
  */
 function checkJsonFieldSize(part: MultipartPart, budget: FieldBudget) {
-  if (part.mimetype !== 'application/json') {
+  if (part.mimetype !== 'application/json' || budget.counted.has(part)) {
     return;
   }
+  budget.counted.add(part);
   let size: number;
   try {
     size = Buffer.byteLength(JSON.stringify(part.value) ?? '');
@@ -560,6 +567,67 @@ function checkJsonFieldSize(part: MultipartPart, budget: FieldBudget) {
   if (budget.jsonFieldsSize < 0) {
     throw new MultipartError('LIMIT_JSON_FIELDS_SIZE', part.fieldname);
   }
+}
+
+// How many bytes of the body arrive between two looks at the parsed fields
+const JSON_FIELDS_CHECK_INTERVAL = 64 * 1024;
+
+/**
+ * Rejects as soon as the JSON fields parsed so far are larger than
+ * `limits.jsonFieldsSize`. Reading the parts iterator is not what makes the
+ * parser run: while the parse loop is waiting for a file to be filtered or
+ * stored, `@fastify/multipart` keeps parsing the fields behind that file (as
+ * JSON, too) and holds on to them until the loop gets to them. So they are
+ * counted while the body arrives, out of the plugin's record of all the
+ * parts parsed up to now. Every part refers to that record, which is why
+ * watching begins with the first part. How the body is split into chunks is
+ * up to the client, so the record is walked once per
+ * `JSON_FIELDS_CHECK_INTERVAL` bytes, not once per chunk. When the limit is
+ * exceeded, the request is detached from the parser. Returns the promise
+ * (awaited only while the parse loop waits for a part), along with the
+ * functions that start and stop the watching.
+ */
+function rejectWhenOverBudget(raw: IncomingMessage) {
+  let fields: MultipartPart['fields'];
+  let budget: FieldBudget;
+  let reject!: (reason: unknown) => void;
+  const overBudget = new Promise<never>((_resolve, rejectPromise) => {
+    reject = rejectPromise;
+  });
+  overBudget.catch(() => undefined);
+  let received = 0;
+  const onData = (chunk: Buffer) => {
+    received += chunk.length;
+    if (received < JSON_FIELDS_CHECK_INTERVAL) {
+      return;
+    }
+    received = 0;
+    try {
+      for (const part of Object.values(fields!).flat()) {
+        if (part.type === 'field') {
+          checkJsonFieldSize(part, budget);
+        }
+      }
+    } catch (err) {
+      stop();
+      raw.unpipe();
+      reject(err);
+    }
+  };
+  const stop = () => {
+    if (fields) {
+      raw.off('data', onData);
+    }
+  };
+  const watch = (part: MultipartPart, fieldBudget: FieldBudget) => {
+    if (!fields && part.fields && typeof raw?.on === 'function') {
+      fields = part.fields;
+      budget = fieldBudget;
+      // Runs behind the parser's own listener, which has parsed the chunk
+      raw.on('data', onData);
+    }
+  };
+  return { overBudget, watch, stop };
 }
 
 /**
@@ -635,6 +703,7 @@ export async function processMultipart(
   setOnRequest(req, 'body', body);
   const stored: UploadedMultipartFile[] = [];
   const disconnection = rejectWhenDisconnected(req.raw);
+  const parsedAhead = rejectWhenOverBudget(req.raw);
 
   try {
     const limits = resolveLimits(req, options);
@@ -643,14 +712,21 @@ export async function processMultipart(
       .parts(toBusboyConfig(limits, options))
       [Symbol.asyncIterator]();
     const { nextPart: readPart, readAhead } = readingAhead(iterator);
+    // `overBudget` has to be first: parts parsed before the limit was
+    // exceeded are still in the queue, and one of them would win the race
     const nextPart = () =>
-      Promise.race([readPart(), disconnection.disconnected]);
+      Promise.race([
+        parsedAhead.overBudget,
+        readPart(),
+        disconnection.disconnected,
+      ]);
     for (
       let result = await nextPart();
       !result.done;
       result = await nextPart()
     ) {
       const part = result.value;
+      parsedAhead.watch(part, budget);
       if (part.type === 'field') {
         appendTextField(body, part, limits, budget);
         continue;
@@ -696,6 +772,7 @@ export async function processMultipart(
     throw transformException(err);
   } finally {
     disconnection.stop();
+    parsedAhead.stop();
   }
 
   switch (spec.strategy) {
@@ -740,6 +817,8 @@ export async function processStream(
   const body = Object.create(null);
   setOnRequest(req, 'body', body);
   const disconnection = rejectWhenDisconnected(req.raw);
+  const parsedAhead = rejectWhenOverBudget(req.raw);
+  let handedOver = false;
 
   try {
     const limits = resolveLimits(req, options);
@@ -748,13 +827,18 @@ export async function processStream(
       .parts(toBusboyConfig(limits, options))
       [Symbol.asyncIterator]();
     const nextPart = () =>
-      Promise.race([iterator.next(), disconnection.disconnected]);
+      Promise.race([
+        parsedAhead.overBudget,
+        iterator.next(),
+        disconnection.disconnected,
+      ]);
     for (
       let result = await nextPart();
       !result.done;
       result = await nextPart()
     ) {
       const part = result.value;
+      parsedAhead.watch(part, budget);
       if (part.type === 'field') {
         appendTextField(body, part, limits, budget);
         continue;
@@ -790,6 +874,10 @@ export async function processStream(
       // the request is over: the request is detached from the parser once
       // the file ends, and the rest of the body is discarded later on.
       stream.once('end', () => req.raw.unpipe());
+      // The handler reads the file when it sees fit: as long as it has not,
+      // the fields parsed behind it are charged to `limits.jsonFieldsSize`.
+      stream.once('close', parsedAhead.stop);
+      handedOver = true;
       const file: MultipartFileStream = { ...incoming, stream };
       setOnRequest(req, 'file', file);
       closeArrayGaps(body);
@@ -802,6 +890,9 @@ export async function processStream(
     throw transformException(err);
   } finally {
     disconnection.stop();
+    if (!handedOver) {
+      parsedAhead.stop();
+    }
   }
   return undefined;
 }

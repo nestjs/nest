@@ -22,6 +22,7 @@ import {
 import {
   diskStorage,
   FileInterceptor,
+  FilesInterceptor,
   FileStreamInterceptor,
   MultipartModule,
   NoFilesInterceptor,
@@ -64,6 +65,44 @@ class RecordErrorInterceptor implements NestInterceptor {
     );
   }
 }
+
+/**
+ * Whether the request had been detached from the parser when the storage
+ * engine of `/held-files` called back, and the files it removed.
+ */
+const heldFiles = { detachedWhileStoring: [] as boolean[], removed: 0 };
+
+/**
+ * Holds on to each file until the request is detached from the parser (an
+ * `unpipe()` from all destinations, which the plugin itself never does), or
+ * for two seconds at most, as a slow disk would.
+ */
+const heldStorage = {
+  _handleFile(req: any, file: any, cb: (err: any, info?: any) => void) {
+    let detached = false;
+    const { raw } = req;
+    const unpipe = raw.unpipe;
+    raw.unpipe = function (...args: unknown[]) {
+      detached ||= args.length === 0;
+      return unpipe.apply(this, args);
+    };
+    file.stream.resume();
+    const deadline = Date.now() + 2000;
+    const check = () => {
+      if (!detached && Date.now() < deadline) {
+        return void setTimeout(check, 10);
+      }
+      raw.unpipe = unpipe;
+      heldFiles.detachedWhileStoring.push(detached);
+      cb(null, { size: 1 });
+    };
+    file.stream.once('end', check);
+  },
+  _removeFile(_req: any, _file: any, cb: (err: any) => void) {
+    heldFiles.removed++;
+    cb(null);
+  },
+};
 
 /** How the handler of `/slow-stream` finished reading its upload. */
 const slowStreamOutcomes: string[] = [];
@@ -117,6 +156,12 @@ class FastifyUploadController {
   @UseInterceptors(NoFilesInterceptor())
   fields(@Body() body: any) {
     return { body };
+  }
+
+  @Post('held-files')
+  @UseInterceptors(FilesInterceptor('docs', 5, { storage: heldStorage }))
+  heldFiles() {
+    return {};
   }
 
   @Post('ignore-stream')
@@ -304,6 +349,24 @@ describe('File upload (Fastify)', () => {
         .field('b', big, json as any);
       expect(res.status).toBe(400);
       expect(res.body.message).toBe('JSON field values too large - b');
+    });
+
+    it('should count the JSON fields parsed while a file is being stored', async () => {
+      heldFiles.detachedWhileStoring.length = 0;
+      heldFiles.removed = 0;
+      const json = { contentType: 'application/json' };
+      const big = JSON.stringify({ s: 'x'.repeat(600 * 1024) });
+      const res = await http()
+        .post('/held-files')
+        .attach('docs', Buffer.from('x'), 'a.txt')
+        .field('a', big, json as any)
+        .field('b', big, json as any)
+        // The fields are looked at once per 64 KiB of the body that follows
+        .field('c', 'x'.repeat(128 * 1024));
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('JSON field values too large - b');
+      expect(heldFiles.detachedWhileStoring).toEqual([true]);
+      expect(heldFiles.removed).toBe(1);
     });
 
     it('should fail the stream of a handler still reading it when a timeout answers', async () => {
