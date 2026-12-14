@@ -536,6 +536,19 @@ describe('RouterExplorer', () => {
         expect(nextSpy.mock.calls[0][1]).toBeInstanceOf(ExecutionContextHost);
       });
 
+      it('should resolve to the response, as the router proxy does', async () => {
+        const handler = routerBuilder.createRequestScopedHandler(
+          wrapper,
+          RequestMethod.ALL,
+          module,
+          moduleKey,
+          methodKey,
+        );
+        const res = {};
+
+        await expect(handler(null!, res, null!)).resolves.toBe(res);
+      });
+
       it('should delegate errors to the filters of the controller that inherits the handler', async () => {
         class BaseController {
           list() {}

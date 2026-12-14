@@ -524,6 +524,7 @@ export class RouterExplorer {
         );
         const host = new ExecutionContextHost([req, res, next]);
         exceptionFilter.next(err, host);
+        return res;
       }
     };
   }
