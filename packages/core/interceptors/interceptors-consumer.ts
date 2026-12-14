@@ -1,4 +1,4 @@
-import type { NestInterceptor, Type } from '@nestjs/common';
+import { Logger, type NestInterceptor, type Type } from '@nestjs/common';
 import { AsyncResource } from 'async_hooks';
 import {
   Observable,
@@ -44,7 +44,11 @@ export class InterceptorsConsumer {
           ? result.subscribe(subscriber)
           : from(Promise.resolve(result) as Promise<ObservableInput<unknown>>)
               .pipe(mergeAll())
-              .subscribe(subscriber);
+              .subscribe({
+                next: value => subscriber.next(value),
+                error: err => notifyError(subscriber, err),
+                complete: () => subscriber.complete(),
+              });
       } catch (err) {
         subscriber.error(err);
         return undefined;
@@ -101,7 +105,7 @@ export class InterceptorsConsumer {
         })
         .catch(err => {
           if (!subscriber.closed) {
-            subscriber.error(err);
+            notifyError(subscriber, err);
           }
         });
 
@@ -109,6 +113,22 @@ export class InterceptorsConsumer {
         innerSub?.unsubscribe();
       };
     });
+  }
+}
+
+const logger = new Logger('InterceptorsConsumer');
+
+/**
+ * Hands an error to the subscriber outside of an rxjs operator, which would
+ * catch what the teardowns of the chain throw meanwhile (e.g. an interceptor's
+ * `finalize()`, which is application code). Run from a promise callback, such a
+ * throw would go unhandled.
+ */
+function notifyError(subscriber: Subscriber<unknown>, err: unknown) {
+  try {
+    subscriber.error(err);
+  } catch (teardownErr) {
+    logger.error(teardownErr);
   }
 }
 
