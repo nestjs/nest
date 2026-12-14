@@ -3003,6 +3003,50 @@ describe('ServerGrpc', () => {
 
       expect(channelOptions).toEqual({ 'grpc.primary_user_agent': 'app' });
     });
+
+    // grpc-js takes the limit whenever the key is there, and no size compares
+    // greater than these, so there would be no limit
+    it.each([undefined, null, NaN, '16mb'])(
+      'should leave out a receive limit of %o, for the default of grpc-js',
+      async receiveLimit => {
+        const limited = new ServerGrpc({
+          protoPath: join(import.meta.dirname, './test.proto'),
+          package: 'test',
+          url: 'localhost:0',
+          channelOptions: {
+            'grpc.max_receive_message_length': receiveLimit as any,
+          },
+        });
+
+        const grpcServer = await limited.createClient();
+        grpcServer.forceShutdown();
+
+        expect(grpcServer.options).not.toHaveProperty(
+          'grpc.max_receive_message_length',
+        );
+      },
+    );
+
+    it.each([1024, -1, '1024'])(
+      'should keep a receive limit of %o',
+      async receiveLimit => {
+        const limited = new ServerGrpc({
+          protoPath: join(import.meta.dirname, './test.proto'),
+          package: 'test',
+          url: 'localhost:0',
+          channelOptions: {
+            'grpc.max_receive_message_length': receiveLimit as any,
+          },
+        });
+
+        const grpcServer = await limited.createClient();
+        grpcServer.forceShutdown();
+
+        expect(grpcServer.options['grpc.max_receive_message_length']).toBe(
+          receiveLimit,
+        );
+      },
+    );
   });
 
   describe('close', () => {

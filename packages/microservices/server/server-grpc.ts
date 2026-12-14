@@ -1102,6 +1102,17 @@ export class ServerGrpc extends Server<never, never> {
     if (this.options && this.options.maxMetadataSize) {
       channelOptions['grpc.max_metadata_size'] = this.options.maxMetadataSize;
     }
+    // grpc-js takes the receive limit whenever the key is there, and no size
+    // compares greater than undefined, NaN or a string such as "16mb", so the
+    // limit would be gone (as with an unset environment variable). Such a
+    // value gets the default limit of grpc-js instead.
+    const receiveLimit = channelOptions['grpc.max_receive_message_length'];
+    if (
+      'grpc.max_receive_message_length' in channelOptions &&
+      (isNil(receiveLimit) || isNaN(receiveLimit))
+    ) {
+      delete channelOptions['grpc.max_receive_message_length'];
+    }
 
     const keepaliveOptions = this.getKeepaliveOptions();
     const options: Record<string, string | number> = {
