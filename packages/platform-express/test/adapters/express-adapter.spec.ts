@@ -1194,9 +1194,7 @@ describe('ExpressAdapter', () => {
     });
 
     it('should call setHeaders with the arguments and receiver send gives it', async () => {
-      let receiver: unknown;
       const setHeaders = vi.fn(function (this: unknown, res: any) {
-        receiver = this;
         res.setHeader('X-Report', 'yes');
       });
       expressAdapter.useStaticAssets(root, { prefix: '/files', setHeaders });
@@ -1211,7 +1209,7 @@ describe('ExpressAdapter', () => {
         expect.objectContaining({ size: 6 }),
       );
       // send's SendStream
-      expect(receiver).toBeInstanceOf(EventEmitter);
+      expect(setHeaders.mock.contexts[0]).toBeInstanceOf(EventEmitter);
     });
   });
 
