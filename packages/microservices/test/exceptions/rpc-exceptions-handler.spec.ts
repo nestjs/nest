@@ -119,6 +119,65 @@ describe('RpcExceptionsHandler', () => {
         ).rejects.toEqual({ status: 'error', message: 'test' });
       });
     });
+    describe('when a filter returns the error to report (as a GraphQL exception filter does)', () => {
+      class TestException extends Error {
+        constructor(cause: unknown) {
+          super('test', { cause });
+          Object.assign(this, { cause });
+        }
+      }
+      const unknownError = {
+        status: 'error',
+        message: 'Internal server error',
+      };
+      let loggerErrorSpy: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        loggerErrorSpy = vi
+          .spyOn((RpcExceptionsHandler as any).logger, 'error')
+          .mockImplementation(() => undefined);
+      });
+      afterEach(() => loggerErrorSpy.mockRestore());
+
+      it('should handle the exception itself rather than send the error as the reply', async () => {
+        handler.setCustomFilters([
+          { exceptionMetatypes: [TestException], func: (err: any) => err },
+        ]);
+        const exception = new TestException({ path: '/internal' });
+
+        await expect(
+          lastValueFrom(handler.handle(exception, null!)),
+        ).rejects.toEqual(unknownError);
+        expect(loggerErrorSpy).toHaveBeenCalledWith(exception);
+      });
+      it('should handle the exception itself when an async filter resolves to the error', async () => {
+        handler.setCustomFilters([
+          {
+            exceptionMetatypes: [TestException],
+            func: (async (err: any) => err) as any,
+          },
+        ]);
+        const result$ = await handler.handle(
+          new TestException({ path: '/internal' }),
+          null!,
+        );
+
+        await expect(lastValueFrom(result$)).rejects.toEqual(unknownError);
+      });
+      it('should keep what an async filter resolves to otherwise', async () => {
+        const response$ = of('handled');
+        handler.setCustomFilters([
+          {
+            exceptionMetatypes: [TestException],
+            func: (async () => response$) as any,
+          },
+        ]);
+
+        expect(await handler.handle(new TestException(null), null!)).toBe(
+          response$,
+        );
+      });
+    });
     describe('when no filter catches the exception', () => {
       it('should handle the exception itself', async () => {
         class AnotherTestException {}
