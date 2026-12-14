@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import type { HttpServer } from '@nestjs/common';
 import { pathToRegexp } from 'path-to-regexp';
 import { ApplicationConfig } from '../application-config.js';
@@ -476,7 +477,11 @@ export class RouterExplorer {
       contextId,
       inquirerId,
     );
-    return this.routerProxy.createProxy(executionContext, exceptionFilter);
+    // The exception filters run in the scope as well, so they see a store
+    // a guard entered
+    return runInRequestScope(
+      this.routerProxy.createProxy(executionContext, exceptionFilter),
+    );
   }
 
   public createRequestScopedHandler(
@@ -562,4 +567,23 @@ export class RouterExplorer {
       );
     }
   }
+}
+
+/**
+ * Runs the route (guards, interceptors, pipes, the handler and the exception
+ * filters) in an async
+ * scope of its own. Node.js emits the requests of a keep-alive connection in
+ * one async resource, and with the async_hooks-based AsyncLocalStorage (the
+ * default before Node.js 24) a store that a guard enters with `enterWith()`
+ * before its first await would otherwise stay current for the next request on
+ * that connection. Stores entered before the route (e.g. by a middleware) are
+ * still seen in it.
+ */
+function runInRequestScope<T extends (...args: any[]) => any>(fn: T): T {
+  return ((...args: Parameters<T>) =>
+    new AsyncResource('nest-route').runInAsyncScope(
+      fn,
+      undefined,
+      ...args,
+    )) as T;
 }
