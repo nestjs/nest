@@ -633,6 +633,27 @@ describe('ExpressAdapter', () => {
         expect(logger).toHaveBeenCalledWith(handlerError);
       });
 
+      it('should destroy the response when an async error handler rejects', async () => {
+        const logger = vi
+          .spyOn((expressAdapter as any).logger, 'error')
+          .mockImplementation(() => {});
+        const source = new PassThrough();
+        const handlerError = new Error(
+          'Cannot set headers after they are sent',
+        );
+        const file = new StreamableFile(source).setErrorHandler(async () => {
+          await Promise.resolve();
+          throw handlerError;
+        });
+        const response = createStreamResponse();
+
+        expressAdapter.reply(response, file);
+        source.destroy(new Error('ECONNRESET'));
+
+        await vi.waitFor(() => expect(response.destroyed).toBe(true));
+        expect(logger).toHaveBeenCalledWith(handlerError);
+      });
+
       it.each([204, 304])(
         'should send a %i response with no body, Content-Type or Content-Length',
         async statusCode => {

@@ -941,13 +941,20 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       response.setHeader('Content-Type', 'text/plain; charset=utf-8');
       this.removeTrailerHeader(response);
     }
-    try {
-      streamable.errorHandler(err, response);
-    } catch (handlerError) {
+    const onHandlerError = (handlerError: unknown) => {
       this.logger.error(handlerError);
       if (!response.writableEnded) {
         response.destroy();
       }
+    };
+    try {
+      // Typed as returning nothing, but an async handler returns a promise
+      const result: unknown = streamable.errorHandler(err, response);
+      if (result && typeof (result as Promise<void>).then === 'function') {
+        (result as Promise<void>).then(undefined, onHandlerError);
+      }
+    } catch (handlerError) {
+      onHandlerError(handlerError);
     }
   }
 
