@@ -2131,7 +2131,7 @@ export class FastifyAdapter<
       method: routerMethodKey,
       url: args[0],
       handler: this.requireNonEmptyParams(args[0], handlerRef),
-      config: { [EMPTY_PARAMS_GUARD]: true },
+      config: { [EMPTY_PARAMS_GUARD]: true } as object,
     };
 
     if (isString(routerMethodKey)) {
@@ -2185,7 +2185,7 @@ export class FastifyAdapter<
     const params = request.params as Record<string, string> | undefined;
     for (const name in params) {
       if (params[name] === '' && name !== '*') {
-        const config = request.routeOptions?.config as
+        const config = request.routeOptions?.config as unknown as
           Record<symbol, unknown> | undefined;
         return !config?.[EMPTY_PARAMS_GUARD];
       }
