@@ -19,6 +19,7 @@ import {
   type OperatorFunction,
 } from 'rxjs';
 import { catchError, map, tap } from 'rxjs/operators';
+import { Socket } from 'net';
 import { Readable } from 'stream';
 import type { AbstractHttpAdapter } from '../adapters/http-adapter.js';
 import { MESSAGES } from '../constants.js';
@@ -756,8 +757,13 @@ export class RouterResponseController {
           // another event stream) only gets the connection once that one
           // ends, and nothing reaches the client before then. Its producer
           // waits for it: its events would otherwise queue for every such
-          // request on one connection, past the limit of each.
-          if (response instanceof ServerResponse && !response.socket) {
+          // request on one connection, past the limit of each. Runtimes that
+          // emulate "node:http" without a real socket never assign one.
+          if (
+            response instanceof ServerResponse &&
+            !response.socket &&
+            request.socket instanceof Socket
+          ) {
             response.once('socket', () => {
               if (!settled) {
                 subscribeProducer();

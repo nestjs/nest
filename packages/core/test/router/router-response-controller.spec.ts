@@ -11,6 +11,7 @@ import {
   throwError,
 } from 'rxjs';
 import { EventEmitter } from 'events';
+import { Socket } from 'net';
 import { PassThrough, Writable } from 'stream';
 import {
   BadRequestException,
@@ -767,7 +768,9 @@ describe('RouterResponseController', () => {
       // A request pipelined behind an unfinished response, e.g. another event
       // stream on the same connection
       const createWaitingResponse = () => {
-        const request = attachSocket(new PassThrough());
+        const request = Object.assign(new PassThrough(), {
+          socket: new Socket(),
+        });
         const response = new ServerResponse(
           request as unknown as IncomingMessage,
         );
@@ -796,6 +799,28 @@ describe('RouterResponseController', () => {
         expect(subscribed).toBe(false);
 
         response.assignSocket(createConnection() as any);
+        expect(subscribed).toBe(true);
+        request.socket.emit('close');
+      });
+
+      it('should subscribe to the producer at once without a real socket', async () => {
+        // As in runtimes that emulate "node:http", which never assign one
+        const request = attachSocket(new PassThrough());
+        const response = new ServerResponse(
+          request as unknown as IncomingMessage,
+        );
+        let subscribed = false;
+        const events = new Observable(() => {
+          subscribed = true;
+        });
+
+        void routerResponseController.sse(
+          events,
+          response,
+          request as unknown as IncomingMessage,
+        );
+        await new Promise(resolve => setImmediate(resolve));
+
         expect(subscribed).toBe(true);
         request.socket.emit('close');
       });
