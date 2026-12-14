@@ -1662,9 +1662,9 @@ export class Injector {
     wrapper: InstanceWrapper | undefined,
     inquirer: InstanceWrapper | undefined,
   ) {
-    void Promise.allSettled(loads).then(() =>
-      this.releaseDetachedWrappers(wrapper, inquirer),
-    );
+    void Promise.allSettled(loads)
+      .then(() => this.releaseDetachedWrappers(wrapper, inquirer))
+      .catch(err => this.logger.error(err));
   }
 
   /**

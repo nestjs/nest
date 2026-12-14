@@ -944,6 +944,41 @@ describe('InstanceWrapper', () => {
     });
   });
 
+  describe('detachFromDependencies', () => {
+    it('should remove the transient instances of transient dependencies that depend on each other', () => {
+      const consumer = new InstanceWrapper({ name: 'Consumer' });
+      const first = new InstanceWrapper({
+        name: 'First',
+        scope: Scope.TRANSIENT,
+      });
+      const second = new InstanceWrapper({
+        name: 'Second',
+        scope: Scope.TRANSIENT,
+      });
+      consumer.addCtorMetadata(0, first);
+      first.addCtorMetadata(0, second);
+      second.addCtorMetadata(0, first);
+
+      const createValue = () => ({
+        instance: {},
+        isResolved: true,
+        isConstructorCalled: true,
+      });
+      first.setInstanceByInquirerId(STATIC_CONTEXT, consumer.id, createValue());
+      second.setInstanceByInquirerId(
+        STATIC_CONTEXT,
+        `${consumer.id}:${first.id}`,
+        createValue(),
+      );
+      const kept = createValue();
+      second.setInstanceByInquirerId(STATIC_CONTEXT, 'other', kept);
+
+      expect(() => consumer.detachFromDependencies()).not.toThrow();
+      expect(first.getStaticTransientInstances()).toEqual([]);
+      expect(second.getStaticTransientInstances()).toEqual([kept]);
+    });
+  });
+
   describe('removeInstanceByContextId', () => {
     describe('without inquirer', () => {
       it('should remove instance for given context', () => {

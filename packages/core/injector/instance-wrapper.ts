@@ -533,9 +533,10 @@ export class InstanceWrapper<T = any> {
    */
   public detachFromDependencies() {
     this._isDetached = true;
+    const visited = new Set<InstanceWrapper>();
     this.getDependencyWrappers().forEach(dependency => {
       dependencyTreeParents.get(dependency)?.delete(this);
-      dependency.removeTransientInstancesOf(this);
+      dependency.removeTransientInstancesOf(this, visited);
     });
   }
 
@@ -666,10 +667,15 @@ export class InstanceWrapper<T = any> {
     ].filter(dependency => dependency instanceof InstanceWrapper);
   }
 
-  private removeTransientInstancesOf(inquirer: InstanceWrapper) {
-    if (!this.transientMap) {
+  private removeTransientInstancesOf(
+    inquirer: InstanceWrapper,
+    visited: Set<InstanceWrapper>,
+  ) {
+    // Transient providers may depend on each other (see `forwardRef`)
+    if (!this.transientMap || visited.has(this)) {
       return;
     }
+    visited.add(this);
     // Nested transient instances are keyed `<inquirer id>:<transient id>`
     for (const inquirerId of this.transientMap.keys()) {
       if (
@@ -680,7 +686,7 @@ export class InstanceWrapper<T = any> {
       }
     }
     this.getDependencyWrappers().forEach(dependency =>
-      dependency.removeTransientInstancesOf(inquirer),
+      dependency.removeTransientInstancesOf(inquirer, visited),
     );
   }
 
