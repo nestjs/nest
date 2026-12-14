@@ -176,6 +176,9 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     if (!isNil(statusCode)) {
       response.status(statusCode);
     }
+    if (!(body instanceof StreamableFile)) {
+      this.removeTrailerHeader(response);
+    }
     if (isNil(body)) {
       return response.send();
     }
@@ -186,15 +189,25 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       // never end the response.
       const earlyError = getEarlyStreamError(body.getStream());
       if (earlyError) {
+        this.removeTrailerHeader(response);
         return body.errorHandler(earlyError, response);
       }
       // No body for a 204, 205 or 304 (RFC 9110): res.send() strips it and
       // the headers describing it, as for any other body
       if ([204, 205, 304].includes(response.statusCode)) {
         body.getStream().destroy();
+        this.removeTrailerHeader(response);
         return response.send();
       }
       this.applyStreamHeaders(response, body);
+      if (
+        response.req?.method === 'HEAD' ||
+        response.getHeader('Content-Length') !== undefined ||
+        // HTTP/1.0 without "TE: chunked"
+        response.useChunkedEncodingByDefault === false
+      ) {
+        this.removeTrailerHeader(response);
+      }
       const stream = body.getStream();
       stream.once('error', err => {
         this.handleStreamError(body, err, response);
@@ -212,7 +225,15 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       // ends once the source is readable or has ended instead, which still
       // leaves an error opening it (e.g. a missing file) to the error handler.
       if (response.req?.method === 'HEAD') {
-        const end = () => response.end();
+        // Called from a stream listener, where nothing else would catch a
+        // throw from committing the headers (e.g. an invalid status message)
+        const end = () => {
+          try {
+            response.end();
+          } catch (err) {
+            this.handleStreamError(body, err, response);
+          }
+        };
         if (stream.readableEnded) {
           end();
         } else {
@@ -834,6 +855,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     // finds to add a charset, and throws on a malformed one (e.g. "image/").
     if (!response.headersSent) {
       response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      this.removeTrailerHeader(response);
     }
     try {
       streamable.errorHandler(err, response);
@@ -879,6 +901,22 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       }
     });
     return stream.pipe(checked);
+  }
+
+  /**
+   * Node sends a "Trailer" header only with a chunked body, and throws when it
+   * commits the headers of any other response (e.g. an error reply on a route
+   * that declares trailers, or a HEAD response). Of the responses sent here,
+   * only a stream piped without a length is chunked.
+   */
+  private removeTrailerHeader(response: any) {
+    if (
+      !response.headersSent &&
+      isFunction(response.removeHeader) &&
+      response.getHeader('Trailer') !== undefined
+    ) {
+      response.removeHeader('Trailer');
+    }
   }
 
   private applyStreamHeaders(response: any, streamable: StreamableFile) {

@@ -978,6 +978,22 @@ export class FastifyAdapter<
     if (!isNil(statusCode)) {
       fastifyReply.status(statusCode);
     }
+    // Node sends a "Trailer" header only with a chunked body, and throws when
+    // it commits the headers of any other response (e.g. an error reply on a
+    // route that declares trailers, or a HEAD response). Of the responses sent
+    // here, only a stream without a length is chunked. Fastify sets the header
+    // of its own trailers (reply.trailer()) when it sends the response.
+    const removeTrailerHeader = () => {
+      if (
+        isFunction(fastifyReply.removeHeader) &&
+        fastifyReply.getHeader('Trailer') !== undefined
+      ) {
+        fastifyReply.removeHeader('Trailer');
+      }
+    };
+    if (!(body instanceof StreamableFile)) {
+      removeTrailerHeader();
+    }
     // Fastify drops the body of a 204, but sends the one of a 205, which must
     // have none (RFC 9110). It gets no body or Content-Type and a zero
     // Content-Length instead, as in the Express and Node adapters. On a 304,
@@ -996,6 +1012,7 @@ export class FastifyAdapter<
       }
       fastifyReply.removeHeader('Content-Type');
       fastifyReply.removeHeader('Transfer-Encoding');
+      removeTrailerHeader();
       return fastifyReply.send();
     }
     if (body instanceof StreamableFile) {
@@ -1026,6 +1043,15 @@ export class FastifyAdapter<
         streamHeaders.length !== undefined
       ) {
         fastifyReply.header('Content-Length', streamHeaders.length);
+      }
+      if (
+        fastifyReply.raw?.req?.method === 'HEAD' ||
+        fastifyReply.getHeader('Content-Length') !== undefined ||
+        // HTTP/1.0 without "TE: chunked" (HTTP/2 has no such property)
+        (fastifyReply.raw as http.ServerResponse | undefined)
+          ?.useChunkedEncodingByDefault === false
+      ) {
+        removeTrailerHeader();
       }
       body = stream;
       // Fastify's HEAD route handler resumes a stream payload, and a route
