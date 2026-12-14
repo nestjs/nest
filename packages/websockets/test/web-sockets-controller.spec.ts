@@ -953,6 +953,71 @@ describe('WebSocketsController', () => {
       );
     });
 
+    it('should pass the errors of a hook declared as a class property to the exception filter', async () => {
+      const client = {};
+      const error = new Error('Unauthorized');
+      class Gateway {
+        handleConnection = () => {
+          throw error;
+        };
+        handleDisconnect = () => Promise.reject(error);
+      }
+      const contextInstance = new Gateway();
+      const gatewayWrapper = {
+        id: 'gateway-wrapper',
+        isDependencyTreeStatic: () => false,
+        // What the injector stores for a scoped gateway: the constructor did
+        // not run, so neither of the hooks has been assigned to this object
+        instance: Object.create(Gateway.prototype),
+        isDependencyTreeDurable: () => false,
+      } as any;
+      const moduleRef = {
+        providers: new Map(),
+      } as Module;
+      const exceptionFilter = { handle: vi.fn() };
+      const loggerError = vi
+        .spyOn(untypedInstance.logger, 'error')
+        .mockImplementation(() => undefined);
+
+      vi.spyOn(container, 'registerRequestProvider').mockImplementation(
+        () => undefined,
+      );
+      vi.spyOn(injector, 'loadPerContext').mockResolvedValue(
+        contextInstance as never,
+      );
+      const createFilter = vi
+        .spyOn(exceptionFiltersContext, 'create')
+        .mockReturnValue(exceptionFilter as any);
+
+      for (const methodName of [
+        'handleConnection',
+        'handleDisconnect',
+      ] as const) {
+        const handler = instance.createRequestScopedEventHandler(
+          gatewayWrapper,
+          moduleRef,
+          'moduleKey',
+          methodName,
+          {},
+        );
+        await handler(client);
+
+        expect(createFilter).toHaveBeenLastCalledWith(
+          gatewayWrapper.instance,
+          contextInstance[methodName],
+          'moduleKey',
+          expect.anything(),
+          'gateway-wrapper',
+        );
+        const [handledError, host] = exceptionFilter.handle.mock.lastCall!;
+        expect(handledError).toBe(error);
+        expect(host.switchToWs().getPattern()).toBe(methodName);
+      }
+
+      expect(exceptionFilter.handle).toHaveBeenCalledTimes(2);
+      expect(loggerError).not.toHaveBeenCalled();
+    });
+
     it('should pass the client and the hook name to the exception filter', async () => {
       const client = {};
       const upgradeRequest = { url: '/' };
