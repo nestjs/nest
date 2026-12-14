@@ -569,6 +569,43 @@ describe('JsonSocket', () => {
       expect(received).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
     });
 
+    it('keeps what is read while frames wait apart from them, in order', () => {
+      const third = frame({ n: 3 });
+      jsonSocket.pauseMessages();
+      (jsonSocket as any).handleData(
+        frame({ n: 1 }) + frame({ n: 2 }) + third.slice(0, 4),
+      );
+      const waiting = (jsonSocket as any).buffer;
+
+      (jsonSocket as any).handleData(third.slice(4) + frame({ n: 4 }));
+      // Appending a read to the waiting frames would have the engine copy
+      // all of them each time one is taken off
+      expect((jsonSocket as any).buffer).toBe(waiting);
+      expect(received).toEqual([]);
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
+      expect((jsonSocket as any).heldData).toBe('');
+    });
+
+    it('keeps the order of what is read while held again before the rest is taken in', () => {
+      socketStub.on('message', (msg: { n: number }) => {
+        if (msg.n === 2) {
+          jsonSocket.pauseMessages();
+        }
+      });
+      jsonSocket.pauseMessages();
+      (jsonSocket as any).handleData(frame({ n: 1 }) + frame({ n: 2 }));
+      (jsonSocket as any).handleData(frame({ n: 3 }));
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }]);
+      (jsonSocket as any).handleData(frame({ n: 4 }));
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
+    });
+
     it('keeps reading until more than maxBufferSize characters wait', () => {
       const socket = makeSocketStub();
       const jsonSocket = new JsonSocket(socket, { maxBufferSize: 100 });
