@@ -12,6 +12,7 @@ import {
 import {
   catchError,
   finalize,
+  take,
   takeUntil,
   tap,
   throwIfEmpty,
@@ -461,6 +462,11 @@ export class ServerGrpc extends Server<never, never> {
               // Ahead of "takeUntil", which completes the stream when the
               // call is cancelled (and once it has been answered).
               throwIfEmpty(() => this.createNoResponseError()),
+              // A unary call is answered once. grpc-js ends it only once the
+              // client has read the answer, so later values of a stream that
+              // stays open would otherwise each be sent to the call, and be
+              // held for as long as the client does not read.
+              take(1),
               takeUntil(fromEvent(call as any, CANCELLED_EVENT)),
               finalize(runEndHook),
             )

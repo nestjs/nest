@@ -594,6 +594,27 @@ describe('ServerGrpc', () => {
         expect(callback).toHaveBeenCalled();
       });
 
+      it('should answer once and end the subscription for a stream that stays open', async () => {
+        const call = Object.assign(new EventEmitter(), { request: {} });
+        const callback = vi.fn();
+        const responses = new Subject<string>();
+        const endHook = vi.fn();
+        (server as any).onProcessingEndHook = endHook;
+
+        await server.createUnaryServiceMethod(() => responses)(
+          call as any,
+          callback,
+        );
+        responses.next('first');
+        await Promise.resolve();
+        responses.next('second');
+        await Promise.resolve();
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null, 'first');
+        expect(responses.observed).toBe(false);
+        expect(endHook).toHaveBeenCalledOnce();
+      });
+
       it('should call the processing end hook when the handler errors', async () => {
         const call = {
           request: { data: [1, 2, 3] },
