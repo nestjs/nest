@@ -3,12 +3,14 @@ import { first, map, share, tap } from 'rxjs/operators';
 import {
   ECONNREFUSED,
   ENOTFOUND,
+  MQTT_DEFAULT_MAX_MESSAGE_SIZE,
   MQTT_DEFAULT_URL,
   MQTT_MAX_TOPIC_LENGTH,
   MQTT_WILDCARD_ALL,
   MQTT_WILDCARD_SINGLE,
 } from '../constants.js';
 import { InvalidMqttTopicNameException } from '../errors/invalid-mqtt-topic-name.exception.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import { MaxMqttTopicLengthExceededException } from '../errors/max-mqtt-topic-length-exceeded.exception.js';
 import {
   MqttEvents,
@@ -91,6 +93,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   protected readonly logger = new Logger(ClientProxy.name);
   protected readonly subscriptionsCount = new Map<string, number>();
   protected readonly url: string;
+  protected readonly maxMessageSize: number;
   /* eslint-disable @typescript-eslint/no-redundant-type-constituents */
   protected mqttClient: MqttClient | null = null;
   protected connectionPromise: Promise<any> | null = null;
@@ -106,6 +109,13 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   constructor(protected readonly options: Required<MqttOptions>['options']) {
     super();
     this.url = this.getOptionsProp(this.options, 'url') ?? MQTT_DEFAULT_URL;
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? MQTT_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -398,6 +408,14 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
   public createResponseCallback(): (channel: string, buffer: Buffer) => any {
     return async (channel: string, buffer: Buffer) => {
+      if (buffer.length > this.maxMessageSize) {
+        // Decoding it could exhaust the heap, which ends the process. The id
+        // is inside the reply, so the request fails when it times out.
+        this.logger.error(
+          `Dropped a response: ${new MaxPacketLengthExceededException(buffer.length).message}`,
+        );
+        return;
+      }
       let packet: any;
       try {
         packet = JSON.parse(buffer.toString());

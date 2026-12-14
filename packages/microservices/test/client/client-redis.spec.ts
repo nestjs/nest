@@ -531,6 +531,33 @@ describe('ClientRedis', () => {
       response: 'test',
       id: '1',
     };
+    describe('when the reply is larger than "maxMessageSize"', () => {
+      it('should drop it without decoding it', async () => {
+        const limitedClient = new ClientRedis({ maxMessageSize: 16 });
+        const errorSpy = vi
+          .spyOn(limitedClient['logger'], 'error')
+          .mockImplementation(() => {});
+        const deserializeSpy = vi.spyOn(
+          limitedClient['deserializer'],
+          'deserialize',
+        );
+        const routed = vi.fn();
+        limitedClient['routingMap'].set(responseMessage.id, routed);
+
+        await limitedClient.createResponseCallback()(
+          'channel',
+          JSON.stringify(responseMessage),
+        );
+        expect(routed).not.toHaveBeenCalled();
+        expect(deserializeSpy).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalled();
+      });
+      it('should use the default limit when the option is not a number', () => {
+        expect(new ClientRedis({ maxMessageSize: NaN })['maxMessageSize']).toBe(
+          16 * 1024 * 1024,
+        );
+      });
+    });
 
     describe('not completed', () => {
       beforeEach(async () => {

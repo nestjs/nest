@@ -239,6 +239,16 @@ export interface RedisOptions {
      */
     maxWildcardChannelLength?: number;
     /**
+     * Maximum length of a message, in characters (in bytes for a client with
+     * "returnBuffers"). The server logs and skips a larger message instead of
+     * decoding it, and the client drops a larger reply, whose request then
+     * fails only when it times out, since its id is inside the reply.
+     * Decoding JSON can take dozens of times the size of the message in
+     * memory, so a process with a small heap may need a lower limit.
+     * @default 16777216 (16 MiB)
+     */
+    maxMessageSize?: number;
+    /**
      * When enabled, closing the server first stops receiving messages, then
      * waits for the requests and events being handled, for "gracePeriod" at
      * most, before it closes its connections. (default: false)
@@ -289,6 +299,16 @@ export interface MqttOptions {
       rh?: number;
     };
     userProperties?: Record<string, string | string[]>;
+    /**
+     * Maximum size of a message payload in bytes. The server logs and skips
+     * a larger message instead of decoding it, and the client drops a larger
+     * reply, whose request then fails only when it times out, since its id is
+     * inside the reply. Decoding JSON can take dozens of times the size of the
+     * payload in memory, so a process with a small heap may need a lower
+     * limit.
+     * @default 16777216 (16 MiB)
+     */
+    maxMessageSize?: number;
     /**
      * Maximum number of connection attempts before the server gives up and
      * reports the failure to the bootstrap callback.

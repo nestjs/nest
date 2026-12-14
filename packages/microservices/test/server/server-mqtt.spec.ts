@@ -4,6 +4,7 @@ import { MQTT_MAX_TOPIC_LENGTH, NO_MESSAGE_HANDLER } from '../../constants.js';
 import { BaseRpcContext } from '../../ctx-host/base-rpc.context.js';
 import { MqttContext } from '../../ctx-host/index.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
+import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
 import { MaxMqttTopicLengthExceededException } from '../../errors/max-mqtt-topic-length-exceeded.exception.js';
 import { MqttRecordBuilder } from '../../record-builders/index.js';
 import { ServerMqtt } from '../../server/server-mqtt.js';
@@ -688,6 +689,42 @@ describe('ServerMqtt', () => {
       vi.spyOn(server, 'getPublisher').mockImplementation(
         () => getPublisherSpy,
       );
+    });
+    describe('when the message is larger than "maxMessageSize"', () => {
+      it('should reject it without decoding it', async () => {
+        const limitedServer = new ServerMqtt({ maxMessageSize: 16 });
+        const handler = vi.fn();
+        limitedServer.addHandler(channel, handler);
+        const parseMessageSpy = vi.spyOn(limitedServer, 'parseMessage');
+
+        await expect(
+          limitedServer.handleMessage(
+            channel,
+            Buffer.from(JSON.stringify({ id, pattern: channel, data })),
+            null,
+          ),
+        ).rejects.toBeInstanceOf(MaxPacketLengthExceededException);
+        expect(parseMessageSpy).not.toHaveBeenCalled();
+        expect(handler).not.toHaveBeenCalled();
+      });
+      it('should handle a message of exactly "maxMessageSize" bytes', async () => {
+        const payload = Buffer.from(JSON.stringify({ pattern: '', data }));
+        const limitedServer = new ServerMqtt({
+          maxMessageSize: payload.length,
+        });
+        const handleEventSpy = vi
+          .spyOn(limitedServer, 'handleEvent')
+          .mockResolvedValue(undefined);
+
+        await limitedServer.handleMessage(channel, payload, null);
+        expect(handleEventSpy).toHaveBeenCalled();
+      });
+      it('should use the default limit when the option is not a number', () => {
+        expect(new ServerMqtt({ maxMessageSize: NaN })['maxMessageSize']).toBe(
+          16 * 1024 * 1024,
+        );
+        expect(server['maxMessageSize']).toBe(16 * 1024 * 1024);
+      });
     });
     it('should call "handleEvent" if identifier is not present', async () => {
       const handleEventSpy = vi.spyOn(server, 'handleEvent');

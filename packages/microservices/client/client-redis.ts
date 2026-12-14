@@ -1,4 +1,9 @@
-import { REDIS_DEFAULT_HOST, REDIS_DEFAULT_PORT } from '../constants.js';
+import {
+  REDIS_DEFAULT_HOST,
+  REDIS_DEFAULT_MAX_MESSAGE_SIZE,
+  REDIS_DEFAULT_PORT,
+} from '../constants.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import {
   RedisEvents,
   RedisEventsMap,
@@ -31,6 +36,7 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
   protected readonly pendingSubscriptions = new Set<string>();
   protected pubClient: Redis;
   protected subClient: Redis;
+  protected readonly maxMessageSize: number;
   protected connectionPromise: Promise<any> | null = null;
   protected isManuallyClosed = false;
   protected wasInitialConnectionSuccessful = false;
@@ -42,6 +48,13 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
 
   constructor(protected readonly options: Required<RedisOptions>['options']) {
     super();
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? REDIS_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -336,6 +349,14 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     buffer: string,
   ) => Promise<void> {
     return async (channel: string, buffer: string) => {
+      if (buffer.length > this.maxMessageSize) {
+        // Decoding it could exhaust the heap, which ends the process. The id
+        // is inside the reply, so the request fails when it times out.
+        this.logger.error(
+          `Dropped a response: ${new MaxPacketLengthExceededException(buffer.length).message}`,
+        );
+        return;
+      }
       let packet: any;
       try {
         packet = JSON.parse(buffer);

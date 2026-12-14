@@ -4,6 +4,7 @@ import { NO_MESSAGE_HANDLER } from '../../constants.js';
 import { BaseRpcContext } from '../../ctx-host/base-rpc.context.js';
 import { RedisContext } from '../../ctx-host/index.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
+import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
 import { MaxRedisChannelLengthExceededException } from '../../errors/max-redis-channel-length-exceeded.exception.js';
 import { ServerRedis } from '../../server/server-redis.js';
 import { objectToMap } from './utils/object-to-map.js';
@@ -449,6 +450,43 @@ describe('ServerRedis', () => {
       vi.spyOn(server, 'getPublisher').mockImplementation(
         () => getPublisherSpy,
       );
+    });
+    describe('when the message is longer than "maxMessageSize"', () => {
+      it('should reject it without decoding it', async () => {
+        const limitedServer = new ServerRedis({ maxMessageSize: 16 });
+        const handler = vi.fn();
+        limitedServer.addHandler(channel, handler);
+        const parseMessageSpy = vi.spyOn(limitedServer, 'parseMessage');
+
+        await expect(
+          limitedServer.handleMessage(
+            channel,
+            JSON.stringify({ id, pattern: channel, data }),
+            null,
+            channel,
+          ),
+        ).rejects.toBeInstanceOf(MaxPacketLengthExceededException);
+        expect(parseMessageSpy).not.toHaveBeenCalled();
+        expect(handler).not.toHaveBeenCalled();
+      });
+      it('should handle a message of exactly "maxMessageSize" characters', async () => {
+        const payload = JSON.stringify({ pattern: '', data });
+        const limitedServer = new ServerRedis({
+          maxMessageSize: payload.length,
+        });
+        const handleEventSpy = vi
+          .spyOn(limitedServer, 'handleEvent')
+          .mockResolvedValue(undefined);
+
+        await limitedServer.handleMessage(channel, payload, null, channel);
+        expect(handleEventSpy).toHaveBeenCalled();
+      });
+      it('should use the default limit when the option is not a number', () => {
+        expect(new ServerRedis({ maxMessageSize: NaN })['maxMessageSize']).toBe(
+          16 * 1024 * 1024,
+        );
+        expect(server['maxMessageSize']).toBe(16 * 1024 * 1024);
+      });
     });
     it('should call "handleEvent" if identifier is not present', async () => {
       const handleEventSpy = vi.spyOn(server, 'handleEvent');

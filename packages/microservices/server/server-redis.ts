@@ -1,10 +1,12 @@
 import {
   NO_MESSAGE_HANDLER,
   REDIS_DEFAULT_HOST,
+  REDIS_DEFAULT_MAX_MESSAGE_SIZE,
   REDIS_DEFAULT_PORT,
 } from '../constants.js';
 import { RedisContext } from '../ctx-host/index.js';
 import { Transport } from '../enums/index.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import { MaxRedisChannelLengthExceededException } from '../errors/max-redis-channel-length-exceeded.exception.js';
 import {
   RedisEvents,
@@ -36,6 +38,7 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
 
   protected subClient: Redis;
   protected pubClient: Redis;
+  protected readonly maxMessageSize: number;
   protected isManuallyClosed = false;
   protected wasInitialConnectionSuccessful = false;
   protected pendingEventListeners: Array<{
@@ -46,6 +49,13 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
 
   constructor(protected readonly options: Required<RedisOptions>['options']) {
     super();
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? REDIS_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -200,6 +210,11 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
     pub: Redis,
     pattern: string,
   ) {
+    if (buffer.length > this.maxMessageSize) {
+      // Decoding it could exhaust the heap, which ends the process. The id is
+      // inside the message, so a request cannot be answered either.
+      throw new MaxPacketLengthExceededException(buffer.length);
+    }
     const rawMessage = this.parseMessage(buffer);
     if (
       this.options?.wildcards &&

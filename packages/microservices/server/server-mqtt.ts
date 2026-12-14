@@ -1,5 +1,6 @@
 import {
   CONNECTION_FAILED_MESSAGE,
+  MQTT_DEFAULT_MAX_MESSAGE_SIZE,
   MQTT_DEFAULT_URL,
   MQTT_MAX_TOPIC_LENGTH,
   MQTT_SEPARATOR,
@@ -9,6 +10,7 @@ import {
 } from '../constants.js';
 import { MqttContext } from '../ctx-host/mqtt.context.js';
 import { Transport } from '../enums/index.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import { MaxMqttTopicLengthExceededException } from '../errors/max-mqtt-topic-length-exceeded.exception.js';
 import {
   MqttEvents,
@@ -47,6 +49,7 @@ type MqttClient = any;
 export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   public transportId: TransportId = Transport.MQTT;
   protected readonly url: string;
+  protected readonly maxMessageSize: number;
   protected mqttClient: MqttClient;
   private closeCount = 0;
   protected connectionAttempts = 0;
@@ -59,6 +62,13 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   constructor(private readonly options: Required<MqttOptions>['options']) {
     super();
     this.url = this.getOptionsProp(options, 'url', MQTT_DEFAULT_URL);
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? MQTT_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -218,6 +228,11 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     pub: MqttClient,
     originalPacket?: Record<string, any>,
   ): Promise<any> {
+    if (buffer.length > this.maxMessageSize) {
+      // Decoding it could exhaust the heap, which ends the process. The id is
+      // inside the message, so a request cannot be answered either.
+      throw new MaxPacketLengthExceededException(buffer.length);
+    }
     const rawPacket = this.parseMessage(buffer.toString());
     if (this.isOwnReply(channel, rawPacket)) {
       return;
