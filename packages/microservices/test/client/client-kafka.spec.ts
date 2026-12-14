@@ -468,6 +468,49 @@ describe('ClientKafka', () => {
       expect(activeClientCallback).not.toHaveBeenCalled();
       expect(untypedClient.routingMap.has('req-new')).toBe(true);
     });
+
+    describe('when the reply consumer crashes', () => {
+      const replyTopic = 'pattern.reply';
+      let listeners: Map<string, Function>;
+
+      beforeEach(() => {
+        listeners = new Map<string, Function>();
+        untypedClient._consumer = {
+          events: {
+            CONNECT: 'consumer.connect',
+            DISCONNECT: 'consumer.disconnect',
+            REBALANCING: 'consumer.rebalancing',
+            STOP: 'consumer.stop',
+            CRASH: 'consumer.crash',
+          },
+          on: vi.fn((event: string, fn: Function) => {
+            listeners.set(event, fn);
+          }),
+        };
+        untypedClient.registerConsumerEventListeners();
+        untypedClient.consumerAssignments = { [replyTopic]: 0 };
+      });
+
+      it('should fail later requests at once when kafkajs does not restart it', () => {
+        listeners.get('consumer.stop')!();
+        listeners.get('consumer.crash')!({ payload: { restart: false } });
+
+        const callback = vi.fn();
+        untypedClient.publish({ pattern: 'pattern', data: 'data' }, callback);
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith({
+          err: expect.any(InvalidKafkaClientTopicException),
+        });
+        expect(untypedClient.routingMap.size).toBe(0);
+      });
+
+      it('should keep the reply topics when kafkajs restarts it', () => {
+        listeners.get('consumer.stop')!();
+        listeners.get('consumer.crash')!({ payload: { restart: true } });
+
+        expect(untypedClient.consumerAssignments).toEqual({ [replyTopic]: 0 });
+      });
+    });
   });
 
   describe('connect', () => {

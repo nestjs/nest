@@ -494,11 +494,17 @@ export class ClientKafka
       // this covers a crash as well.
       this.handleClose();
     });
-    consumer.on(consumer.events.CRASH, () => {
+    consumer.on(consumer.events.CRASH, (event: any) => {
       if (consumer !== this._consumer) {
         return;
       }
       this._status$.next(KafkaStatus.CRASHED);
+      if (event?.payload?.restart === false) {
+        // Nothing reads the reply topics any longer, so a request sent now
+        // would never be answered: it fails instead, until the client is
+        // closed and connected again, which assigns them anew
+        this.consumerAssignments = {};
+      }
     });
   }
 
