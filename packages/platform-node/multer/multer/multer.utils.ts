@@ -88,14 +88,18 @@ function withoutNil<T extends object>(options: T): Partial<T> {
  * `limits`, so the defaults are added to the object, or to the object a
  * function-valued `limits` returns.
  *
- * `fileFilter` is wrapped as well (see `passErrorToCallback()`).
+ * `fileFilter` and the storage engine are wrapped as well (see
+ * `passErrorToCallback()` and `passStorageErrorToCallback()`).
  */
 export function applyDefaultLimits<T extends MulterOptions>(options: T): T {
-  const { limits, fileFilter } = options;
+  const { limits, fileFilter, storage } = options;
   return {
     ...options,
     ...(isFunction(fileFilter) && {
       fileFilter: passErrorToCallback(fileFilter),
+    }),
+    ...(isFunction(storage?._handleFile) && {
+      storage: passStorageErrorToCallback(storage),
     }),
     limits:
       typeof limits === 'function'
@@ -143,6 +147,51 @@ function passErrorToCallback(fileFilter: FileFilter): FileFilter {
     if (isFunction((result as PromiseLike<unknown> | undefined)?.then)) {
       (result as PromiseLike<unknown>).then(undefined, fail);
     }
+  };
+}
+
+/**
+ * multer calls the storage engine's `_handleFile()` from the callback of
+ * `fileFilter`, where nothing catches what it throws either. multer's own
+ * `diskStorage()` throws there when the file system refuses the path it is
+ * given. What `_handleFile()` throws, or the promise it
+ * returns rejects with, is handed to its callback instead, so that multer
+ * fails the request with it. Once the engine has called back, an error is
+ * left as it is, as in `passErrorToCallback()`.
+ *
+ * The engine's methods are called on the engine itself.
+ */
+function passStorageErrorToCallback(storage: any) {
+  return {
+    _handleFile(req: any, file: any, callback: (...args: any[]) => void) {
+      let calledBack = false;
+      const callbackOnce = (...args: any[]) => {
+        if (!calledBack) {
+          calledBack = true;
+          callback(...args);
+        }
+      };
+      const fail = (error: unknown) => {
+        if (calledBack) {
+          throw error;
+        }
+        callbackOnce(
+          error || new Error(`Storage engine failed: ${String(error)}`),
+        );
+      };
+      let result: unknown;
+      try {
+        result = storage._handleFile(req, file, callbackOnce);
+      } catch (error) {
+        return fail(error);
+      }
+      if (isFunction((result as PromiseLike<unknown> | undefined)?.then)) {
+        (result as PromiseLike<unknown>).then(undefined, fail);
+      }
+    },
+    _removeFile(req: any, file: any, callback: (error: any) => void) {
+      return storage._removeFile(req, file, callback);
+    },
   };
 }
 
