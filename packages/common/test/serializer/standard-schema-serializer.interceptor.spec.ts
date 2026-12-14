@@ -242,6 +242,30 @@ describe('StandardSchemaSerializerInterceptor', () => {
       });
     });
 
+    describe('when the response has more issues than the messages may hold', () => {
+      it('should leave out the messages past 1,000,000 characters', async () => {
+        const message = 'x'.repeat(100_000);
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: createSchema(() => ({
+            issues: Array.from({ length: 50 }, () => ({ message })),
+          })),
+        });
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of({ id: 1 }),
+        );
+
+        const error = await lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        ).catch(err => err);
+
+        const messages = error.message
+          .replace('Serialization failed: ', '')
+          .split(', ');
+        expect(messages).toHaveLength(11);
+        expect(messages.at(-1)).toBe('Further validation errors were omitted');
+      });
+    });
+
     describe('when response is not an object', () => {
       it('should return primitive values unchanged', async () => {
         const schema = createSchema(() => ({

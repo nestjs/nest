@@ -7,6 +7,10 @@ import {
   ExecutionContext,
   NestInterceptor,
 } from '../interfaces/index.js';
+import {
+  DEFAULT_MAX_ERROR_MESSAGES_LENGTH,
+  OMITTED_ERRORS_MESSAGE,
+} from '../pipes/validation-errors.constants.js';
 import { isStreamingBody } from '../utils/is-streaming-body.util.js';
 import { mapStreamingBody } from '../utils/map-streaming-body.util.js';
 import { isObject } from '../utils/shared.utils.js';
@@ -102,6 +106,28 @@ function concatMapAsync<T, R>(
         }),
       );
     });
+}
+
+/**
+ * The messages of the issues, up to the first
+ * `DEFAULT_MAX_ERROR_MESSAGES_LENGTH` characters, as the validation pipes
+ * limit theirs by default, and then a last message saying that the rest were
+ * left out: their number follows the response, and the error is logged.
+ */
+function joinIssueMessages(
+  issues: readonly StandardSchemaV1.Issue[],
+): string[] {
+  const messages: string[] = [];
+  let remainingLength = DEFAULT_MAX_ERROR_MESSAGES_LENGTH;
+  for (const { message } of issues) {
+    if (remainingLength <= 0) {
+      messages.push(OMITTED_ERRORS_MESSAGE);
+      break;
+    }
+    remainingLength -= String(message).length;
+    messages.push(message);
+  }
+  return messages;
 }
 
 /**
@@ -231,7 +257,7 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
 
     if (result.issues) {
       throw new Error(
-        `Serialization failed: ${result.issues.map(i => i.message).join(', ')}`,
+        `Serialization failed: ${joinIssueMessages(result.issues).join(', ')}`,
       );
     }
     return result.value as PlainLiteralObject;
