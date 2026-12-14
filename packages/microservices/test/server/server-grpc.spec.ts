@@ -2387,6 +2387,53 @@ describe('ServerGrpc', () => {
       );
     });
 
+    it.each([
+      ['a plain object', { 'x-trace': '1' }],
+      ['a string', 'x-trace: 1'],
+      ['an array', [['x-trace', '1']]],
+    ])(
+      'should leave out metadata that is %s, which grpc-js cannot clone',
+      async (_, metadata) => {
+        const callback = vi.fn();
+        const call = createCall();
+        const error = { code: GrpcStatus.NOT_FOUND, message: 'gone', metadata };
+
+        await server.createUnaryServiceMethod(() => throwError(() => error))(
+          createCall(),
+          callback,
+        );
+        await server.createStreamServiceMethod(() => throwError(() => error))(
+          call,
+          vi.fn(),
+        );
+
+        const sendable = { code: GrpcStatus.NOT_FOUND, message: 'gone' };
+        expect(callback.mock.calls[0][0]).toStrictEqual({
+          ...sendable,
+          details: undefined,
+        });
+        expect(call.emit.mock.calls[0][1]).not.toHaveProperty('metadata');
+        // As grpc-js does in sendStatus()
+        expect(() =>
+          (callback.mock.calls[0][0] as any).metadata?.clone(),
+        ).not.toThrow();
+      },
+    );
+
+    it('should keep metadata that is a "Metadata"', async () => {
+      const callback = vi.fn();
+      const metadata = new Metadata();
+      metadata.set('x-trace', '1');
+      const error = { code: GrpcStatus.NOT_FOUND, message: 'gone', metadata };
+
+      await server.createUnaryServiceMethod(() => throwError(() => error))(
+        createCall(),
+        callback,
+      );
+
+      expect(callback.mock.calls[0][0]).toBe(error);
+    });
+
     it('should send an error that grpc-js can send as it is', async () => {
       const callback = vi.fn();
       const error = new Error('well-formed 😀');

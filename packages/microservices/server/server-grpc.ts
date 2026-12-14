@@ -112,25 +112,43 @@ function toStatusMessage(message: unknown) {
   }
 }
 
-// grpc-js throws on an error that is not an object, and on a status message
+// grpc-js clones the metadata of an error and turns it into headers. Tested
+// by its methods, as grpc-js is loaded lazily and may be another copy.
+function isSendableMetadata(metadata: unknown) {
+  return (
+    isNil(metadata) ||
+    (isObject(metadata) &&
+      isFunction((metadata as Record<string, unknown>).clone) &&
+      isFunction((metadata as Record<string, unknown>).toHttp2Headers))
+  );
+}
+
+// grpc-js throws on an error that is not an object, on a status message
 // with a lone surrogate, which it cannot encode into the "grpc-message"
-// trailer. It does so from the subscriber that hands it the error, or from
-// the stream's "wantTrailers" listener, where nothing catches the throw and
-// the process exits.
+// trailer, and on metadata that is not a "Metadata" (such as a plain object
+// relayed from another transport's error). It does so from the subscriber
+// that hands it the error, or from the stream's "wantTrailers" listener,
+// where nothing catches the throw and the process exits. Such metadata is
+// left out.
 function toSendableError(err: unknown) {
   if (!isObject(err) && !isFunction(err)) {
     return { code: GrpcStatus.UNKNOWN, message: toWellFormed(String(err)) };
   }
   const { code, message, details, metadata } = err as Record<string, unknown>;
   const statusMessage = toStatusMessage(message);
-  if (statusMessage === message && toWellFormed(details) === details) {
+  const hasSendableMetadata = isSendableMetadata(metadata);
+  if (
+    statusMessage === message &&
+    toWellFormed(details) === details &&
+    hasSendableMetadata
+  ) {
     return err;
   }
   return {
     code,
     message: statusMessage,
     details: toWellFormed(details),
-    metadata,
+    ...(hasSendableMetadata && { metadata }),
   };
 }
 
