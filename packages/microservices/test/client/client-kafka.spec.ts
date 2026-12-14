@@ -1363,6 +1363,39 @@ describe('ClientKafka', () => {
       );
     });
 
+    it.each([
+      ['a topic kafkajs cannot encode', 'a'.repeat(32768)],
+      ['a pattern that is not a string', true],
+    ])('should not send an event to %s', async (_, pattern) => {
+      vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
+        send: sendSpy,
+      });
+
+      await expect(
+        client['dispatchEvent']({ pattern, data: messageValue }),
+      ).rejects.toThrow('The Kafka topic must be a string of at most');
+      await expect(
+        client['dispatchBatchEvent']({
+          pattern,
+          data: { messages: [messageValue] },
+        }),
+      ).rejects.toThrow('The Kafka topic must be a string of at most');
+      expect(sendSpy).not.toHaveBeenCalled();
+    });
+
+    it('should send an event to the longest topic kafkajs can encode', async () => {
+      vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
+        send: sendSpy,
+      });
+
+      await client['dispatchEvent']({
+        pattern: 'a'.repeat(32767),
+        data: messageValue,
+      });
+
+      expect(sendSpy).toHaveBeenCalledOnce();
+    });
+
     it('should send the packet metadata as headers', async () => {
       vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
         send: sendSpy,
