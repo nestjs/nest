@@ -1518,22 +1518,65 @@ export class Injector {
   }
 
   /**
-   * Adds the running loads that the instance of the wrapper in a durable
-   * context was built with (see `trackDurableDeferredLoad`) to the loads of
-   * the given context.
+   * Makes the given context wait for the running loads that the instance of
+   * the wrapper in a durable context was built with (see
+   * `trackDurableDeferredLoad`). A running load may defer more of them before
+   * it settles (e.g., the load of a property, which is resolved after the
+   * constructor dependencies of its provider), so the context waits for those
+   * as well.
    */
   private linkDurableDeferredLoads(
     wrapper: InstanceWrapper,
     contextId: ContextId,
     hostContextId: ContextId,
   ) {
-    if (hostContextId === contextId) {
+    if (
+      hostContextId === contextId ||
+      !this.durableDeferredLoads.get(wrapper)?.get(hostContextId)
+    ) {
       return;
     }
-    this.durableDeferredLoads
-      .get(wrapper)
-      ?.get(hostContextId)
-      ?.forEach(deferredLoad => this.addDeferredLoad(contextId, deferredLoad));
+    const instanceHosts = wrapper
+      .getExistingInstancesByContextId(hostContextId)
+      .filter(instanceHost => !this.failedInstances.has(instanceHost));
+    const linkedLoad = this.waitForDurableDeferredLoads(
+      wrapper,
+      hostContextId,
+      instanceHosts,
+    );
+    // Awaited by `waitForDeferredLoads`, which a context that failed for
+    // another reason does not reach
+    void linkedLoad.catch(() => undefined);
+    this.addDeferredLoad(contextId, linkedLoad);
+  }
+
+  /**
+   * Waits until no load that the instances of the wrapper in a durable
+   * context were built with is running, and throws the error of one that
+   * failed. A load that was recorded and failed in between is no longer
+   * tracked, so the error it left on the given instances is checked too.
+   */
+  private async waitForDurableDeferredLoads(
+    wrapper: InstanceWrapper,
+    hostContextId: ContextId,
+    instanceHosts: InstancePerContext<unknown>[],
+  ) {
+    let deferredLoads: Set<Promise<unknown>> | undefined;
+    while (
+      (deferredLoads = this.durableDeferredLoads
+        .get(wrapper)
+        ?.get(hostContextId))?.size
+    ) {
+      for (const deferredLoad of deferredLoads) {
+        await deferredLoad;
+      }
+    }
+    const failedHost = instanceHosts.find(instanceHost =>
+      this.failedInstances.has(instanceHost),
+    );
+    if (failedHost) {
+      throw this.failedInstances.get(failedHost);
+    }
   }
 
   private forEachDurableDependent(

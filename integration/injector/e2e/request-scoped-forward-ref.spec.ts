@@ -963,6 +963,142 @@ describe('Request-scoped providers with a forward reference', () => {
     });
   });
 
+  describe('when a durable provider waits for an async provider before its forward-referenced property is loaded', () => {
+    const knownTenants = ['acme', 'globex'];
+    const tenantSubTrees = new Map<string, ContextId>();
+
+    class TenantContextIdStrategy implements ContextIdStrategy<Request> {
+      attach(contextId: ContextId, request: Request) {
+        const tenantId = request.headers['x-tenant-id']!;
+        if (!tenantSubTrees.has(tenantId)) {
+          tenantSubTrees.set(tenantId, ContextIdFactory.create());
+        }
+        const tenantSubTree = tenantSubTrees.get(tenantId)!;
+        return {
+          resolve: (info: HostComponentInfo) =>
+            info.isTreeDurable ? tenantSubTree : contextId,
+          payload: { tenantId },
+        };
+      }
+    }
+
+    const TENANT_DATABASE = Symbol('TENANT_DATABASE');
+    const TENANT_LICENSE = Symbol('TENANT_LICENSE');
+
+    // Stands for I/O
+    const createTenantProvider = (token: symbol): Provider => ({
+      provide: token,
+      scope: Scope.REQUEST,
+      durable: true,
+      inject: [REQUEST],
+      useFactory: async ({ tenantId }: { tenantId: string }) => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return { tenantId };
+      },
+    });
+
+    @Injectable()
+    class TenantPolicy {
+      public readonly tenantId: string;
+
+      constructor(
+        @Inject(TENANT_LICENSE) { tenantId }: { tenantId: string },
+        @Inject(forwardRef(() => OrdersService)) public readonly orders: any,
+      ) {
+        if (!knownTenants.includes(tenantId)) {
+          throw new UnauthorizedException();
+        }
+        this.tenantId = tenantId;
+      }
+    }
+
+    @Injectable()
+    class OrdersService {
+      // Properties are resolved after the constructor dependencies, so the
+      // load of TenantPolicy is deferred only once TENANT_DATABASE is ready,
+      // when the next requests of the tenant have already arrived
+      @Inject(forwardRef(() => TenantPolicy))
+      public readonly policy: any;
+
+      constructor(@Inject(TENANT_DATABASE) public readonly database: unknown) {}
+    }
+
+    @Injectable()
+    class Consumer {
+      constructor(public readonly orders: OrdersService) {}
+    }
+
+    let moduleRef: TestingModule;
+
+    const resolve = <T>(type: Type<T>, tenantId: string) => {
+      const request: Request = { headers: { 'x-tenant-id': tenantId } };
+      const contextId = ContextIdFactory.getByRequest(request);
+      // as the router does for a durable tree
+      moduleRef.registerRequestByContextId(contextId.payload, contextId);
+      return moduleRef.resolve(type, contextId);
+    };
+
+    beforeAll(async () => {
+      moduleRef = await Test.createTestingModule({
+        providers: [
+          createTenantProvider(TENANT_DATABASE),
+          createTenantProvider(TENANT_LICENSE),
+          TenantPolicy,
+          OrdersService,
+          Consumer,
+        ],
+      }).compile();
+      ContextIdFactory.apply(new TenantContextIdStrategy());
+      // The forward reference of a property is known once it is resolved
+      // for the first time; only then is its load deferred
+      await resolve(Consumer, 'acme');
+    });
+
+    afterAll(async () => {
+      ContextIdFactory.apply({ attach: () => undefined });
+      await moduleRef.close();
+    });
+
+    it('should reject the overlapping requests of the tenant when the constructor of the property throws', async () => {
+      const results = await Promise.allSettled(
+        [Consumer, Consumer, OrdersService].map(type =>
+          resolve<object>(type, 'hooli'),
+        ),
+      );
+
+      for (const result of results) {
+        expect(result).toEqual({
+          status: 'rejected',
+          reason: expect.any(UnauthorizedException),
+        });
+      }
+    });
+
+    it('should construct the property before the overlapping requests of the tenant use it', async () => {
+      const instances = await Promise.all(
+        [Consumer, Consumer, OrdersService].map(type =>
+          resolve<object>(type, 'globex'),
+        ),
+      );
+      const tenantIds = instances.map(instance => {
+        const orders = (
+          instance instanceof Consumer ? instance.orders : instance
+        ) as OrdersService;
+        return orders.policy.tenantId;
+      });
+
+      expect(tenantIds).toEqual(['globex', 'globex', 'globex']);
+    });
+
+    it('should reject every later request of the tenant', async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await expect(resolve(Consumer, 'hooli')).rejects.toBeInstanceOf(
+          UnauthorizedException,
+        );
+      }
+    });
+  });
+
   describe('when a durable factory of a pair that references each other resolves its other side through "ModuleRef"', () => {
     const tenantSubTrees = new Map<string, ContextId>();
 
