@@ -448,6 +448,48 @@ describe('FileInterceptor', () => {
       );
     });
 
+    it('should fail the request with what the storage engine throws, and remove the file at path', async () => {
+      const error = new Error('nope');
+      const storage = {
+        _handleFile: vi.fn((_req, incoming) => {
+          incoming.path = '/uploads/partial';
+          throw error;
+        }),
+        _removeFile: vi.fn((_req, _file, cb) => cb(null)),
+      };
+      const target = new (FileInterceptor('avatar', { storage }))();
+      const req = createFakeRequest([file('avatar')]);
+      await expect(target.intercept(createContext(req), handler)).rejects.toBe(
+        error,
+      );
+      expect(storage._removeFile).toHaveBeenCalledWith(
+        req,
+        expect.objectContaining({ path: '/uploads/partial' }),
+        expect.any(Function),
+      );
+    });
+
+    it('should fail the request with what an async storage engine rejects with, and remove the file at path', async () => {
+      const error = new Error('nope');
+      const storage = {
+        _handleFile: vi.fn(async (_req, incoming) => {
+          incoming.path = '/uploads/partial';
+          throw error;
+        }),
+        _removeFile: vi.fn((_req, _file, cb) => cb(null)),
+      };
+      const target = new (FileInterceptor('avatar', { storage }))();
+      const req = createFakeRequest([file('avatar')]);
+      await expect(target.intercept(createContext(req), handler)).rejects.toBe(
+        error,
+      );
+      expect(storage._removeFile).toHaveBeenCalledWith(
+        req,
+        expect.objectContaining({ path: '/uploads/partial' }),
+        expect.any(Function),
+      );
+    });
+
     describe('when the parser destroys the stream with an error queued behind other parts (@fastify/multipart >= 10.1.7)', () => {
       const premature = () =>
         Object.assign(new Error('the request was closed'), {

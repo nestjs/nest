@@ -251,23 +251,36 @@ function storeFile(
         void findReason();
       };
       stream.once('close', onClose);
-      storage._handleFile(req, file, (err, info) => {
-        calledBack = true;
-        stream.off('close', onClose);
-        if (!aborted && !err) {
-          return resolve(info ?? {});
-        }
-        const stored = Object.assign(
-          file,
-          err ? {} : info,
-        ) as unknown as UploadedMultipartFile;
-        if (!err || stored.path) {
-          removeFiles(storage, req, [stored]).catch(() => undefined);
-        }
-        if (!aborted) {
-          reject(err);
-        }
-      });
+      // What the engine throws, or an async engine rejects with, before it
+      // calls back fails the request as an abort does, rather than going
+      // unhandled.
+      const failed = (error: unknown) =>
+        abort(error || new Error(`Storage engine failed: ${String(error)}`));
+      let result: unknown;
+      try {
+        result = storage._handleFile(req, file, (err, info) => {
+          calledBack = true;
+          stream.off('close', onClose);
+          if (!aborted && !err) {
+            return resolve(info ?? {});
+          }
+          const stored = Object.assign(
+            file,
+            err ? {} : info,
+          ) as unknown as UploadedMultipartFile;
+          if (!err || stored.path) {
+            removeFiles(storage, req, [stored]).catch(() => undefined);
+          }
+          if (!aborted) {
+            reject(err);
+          }
+        });
+      } catch (error) {
+        return failed(error);
+      }
+      if (isThenable(result)) {
+        result.then(undefined, failed);
+      }
     },
   );
 }
