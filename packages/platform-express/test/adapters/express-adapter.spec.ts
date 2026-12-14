@@ -217,6 +217,23 @@ describe('ExpressAdapter', () => {
       // "/api" also matches "/api/", which "/api/*path" would not
       expect(allSpy).toHaveBeenCalledExactlyOnceWith('/api', middleware);
     });
+
+    it('should register the exact-match path with a trailing slash too with "strict routing"', () => {
+      const expressInstance = express();
+      expressInstance.set('strict routing', true);
+      const allSpy = vi.spyOn(expressInstance, 'all');
+      const middleware = vi.fn();
+
+      new ExpressAdapter(expressInstance).createMiddlewareFactory(
+        NO_REQUEST_METHOD,
+      )('/api$', middleware);
+
+      // Under "strict routing" neither "/api" nor "/api/*path" matches "/api/"
+      expect(allSpy.mock.calls).toEqual([
+        ['/api/', middleware],
+        ['/api', middleware],
+      ]);
+    });
   });
 
   describe('registerParserMiddleware', () => {

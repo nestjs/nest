@@ -459,12 +459,15 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         // With "strict routing", the router serves a route the core passes
         // with a trailing slash (the root route of a controller, "/users/")
         // without it ("/users"), so the path is registered without it too.
-        if (
-          this.instance.router?.strict &&
-          convertedPath.length > 1 &&
-          convertedPath.endsWith('/')
-        ) {
-          router.call(this.instance, stripEndSlash(convertedPath), callback);
+        // The reverse holds for an exact-match path: a strict "/api" leaves
+        // "/api/" uncovered, yet a route with an optional last segment
+        // ("/api/{*path}") answers there, so "/api/" is registered as well.
+        if (this.instance.router?.strict && convertedPath.length > 1) {
+          if (convertedPath.endsWith('/')) {
+            router.call(this.instance, stripEndSlash(convertedPath), callback);
+          } else if (isExactPath) {
+            router.call(this.instance, `${convertedPath}/`, callback);
+          }
         }
         return router.call(this.instance, convertedPath, callback);
       } catch (e) {

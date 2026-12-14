@@ -5,6 +5,7 @@ import {
   MiddlewareConsumer,
   Module,
   NestModule,
+  Param,
   RequestMethod,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -98,3 +99,54 @@ describe.each([[''], ['api']])(
     });
   },
 );
+
+@Controller()
+class DocumentsController {
+  @Get('{*path}')
+  list(@Param('path') path: string[] = []) {
+    return `documents:${path.join('/')}`;
+  }
+}
+
+@Module({ controllers: [DocumentsController] })
+class WildcardModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer
+      .apply((req, res, next) => {
+        middlewareCalls++;
+        res.statusCode = 403;
+        res.end('blocked');
+      })
+      .forRoutes('*path');
+  }
+}
+
+describe('Wildcard middleware with strict routing and a global prefix', () => {
+  let app: INestApplication;
+
+  beforeAll(async () => {
+    const server = express();
+    server.set('strict routing', true);
+    app = await NestFactory.create(WildcardModule, new ExpressAdapter(server), {
+      logger: false,
+    });
+    app.setGlobalPrefix('api');
+    await listenOnLoopback(app);
+  });
+
+  beforeEach(() => {
+    middlewareCalls = 0;
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it.each(['/api', '/api/', '/api/contracts'])(
+    'should run the middleware once for %s',
+    async path => {
+      await request(app.getHttpServer()).get(path).expect(403, 'blocked');
+      expect(middlewareCalls).toBe(1);
+    },
+  );
+});
