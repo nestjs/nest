@@ -1730,14 +1730,13 @@ describe('Middleware (FastifyAdapter)', () => {
         '/ranges/-',
         '/ranges/1-',
       ]) {
-        for (const method of ['GET', 'HEAD'] as const) {
-          const response = await app.inject({ method, url });
-          expect(response.payload, `${method} ${url}`).toBe(
-            MIDDLEWARE_RETURN_VALUE,
-          );
-        }
+        const response = await app.inject({ method: 'GET', url });
+        expect(response.payload, url).toBe(MIDDLEWARE_RETURN_VALUE);
+
+        // The reply to a HEAD request has no body: the handler must not run.
+        await app.inject({ method: 'HEAD', url });
+        expect(handlerCalls, `HEAD ${url}`).toEqual([]);
       }
-      expect(handlerCalls).toEqual([]);
 
       // The routes answer as before where no middleware is bound: to another
       // route, to another method and to another path.
