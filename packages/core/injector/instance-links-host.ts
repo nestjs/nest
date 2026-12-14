@@ -1,8 +1,8 @@
 import type { InjectionToken } from '@nestjs/common';
 import { UnknownElementException } from '../errors/exceptions/unknown-element.exception.js';
-import { NestContainer } from './container.js';
-import { InstanceWrapper } from './instance-wrapper.js';
-import { Module } from './module.js';
+import type { NestContainer } from './container.js';
+import type { InstanceWrapper } from './instance-wrapper.js';
+import type { Module } from './module.js';
 import { isFunction } from '@nestjs/common/internal';
 
 type HostCollection = 'providers' | 'controllers' | 'injectables';
@@ -14,8 +14,43 @@ export interface InstanceLink<T = any> {
   moduleId: string;
 }
 
+/**
+ * How many times modules were added to or removed from each container after
+ * its bootstrap (see `LazyModuleLoader`), so that the links are indexed again.
+ */
+const moduleRevisions = new WeakMap<object, number>();
+/**
+ * Modules whose lazy load is still running, left out of the links until it
+ * is done (see `LazyModuleLoader`).
+ */
+const modulesInLazyLoad = new WeakSet<Module>();
+
+/**
+ * @internal
+ */
+export function setModulesInLazyLoad(
+  modules: Iterable<Module>,
+  isLoading: boolean,
+) {
+  for (const moduleRef of modules) {
+    if (isLoading) {
+      modulesInLazyLoad.add(moduleRef);
+    } else {
+      modulesInLazyLoad.delete(moduleRef);
+    }
+  }
+}
+
+/**
+ * @internal
+ */
+export function invalidateInstanceLinks(modules: object) {
+  moduleRevisions.set(modules, (moduleRevisions.get(modules) ?? 0) + 1);
+}
+
 export class InstanceLinksHost {
   private readonly instanceLinks = new Map<InjectionToken, InstanceLink[]>();
+  private revision: number | undefined;
 
   constructor(private readonly container: NestContainer) {
     this.initialize();
@@ -30,6 +65,10 @@ export class InstanceLinksHost {
     token: InjectionToken,
     options: { moduleId?: string; each?: boolean } = {},
   ): InstanceLink<T> | Array<InstanceLink<T>> {
+    if (this.revision !== moduleRevisions.get(this.container.getModules())) {
+      this.instanceLinks.clear();
+      this.initialize();
+    }
     const instanceLinksForGivenToken = this.instanceLinks.get(token);
 
     if (!instanceLinksForGivenToken) {
@@ -54,7 +93,11 @@ export class InstanceLinksHost {
 
   private initialize() {
     const modules = this.container.getModules();
+    this.revision = moduleRevisions.get(modules);
     modules.forEach(moduleRef => {
+      if (modulesInLazyLoad.has(moduleRef)) {
+        return;
+      }
       const { providers, injectables, controllers } = moduleRef;
       providers.forEach((wrapper, token) =>
         this.addLink(wrapper, token, moduleRef, 'providers'),
