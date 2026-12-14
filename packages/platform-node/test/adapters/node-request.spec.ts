@@ -1367,6 +1367,81 @@ describe('NodeResponse', () => {
         },
       );
 
+      it.each([204, 205, 304])(
+        'should ignore the error of a stream that fails to open for a %i response',
+        async status => {
+          let source!: ReadStream;
+
+          const response = await respond((req, res) => {
+            source = createReadStream(join(dir, 'missing.txt'));
+            res.statusCode = status;
+            res.send(source);
+          });
+
+          expect(response.statusCode).toBe(status);
+          if (!source.closed) {
+            await new Promise(resolve => source.once('close', resolve));
+          }
+          expect(source.errored).toMatchObject({ code: 'ENOENT' });
+        },
+      );
+
+      it('should answer with a 500 when the stream fails right before send()', async () => {
+        const source = new PassThrough();
+
+        const response = await respond((req, res) => {
+          // Its 'error' is still to be emitted when send() returns
+          source.destroy(new Error('open failed'));
+          res.send(source);
+        });
+
+        expect(response.statusCode).toBe(500);
+        if (!source.closed) {
+          await new Promise(resolve => source.once('close', resolve));
+        }
+        expect(source.errored).toMatchObject({ message: 'open failed' });
+      });
+
+      it('should close and listen to the stream when the response was sent already', async () => {
+        let source!: ReadStream;
+        let error: unknown;
+
+        const response = await respond((req, res) => {
+          res.end('sent');
+          source = createReadStream(join(dir, 'missing.txt'));
+          try {
+            res.send(source);
+          } catch (err) {
+            error = err;
+          }
+        });
+
+        expect(response.body.toString()).toBe('sent');
+        expect(error).toMatchObject({ code: 'ERR_HTTP_HEADERS_SENT' });
+        if (!source.closed) {
+          await new Promise(resolve => source.once('close', resolve));
+        }
+        expect(source.destroyed).toBe(true);
+      });
+
+      it('should close a stream that opens when the response was sent already', async () => {
+        const path = join(dir, 'sent.txt');
+        writeFileSync(path, 'hello');
+        let source!: ReadStream;
+
+        await respond((req, res) => {
+          res.end('sent');
+          source = createReadStream(path);
+          expect(() => res.send(source)).toThrow();
+        });
+
+        if (!source.closed) {
+          await new Promise(resolve => source.once('close', resolve));
+        }
+        expect(source.readableEnded).toBe(false);
+        expect(source.destroyed).toBe(true);
+      });
+
       it('should destroy the stream when the client disconnects', async () => {
         const source = new PassThrough();
         const port = await listen((req, res) => {

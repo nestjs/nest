@@ -468,6 +468,11 @@ export class NodeResponse<
    * set the `Content-Type` first to send HTML.
    */
   send(body?: unknown): this {
+    if (body instanceof Readable) {
+      // Before any way out below, whether it leaves the stream unread or
+      // throws (the response was sent already)
+      holdStream(this, body);
+    }
     if (endWithoutBody(this)) {
       // Never read then, a stream would stay open
       if (body instanceof Readable) {
@@ -730,6 +735,26 @@ function transferFile(
 }
 
 /**
+ * Listens to a stream handed to `send()` and destroys it once the response is
+ * over, whether it ends up piped or not. A stream left unread can still fail
+ * (`fs.createReadStream()` reports a file it could not open even once
+ * destroyed), and a stream that has just failed emits its 'error' on a later
+ * tick.
+ */
+function holdStream(res: ServerResponse, stream: Readable) {
+  stream.on('error', noop);
+  // pipe() leaves the source open when the client disconnects early, or
+  // while the response waits behind others pipelined on the connection
+  onResponseClose(res, () => {
+    if (!stream.readableEnded) {
+      stream.destroy();
+    }
+  });
+}
+
+function noop() {}
+
+/**
  * Pipes a stream into the response, as Fastify's `reply.send()` does. As JSON,
  * it would send the fields of the stream (e.g. the path of a file stream) and
  * leave the stream open.
@@ -754,13 +779,6 @@ function sendStream(res: ServerResponse, stream: Readable) {
       res.removeHeader('Content-Length');
     }
     respondWithError(res, err);
-  });
-  // pipe() leaves the source open when the client disconnects early, or
-  // while the response waits behind others pipelined on the connection
-  onResponseClose(res, () => {
-    if (!stream.readableEnded) {
-      stream.destroy();
-    }
   });
   // Node discards the body of a HEAD response without applying backpressure,
   // so piping would read the whole source. The response ends once the source
