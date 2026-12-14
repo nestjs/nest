@@ -328,6 +328,68 @@ describe('Injector', () => {
           expect(currentUser.requestProperty).toBe(request);
         }
       });
+
+      describe('when a class not built at bootstrap injects a property', () => {
+        @Injectable()
+        class TenantReport {
+          @Inject(CurrentUser) currentUser: CurrentUser;
+
+          constructor(public stats: TenantStats) {}
+        }
+
+        beforeEach(() => {
+          moduleRef.addProvider(TenantReport);
+        });
+
+        it('should record the property at bootstrap', async () => {
+          const wrapper = moduleRef.providers.get(TenantReport)!;
+          await injector.loadInstance(wrapper, moduleRef.providers, moduleRef);
+
+          expect(wrapper.getPropertiesMetadata()).toEqual([
+            expect.objectContaining({ key: 'currentUser' }),
+          ]);
+          expect(wrapper.isDependencyTreeDurable()).toBe(false);
+        });
+
+        it('should build it in the context of each of the first overlapping requests', async () => {
+          const wrapper = moduleRef.providers.get(TenantReport)!;
+          await injector.loadInstance(wrapper, moduleRef.providers, moduleRef);
+
+          const users = ['alice', 'bob'];
+          const reports = await Promise.all(
+            users.map(user =>
+              load(
+                TenantReport,
+                createContextId(
+                  { tenantId: 'acme', user },
+                  { tenantId: 'acme' },
+                ),
+              ),
+            ),
+          );
+
+          expect(reports[0]).not.toBe(reports[1]);
+          reports.forEach((report, index) => {
+            expect(report.stats).toBe(reports[0].stats);
+            expect(report.currentUser.request.user).toBe(users[index]);
+          });
+        });
+
+        it('should not fail at bootstrap when the property cannot be found', async () => {
+          @Injectable()
+          class BrokenReport {
+            @Inject('MISSING') missing: unknown;
+
+            constructor(public stats: TenantStats) {}
+          }
+          moduleRef.addProvider(BrokenReport);
+          const wrapper = moduleRef.providers.get(BrokenReport)!;
+
+          await expect(
+            injector.loadInstance(wrapper, moduleRef.providers, moduleRef),
+          ).resolves.toBeUndefined();
+        });
+      });
     });
   });
 

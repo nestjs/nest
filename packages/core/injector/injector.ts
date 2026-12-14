@@ -296,6 +296,9 @@ export class Injector {
         resolutionContext.inquirer,
       );
       if (!instanceHost.isResolved) {
+        if (resolutionContext.contextId === STATIC_CONTEXT) {
+          await this.lookupSkippedProperties(wrapper, moduleRef);
+        }
         settlementSignal.complete();
       }
     } catch (err) {
@@ -1734,6 +1737,37 @@ export class Injector {
         resolutionContext.contextId,
         resolutionContext.inquirer,
       )
+    );
+  }
+
+  /**
+   * A class whose constructor dependencies are not all built at bootstrap
+   * (e.g., one is request-scoped) is not built either, so its properties,
+   * which are resolved once it is, are looked up here instead, without
+   * creating anything. They decide whether its dependency tree is durable,
+   * i.e., in which context its instances are kept, which has to be known
+   * before the first request. A property that cannot be found still fails
+   * when the class is built.
+   */
+  private async lookupSkippedProperties(
+    wrapper: InstanceWrapper,
+    moduleRef: Module,
+  ) {
+    if (!isNil(wrapper.inject) || !isFunction(wrapper.metatype)) {
+      return;
+    }
+    const properties = this.reflectProperties(wrapper.metatype as Type<any>);
+    await Promise.allSettled(
+      properties.map(({ key, name }) =>
+        this.resolveSingleParam(
+          wrapper,
+          name as Type | string | symbol,
+          { key, name: name as Function | string | symbol },
+          moduleRef,
+          { contextId: STATIC_CONTEXT },
+          key,
+        ),
+      ),
     );
   }
 
