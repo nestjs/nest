@@ -1,5 +1,6 @@
 import { Metadata } from '@grpc/grpc-js';
 import { Logger } from '@nestjs/common';
+import { AsyncLocalStorage } from 'async_hooks';
 import { EventEmitter } from 'events';
 import { join } from 'path';
 import { lastValueFrom, Observable, of, Subject, throwError } from 'rxjs';
@@ -470,6 +471,73 @@ describe('ClientGrpcProxy', () => {
         expect(errorSpy).toHaveBeenCalledWith(upstreamError);
         expect(callMock.cancel).toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('when the call answers in another async context', () => {
+    const methodName = 'm';
+    const storage = new AsyncLocalStorage<string>();
+    let stores: (string | undefined)[];
+
+    const subscribeAs = (store: string, stream$: Observable<unknown>) => {
+      const record = () => stores.push(storage.getStore());
+      storage.run(store, () =>
+        stream$.subscribe({ next: record, error: record, complete: record }),
+      );
+    };
+
+    beforeEach(() => {
+      stores = [];
+    });
+
+    it('should notify the subscriber of a stream in its own context', () => {
+      const call = Object.assign(new EventEmitter(), { finished: true });
+      const obj = { [methodName]: () => call };
+
+      subscribeAs(
+        'subscriber',
+        client.createStreamServiceMethod(obj, methodName)(),
+      );
+      storage.run('connection', () => {
+        call.emit('data', {});
+        call.emit('end');
+      });
+      expect(stores).toEqual(['subscriber', 'subscriber']);
+    });
+
+    it('should notify the subscriber of a unary call in its own context', () => {
+      let callback: (error: unknown, data?: unknown) => void;
+      const obj = {
+        [methodName]: (...args: any[]) => {
+          callback = args[args.length - 1];
+          return { finished: true };
+        },
+      };
+
+      subscribeAs(
+        'subscriber',
+        client.createUnaryServiceMethod(obj, methodName)({}),
+      );
+      storage.run('connection', () => callback(null, {}));
+      expect(stores).toEqual(['subscriber', 'subscriber']);
+    });
+
+    it('should notify the subscriber of a client streaming call in its own context', () => {
+      let callback: (error: unknown, data?: unknown) => void;
+      const obj: any = {
+        [methodName]: (...args: any[]) => {
+          callback = args[args.length - 1];
+          return { finished: true, write: () => true, end: () => {} };
+        },
+      };
+      obj[methodName].requestStream = true;
+
+      subscribeAs(
+        'subscriber',
+        client.createUnaryServiceMethod(obj, methodName)(new Subject()),
+      );
+      storage.run('connection', () => callback(new Error()));
+      expect(stores).toEqual(['subscriber']);
     });
   });
 

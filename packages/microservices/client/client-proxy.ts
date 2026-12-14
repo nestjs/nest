@@ -30,6 +30,7 @@ import { ProducerDeserializer } from '../interfaces/deserializer.interface.js';
 import { ProducerSerializer } from '../interfaces/serializer.interface.js';
 import { IdentitySerializer } from '../serializers/identity.serializer.js';
 import { transformPatternToRoute } from '../utils/index.js';
+import { observeInSubscriberContext } from '../utils/observe-in-subscriber-context.utils.js';
 import { isNil } from '@nestjs/common/internal';
 
 /**
@@ -99,6 +100,7 @@ export abstract class ClientProxy<
             return this.publish(this.createPacket(pattern, data), callback);
           }),
       ),
+      observeInSubscriberContext,
     );
   }
 

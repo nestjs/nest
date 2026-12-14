@@ -8,6 +8,7 @@ import { InvalidProtoDefinitionException } from '../errors/invalid-proto-definit
 import { ChannelOptions } from '../external/grpc-options.interface.js';
 import { getGrpcPackageDefinition } from '../helpers/index.js';
 import { ClientGrpc, GrpcOptions } from '../interfaces/index.js';
+import { observeInSubscriberContext } from '../utils/observe-in-subscriber-context.utils.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
@@ -242,7 +243,7 @@ export class ClientGrpcProxy
           call.cancel();
         };
       });
-      return stream;
+      return observeInSubscriberContext(stream);
     };
   }
 
@@ -294,7 +295,7 @@ export class ClientGrpcProxy
               call.cancel();
             }
           };
-        });
+        }).pipe(observeInSubscriberContext);
       }
       return new Observable(observer => {
         const callArgs = this.applyDispatchHook(client, methodName, args);
@@ -315,7 +316,7 @@ export class ClientGrpcProxy
             call.cancel();
           }
         };
-      });
+      }).pipe(observeInSubscriberContext);
     };
   }
 
