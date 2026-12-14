@@ -17,6 +17,19 @@ export interface MiddlewareConfigProxy {
    * version-neutral route at its path and, with a `defaultVersion`, the
    * routes of the default version, as in `forRoutes()`; give it
    * `version: VERSION_NEUTRAL` to only exclude the version-neutral route.
+   * With the other types, a route given with `version: VERSION_NEUTRAL`
+   * alone is excluded for every version as well; list the versions instead
+   * to narrow it.
+   *
+   * A path that starts with a parameter or a wildcard (`:lang/login`,
+   * `*path/status`) is matched against the whole path a request is served
+   * at, global prefix and version segment included, so it may also cover
+   * routes under them; start the path with static text, or give a version.
+   *
+   * Routes are matched against the request URL as received (`originalUrl`):
+   * a rewrite of the URL before routing (`req.url` set by a middleware, or
+   * Fastify's `rewriteUrl`) is not seen, so an application that rewrites it
+   * should not rely on path exclusions.
    *
    * @param {(string | RouteInfo)[]} routes
    * @returns {MiddlewareConfigProxy}
