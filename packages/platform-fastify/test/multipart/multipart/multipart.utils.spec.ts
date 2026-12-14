@@ -33,6 +33,18 @@ describe('mergeMultipartOptions', () => {
     expect(merged.storage).toBe(storage);
   });
 
+  it('should keep the global limits with a default that the route sets to NaN', () => {
+    const merged = mergeMultipartOptions(
+      { limits: { parts: 10, jsonFieldsSize: 100 } },
+      { limits: { parts: NaN, jsonFieldsSize: NaN, fileSize: 1024 } },
+    );
+    expect(merged.limits).toEqual({
+      parts: 10,
+      jsonFieldsSize: 100,
+      fileSize: 1024,
+    });
+  });
+
   it('should merge limits key-by-key', () => {
     const merged = mergeMultipartOptions(
       { limits: { files: 2, fileSize: 1 } },

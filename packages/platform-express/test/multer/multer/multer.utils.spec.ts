@@ -110,6 +110,25 @@ describe('mergeMulterOptions', () => {
       mergeMulterOptions({ limits: limitsFn }, { limits: null! }).limits,
     ).toBe(limitsFn);
   });
+  it('should keep the global limits with a default that the route sets to NaN', () => {
+    const merged = mergeMulterOptions(
+      { limits: { parts: 10, fieldNestingDepth: 2, fieldArrayIndexLimit: 5 } },
+      {
+        limits: {
+          parts: NaN,
+          fieldNestingDepth: NaN,
+          fieldArrayIndexLimit: NaN,
+          fileSize: 1024,
+        },
+      },
+    );
+    expect(merged.limits).toEqual({
+      parts: 10,
+      fieldNestingDepth: 2,
+      fieldArrayIndexLimit: 5,
+      fileSize: 1024,
+    });
+  });
   it('should let a route lift a global limit with Infinity', () => {
     const merged = mergeMulterOptions(
       { limits: { fileSize: 1024 } },

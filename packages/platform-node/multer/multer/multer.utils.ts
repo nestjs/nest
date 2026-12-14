@@ -59,7 +59,9 @@ function isRejectedByPipes(req: any): boolean {
  *
  * A local option or limit set to `null` or `undefined` (e.g. an optional
  * configuration value that is not set) keeps the global value, as if it were
- * not set: to lift a global limit, a route sets it to `Infinity`.
+ * not set: to lift a global limit, a route sets it to `Infinity`. So does a
+ * local limit set to `NaN` that `applyDefaultLimits()` would give its
+ * default (e.g. `Number()` of a configuration value that is not set).
  */
 export function mergeMulterOptions(
   options: MulterModuleOptions = {},
@@ -70,7 +72,10 @@ export function mergeMulterOptions(
     ...withoutNil(localOptions),
   };
   if (isPlainObject(options.limits) && isPlainObject(localOptions.limits)) {
-    merged.limits = { ...options.limits, ...withoutNil(localOptions.limits) };
+    merged.limits = {
+      ...options.limits,
+      ...withoutUnsetLimits(localOptions.limits),
+    };
   }
   // `dest` and `storage` both say where files go, and multer prefers
   // `storage`, so a global storage engine would shadow a local `dest`.
@@ -84,6 +89,23 @@ function withoutNil<T extends object>(options: T): Partial<T> {
   return Object.fromEntries(
     Object.entries(options).filter(([, value]) => !isNil(value)),
   ) as Partial<T>;
+}
+
+/** The limits `applyDefaultLimits()` gives their default when `NaN`. */
+const LIMITS_DEFAULTED_WHEN_NAN = new Set([
+  'parts',
+  'fieldNestingDepth',
+  'fieldArrayIndexLimit',
+]);
+
+function withoutUnsetLimits(limits: object): Partial<MulterLimits> {
+  return Object.fromEntries(
+    Object.entries(limits).filter(
+      ([key, value]) =>
+        !isNil(value) &&
+        !(LIMITS_DEFAULTED_WHEN_NAN.has(key) && Number.isNaN(value)),
+    ),
+  );
 }
 
 /**

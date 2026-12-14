@@ -22,7 +22,7 @@ import {
   multerExceptions,
 } from './multipart.constants.js';
 import { MultipartError } from './multipart.error.js';
-import { transformException } from './multipart.utils.js';
+import { isDefaultedLimit, transformException } from './multipart.utils.js';
 
 /**
  * Where accepted files end up, named after multer's `FileAppender` strategies.
@@ -474,24 +474,6 @@ function exceedsArrayIndexLimit(name: string, limit: number) {
 // A limit given as NaN would turn the check off, so it gets the default too
 function resolveLimit(value: number | undefined, defaultValue: number): number {
   return value == null || isNaN(value) ? defaultValue : value;
-}
-
-/**
- * The limits that get their default when given as `NaN`, as platform-express
- * and platform-node do for the first three (`jsonFieldsSize` only exists
- * here). Any other limit given as `NaN` is rejected, as multer does.
- */
-const LIMITS_DEFAULTED_WHEN_NAN = new Set([
-  'parts',
-  'fieldNestingDepth',
-  'fieldArrayIndexLimit',
-  'jsonFieldsSize',
-]);
-
-function isDefaultedLimit(key: string, value: number | undefined) {
-  return (
-    value == null || (LIMITS_DEFAULTED_WHEN_NAN.has(key) && Number.isNaN(value))
-  );
 }
 
 /**
