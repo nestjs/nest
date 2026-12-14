@@ -31,7 +31,13 @@ import {
 import * as commonInternal from '@nestjs/common/internal';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import { IncomingMessage } from 'http';
-import { EmptyError, isObservable, Observable, type Subscriber } from 'rxjs';
+import {
+  EmptyError,
+  isObservable,
+  lastValueFrom,
+  Observable,
+  type Subscriber,
+} from 'rxjs';
 import { takeUntil, tap } from 'rxjs/operators';
 import { finished, Stream, type Writable } from 'stream';
 import {
@@ -598,17 +604,49 @@ export class RouterExecutionContext {
   ): HandleResponseFn {
     const renderTemplate = this.reflectRenderTemplate(callback);
     if (renderTemplate) {
-      return async <TResult, TResponse>(result: TResult, res: TResponse) => {
-        return await this.responseController.render(
+      return async <TResult, TResponse>(
+        result: TResult,
+        res: TResponse,
+        req?: unknown,
+        handlerObservable$?: HandlerObservableNotifier,
+      ) => {
+        const settled = await this.settleUnlessDisconnected(
           result,
+          req,
+          res,
+          handlerObservable$,
+        );
+        if (!settled) {
+          return;
+        }
+        return await this.responseController.render(
+          settled.value,
           res,
           renderTemplate,
         );
       };
     }
     if (redirectResponse && isString(redirectResponse.url)) {
-      return async <TResult, TResponse>(result: TResult, res: TResponse) => {
-        await this.responseController.redirect(result, res, redirectResponse);
+      return async <TResult, TResponse>(
+        result: TResult,
+        res: TResponse,
+        req?: unknown,
+        handlerObservable$?: HandlerObservableNotifier,
+      ) => {
+        const settled = await this.settleUnlessDisconnected(
+          result,
+          req,
+          res,
+          handlerObservable$,
+        );
+        if (!settled) {
+          return;
+        }
+        await this.responseController.redirect(
+          settled.value,
+          res,
+          redirectResponse,
+        );
       };
     }
     const isSseHandler = !!this.reflectSse(callback);
@@ -734,6 +772,40 @@ export class RouterExecutionContext {
     release: (stream: HandlerStream) => void,
   ) {
     lateHandlerStreams.set(handlerStreams, release);
+  }
+
+  /**
+   * Settles an Observable result, as a route that answers with what it
+   * emits does: it is torn down when the client goes away, and nothing is
+   * sent then (`undefined`). Anything else is handed back as it is.
+   */
+  private async settleUnlessDisconnected(
+    result: unknown,
+    req: unknown,
+    res: unknown,
+    handlerObservable$?: HandlerObservableNotifier,
+  ): Promise<{ value: unknown } | undefined> {
+    if (!isObservable(result)) {
+      return { value: result };
+    }
+    let disconnected = false;
+    const disconnect$ = this.fromClientDisconnect(
+      req,
+      res,
+      () => {
+        disconnected = true;
+      },
+      handlerObservable$,
+    );
+    try {
+      const value = await lastValueFrom(result.pipe(takeUntil(disconnect$)));
+      return disconnected ? undefined : { value };
+    } catch (err) {
+      if (disconnected && err instanceof EmptyError) {
+        return undefined;
+      }
+      throw err;
+    }
   }
 
   /**

@@ -1237,6 +1237,60 @@ describe('RouterExecutionContext', () => {
         request = { socket: new EventEmitter() };
       });
 
+      describe.each([
+        [
+          '@Render()',
+          () =>
+            vi
+              .spyOn(contextCreator, 'reflectRenderTemplate')
+              .mockReturnValue('view'),
+          () => vi.spyOn(adapter, 'render'),
+          undefined,
+        ],
+        [
+          '@Redirect()',
+          () => undefined,
+          () => vi.spyOn(adapter, 'redirect'),
+          { url: '/next' },
+        ],
+      ])('on a %s route', (_, reflect, spyOnAnswer, redirect) => {
+        let answerSpy: ReturnType<typeof vi.spyOn>;
+        let routeHandler: HandlerResponseBasicFn;
+
+        beforeEach(() => {
+          reflect();
+          answerSpy = spyOnAnswer().mockImplementation(() => undefined);
+          routeHandler = contextCreator.createHandleResponseFn(
+            null!,
+            false,
+            redirect,
+            200,
+          ) as HandlerResponseBasicFn;
+        });
+
+        it('should tear down an Observable of the handler and not answer once the client is gone', async () => {
+          const { producer, observable } = createProducer();
+
+          const pending = routeHandler(observable, response, request);
+          request.socket.emit('close');
+          await pending;
+
+          expect(producer.tornDown).toBe(true);
+          expect(answerSpy).not.toHaveBeenCalled();
+        });
+
+        it('should answer with what the Observable emits to a client that stays', async () => {
+          const { source, observable } = createProducer();
+
+          const pending = routeHandler(observable, response, request);
+          source.next('value');
+          source.complete();
+          await pending;
+
+          expect(answerSpy).toHaveBeenCalledOnce();
+        });
+      });
+
       it('should still reply to a non-Observable result', async () => {
         request.socket.destroyed = true;
         const expressResponse = { socket: request.socket };
