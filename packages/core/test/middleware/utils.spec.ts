@@ -552,6 +552,24 @@ describe('middleware utils', () => {
         ).toBe(false);
       });
 
+      it('should not exclude "/x/" with a percent-encoded character when the route of "/x" does not match it exactly', () => {
+        const filesRoutes = [
+          { path: '/files/private/{*path}', method: RequestMethod.GET },
+          { path: '/files/:name', method: RequestMethod.GET },
+        ];
+        // The node adapter decodes the path before it looks for a route,
+        // and serves it with "files/private/{*path}"
+        expect(
+          isExcluded(['files/:name'], filesRoutes, '/files/%70rivate/'),
+        ).toBe(false);
+        expect(
+          isExcluded(['files/:name'], filesRoutes, '/files/%70rivate'),
+        ).toBe(true);
+        expect(isExcluded(['files/:name'], filesRoutes, '/files/public/')).toBe(
+          true,
+        );
+      });
+
       it('should still exclude "/x" and the paths only the excluded route serves', () => {
         expect(isExcluded(['reports'], reportsRoutes, '/reports')).toBe(true);
         expect(
