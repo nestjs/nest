@@ -544,6 +544,14 @@ describe('runMulter', () => {
     ).rejects.toBeInstanceOf(PayloadTooLargeException);
   });
 
+  it('should map what multer calls back with outside of the callback', async () => {
+    const error = { message: ['not', 'a', 'string'] };
+    let next!: (err?: any) => void;
+    const result = runMulter((_req, _res, n) => (next = n), {}, response());
+    expect(() => next(error)).not.toThrow();
+    await expect(result).rejects.toBe(error);
+  });
+
   it('should destroy the request when the response is sent while multer is receiving it', async () => {
     const req = new PassThrough();
     const res = response();
@@ -960,6 +968,10 @@ describe('transformException', () => {
         // client, so it stays a 500
         const err = new multer.MulterError('STREAM_DESTROYED', 'avatar');
         expect(transformException(err)).toBe(err);
+      });
+      it('should behave as identity for a message that is not a string', () => {
+        const err = { message: ['not', 'a', 'string'] };
+        expect(transformException(err as any)).toBe(err);
       });
       it('should behave as identity for a code that is not a multer code', () => {
         const err = Object.assign(new Error('no such file'), {

@@ -4,7 +4,12 @@ import {
   PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
-import { isFunction, isNil, isPlainObject } from '@nestjs/common/internal';
+import {
+  isFunction,
+  isNil,
+  isPlainObject,
+  isString,
+} from '@nestjs/common/internal';
 import * as coreInternal from '@nestjs/core/internal';
 import { catchError, type MonoTypeOperatorFunction, throwError } from 'rxjs';
 import secureJson from 'secure-json-parse';
@@ -245,10 +250,12 @@ export async function runMulter(
   });
   try {
     await new Promise<void>((resolve, reject) =>
-      middleware(req, res, (err: any) =>
-        err ? reject(transformException(err)) : resolve(),
-      ),
+      middleware(req, res, (err: any) => (err ? reject(err) : resolve())),
     );
+  } catch (error) {
+    // Mapped here rather than in multer's callback, which multer calls from
+    // events of the request, where nothing would catch a throw.
+    throw transformException(error);
   } finally {
     isReceiving = false;
     stopWatching();
@@ -437,7 +444,10 @@ export function transformException(
   // multer accepts any `multipart/*` request, but busboy only parses
   // `multipart/form-data`. The client's content type is left out of the
   // response.
-  if (error.message?.startsWith(busboyExceptions.UNSUPPORTED_CONTENT_TYPE)) {
+  if (
+    isString(error.message) &&
+    error.message.startsWith(busboyExceptions.UNSUPPORTED_CONTENT_TYPE)
+  ) {
     return new UnsupportedMediaTypeException(
       busboyExceptions.UNSUPPORTED_CONTENT_TYPE,
       options,
