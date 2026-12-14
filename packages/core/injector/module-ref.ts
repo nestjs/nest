@@ -18,6 +18,7 @@ import { Module } from './module.js';
 export interface ModuleRefGetOrResolveOpts {
   /**
    * If enabled, lookup will only be performed in the host module.
+   * Has no effect when `each` is enabled.
    * @default true
    */
   strict?: boolean;
@@ -77,14 +78,15 @@ export abstract class ModuleRef extends AbstractInstanceResolver {
   ): TResult;
   /**
    * Retrieves a list of instances of either injectables or controllers, otherwise, throws exception.
+   * The list holds the instances registered under the token in every module.
    * @returns {Array<TResult>}
    */
   abstract get<TInput = any, TResult = TInput>(
     typeOrToken: Type<TInput> | Function | string | symbol,
     options: {
       /**
-       * If enabled, lookup will only be performed in the host module.
-       * @default true
+       * Has no effect with `each: true`: the instances of every module are
+       * returned.
        */
       strict?: boolean;
       /** This indicates that a list of instances will be returned. */
@@ -126,6 +128,8 @@ export abstract class ModuleRef extends AbstractInstanceResolver {
   ): Promise<TResult>;
   /**
    * Resolves transient or request-scoped instances of either injectables or controllers, otherwise, throws exception.
+   * The list holds the instances registered under the token in every module:
+   * `strict` has no effect with `each: true`.
    * @returns {Promise<Array<TResult>>}
    */
   abstract resolve<TInput = any, TResult = TInput>(
