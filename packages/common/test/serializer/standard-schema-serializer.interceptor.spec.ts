@@ -202,6 +202,46 @@ describe('StandardSchemaSerializerInterceptor', () => {
       });
     });
 
+    describe('when an item of an array response fails', () => {
+      it('should not validate the items after it', async () => {
+        const validate = vi.fn((value: any) =>
+          value.id === 2
+            ? { issues: [{ message: 'Invalid' }] }
+            : { value: { ...value, serialized: true } },
+        );
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: createSchema(validate),
+        });
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]),
+        );
+
+        await expect(
+          lastValueFrom(
+            interceptor.intercept(mockExecutionContext, mockCallHandler),
+          ),
+        ).rejects.toThrow('Serialization failed: Invalid');
+        expect(validate).toHaveBeenCalledTimes(2);
+      });
+
+      it('should keep the order and the empty items', async () => {
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema: createSchema(async (value: any) => ({
+            value: { id: value.id * 10 },
+          })),
+        });
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of([{ id: 1 }, null, { id: 3 }]),
+        );
+
+        expect(
+          await lastValueFrom(
+            interceptor.intercept(mockExecutionContext, mockCallHandler),
+          ),
+        ).toEqual([{ id: 10 }, null, { id: 30 }]);
+      });
+    });
+
     describe('when response is not an object', () => {
       it('should return primitive values unchanged', async () => {
         const schema = createSchema(() => ({

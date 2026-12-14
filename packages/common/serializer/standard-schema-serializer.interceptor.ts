@@ -192,12 +192,27 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     }
 
     return Array.isArray(response)
-      ? Promise.all(
-          response.map(item =>
-            this.transformToPlain(item, schema, validateOptions),
-          ),
-        )
+      ? this.serializeItems(response, schema, validateOptions)
       : this.transformToPlain(response, schema, validateOptions);
+  }
+
+  /**
+   * One item at a time, up to the first that fails: validating them all at
+   * once kept the validation and the issues of every item alive together,
+   * although the first failure decides the response.
+   */
+  private async serializeItems(
+    items: Array<PlainLiteralObject>,
+    schema: StandardSchemaV1,
+    validateOptions?: StandardSchemaV1.Options,
+  ): Promise<Array<PlainLiteralObject>> {
+    const serialized: PlainLiteralObject[] = [];
+    for (const item of items) {
+      serialized.push(
+        await this.transformToPlain(item, schema, validateOptions),
+      );
+    }
+    return serialized;
   }
 
   async transformToPlain(
