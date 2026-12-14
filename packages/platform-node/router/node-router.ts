@@ -664,7 +664,7 @@ export class NodeRouter {
               req.url = '/' + req.url;
               slashAdded = true;
             }
-            req.baseUrl = parentBaseUrl + mountPath;
+            req.baseUrl = parentBaseUrl + encodeUnsafeUrlCharacters(mountPath);
           }
         }
         if (err !== undefined) {
@@ -692,3 +692,26 @@ export class NodeRouter {
 // Routers are functions (see the constructor), so they keep `call()`, `apply()`
 // and `bind()`
 Object.setPrototypeOf(NodeRouter.prototype, Function.prototype);
+
+/**
+ * Encodes back the characters of a decoded path that a URL parser does not
+ * keep as they are (a backslash reads as "/", tabs and line breaks are
+ * dropped), so that `req.baseUrl`, which comes from the decoded routing path,
+ * names the same path when used in a URL, such as a redirect.
+ */
+function encodeUnsafeUrlCharacters(path: string): string {
+  let encoded: string | undefined;
+  let start = 0;
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code === 0x5c || code < 0x20 || code === 0x7f) {
+      encoded =
+        (encoded ?? '') +
+        path.slice(start, i) +
+        '%' +
+        code.toString(16).toUpperCase().padStart(2, '0');
+      start = i + 1;
+    }
+  }
+  return encoded === undefined ? path : encoded + path.slice(start);
+}

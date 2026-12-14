@@ -675,6 +675,20 @@ describe('NodeRouter', () => {
 
         expect(seen).toBe('/v/nest%4012 /files?x=1');
       });
+
+      it('should keep a backslash and control characters encoded in the mount path', () => {
+        const seen: string[] = [];
+        router.use('/:shop', (req: NodeRequest, _res: unknown, next: Next) => {
+          seen.push(req.baseUrl);
+          next();
+        });
+
+        dispatch('GET', '/%5Cexample.com/cart');
+        dispatch('GET', '/%09%5c%7F/cart');
+        dispatch('GET', '/caf%C3%A9/cart');
+
+        expect(seen).toEqual(['/%5Cexample.com', '/%09%5C%7F', '/café']);
+      });
     });
 
     it('should only run for requests whose whole path matches', () => {
