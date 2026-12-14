@@ -362,6 +362,36 @@ describe('KafkaRequestSerializer', () => {
     });
   });
 
+  describe('serialize a kafka message with a partition or a timestamp', () => {
+    it.each([
+      { partition: 1, timestamp: '1700000000000' },
+      { partition: '1', timestamp: 1700000000000 },
+      { partition: null, timestamp: undefined },
+      { timestamp: new Date(1700000000000) },
+    ])('should send %o as given', fields => {
+      expect(instance.serialize({ value: 'x', ...fields })).toEqual({
+        value: 'x',
+        headers: {},
+        ...fields,
+      });
+    });
+
+    // kafkajs turns them into text, which takes long for a nested array
+    it.each([{ partition: [[1]] }, { timestamp: [[1700000000000]] }])(
+      'should leave out %o',
+      fields => {
+        const record = Object.freeze({ key: 'k', value: 'x', ...fields });
+
+        expect(instance.serialize(record)).toEqual({
+          key: 'k',
+          value: 'x',
+          headers: {},
+        });
+        expect(record).toEqual({ key: 'k', value: 'x', ...fields });
+      },
+    );
+  });
+
   describe('serialize without mutating the caller record', () => {
     it('should not mutate the record passed in', async () => {
       const record = {
