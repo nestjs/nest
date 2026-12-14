@@ -120,7 +120,8 @@ export class IoAdapter extends AbstractWsAdapter {
     port: number | undefined,
     options?: ServerOptions,
   ): Server {
-    const serverOptions = options && this.guardAllowRequest(options);
+    const serverOptions =
+      options && this.guardCors(this.guardAllowRequest(options));
     if (this.httpServer && port === 0) {
       return new Server(this.httpServer, serverOptions);
     }
@@ -188,6 +189,68 @@ export class IoAdapter extends AbstractWsAdapter {
         if (types.isPromise(result)) {
           result.catch(refuse);
         }
+      },
+    };
+  }
+
+  /**
+   * engine.io and socket.io (for the client files it serves) run the "cors"
+   * middleware with the gateway's options, and neither catches an error the
+   * "origin" function throws, nor a promise it returns that rejects, so an
+   * error in its check of the "Origin" header would end the process. Here the
+   * error is logged and passed to the middleware as if "origin" had called
+   * back with it, so engine.io refuses the request.
+   */
+  protected guardCors(options: Partial<ServerOptions>): Partial<ServerOptions> {
+    const { cors } = options;
+    if (!cors || isFunction(cors) || !isFunction(cors.origin)) {
+      return options;
+    }
+    const { origin } = cors;
+    const logger = this.logger;
+    return {
+      // Copies, so that the options passed in are left as they are
+      ...options,
+      cors: {
+        ...cors,
+        origin: function (
+          this: unknown,
+          requestOrigin: Parameters<typeof origin>[0],
+          callback: Parameters<typeof origin>[1],
+        ) {
+          // Only the first answer is passed on, and an error thrown while the
+          // middleware goes on with it is left as it is
+          let isSettled = false;
+          let hasAnswerThrown = false;
+          const settle: typeof callback = (err, value) => {
+            if (isSettled) {
+              return;
+            }
+            isSettled = true;
+            try {
+              callback(err, value);
+            } catch (error) {
+              hasAnswerThrown = true;
+              throw error;
+            }
+          };
+          const refuse = (err: unknown) => {
+            if (hasAnswerThrown) {
+              throw err;
+            }
+            logger.error(err);
+            settle(err instanceof Error ? err : new Error(String(err)));
+          };
+          let result: unknown;
+          try {
+            result = (origin as Function).call(this, requestOrigin, settle);
+          } catch (err) {
+            return refuse(err);
+          }
+          if (types.isPromise(result)) {
+            result.catch(refuse);
+          }
+        },
       },
     };
   }
