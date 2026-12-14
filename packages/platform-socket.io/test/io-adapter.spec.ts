@@ -221,6 +221,26 @@ describe('IoAdapter', () => {
         expect(logWarn).toHaveBeenCalledTimes(1);
       });
 
+      it('should disconnect the client when the message cannot be checked', () => {
+        const socket = connectedSocket();
+        vi.spyOn(adapter['logger'], 'warn').mockImplementation(() => undefined);
+        const logError = vi
+          .spyOn(adapter['logger'], 'error')
+          .mockImplementation(() => undefined);
+        const callback = bindHandler(socket);
+        // Stands in for a message with more objects than a Set holds
+        const unwalkable = {
+          get parts() {
+            throw new RangeError('Set maximum size exceeded');
+          },
+        };
+
+        expect(() => socket.emit('upload', unwalkable)).not.toThrow();
+        expect(callback).not.toHaveBeenCalled();
+        expect(socket.disconnect).toHaveBeenCalledWith(true);
+        expect(logError).toHaveBeenCalledWith(expect.any(RangeError));
+      });
+
       it('should handle a message with distinct binary values', () => {
         const socket = connectedSocket();
         const callback = bindHandler(socket);

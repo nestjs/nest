@@ -208,7 +208,20 @@ export class IoAdapter extends AbstractWsAdapter {
         // No Socket.IO client sends a message that refers to the same binary
         // value more than once, so the client is disconnected
         filter((payload: unknown) => {
-          if (!hasRepeatedBinary(payload)) {
+          let isRepeated: boolean;
+          try {
+            isRepeated = hasRepeatedBinary(payload);
+          } catch (err) {
+            // E.g. a RangeError once a message has more objects than a Set
+            // holds. A throw here would escape the stream and end the process
+            this.logger.error(err);
+            this.disconnectClient(
+              socket,
+              `Disconnecting a client whose "${String(message)}" message could not be checked`,
+            );
+            return false;
+          }
+          if (!isRepeated) {
             return true;
           }
           this.disconnectClient(
