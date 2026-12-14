@@ -46,6 +46,10 @@ let mqttPackage: any = null;
 // type MqttClient = import('mqtt').MqttClient;
 type MqttClient = any;
 
+// Control characters (U+0000 included) and noncharacters, which the MQTT
+// specification lets a broker close the connection over
+const MQTT_DISALLOWED_TOPIC_CHARACTERS = /[\p{Cc}\p{Noncharacter_Code_Point}]/u;
+
 /**
  * @publicApi
  */
@@ -572,16 +576,18 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   }
 
   /**
-   * A topic name cannot hold the wildcards of topic filters, nor U+0000.
-   * mqtt.js only checks the filters it subscribes to, so it would publish
-   * such a topic, and the broker would close the connection that every
-   * request of this client shares. A pattern can be built from request data.
+   * A topic name cannot hold the wildcards of topic filters, nor U+0000, and
+   * a broker may close the connection over a control character or a
+   * noncharacter in it. mqtt.js only checks the filters it subscribes to, so
+   * it would send such a topic, and the broker would close the connection
+   * that every request of this client shares. A pattern can be built from
+   * request data.
    */
   protected assertTopicName(topic: string) {
     if (
       topic.includes(MQTT_WILDCARD_SINGLE) ||
       topic.includes(MQTT_WILDCARD_ALL) ||
-      topic.includes('\u0000')
+      MQTT_DISALLOWED_TOPIC_CHARACTERS.test(topic)
     ) {
       throw new InvalidMqttTopicNameException();
     }

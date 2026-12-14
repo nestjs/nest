@@ -123,13 +123,21 @@ describe('ClientMqtt', () => {
         );
       });
     });
-    describe('when a topic would hold a wildcard or the null character', () => {
+    describe('when a topic would hold a wildcard or a control character', () => {
       // A pattern built from request data, such as `devices/${id}/status`
       it.each([
         'devices/+/status',
         'devices/#',
         'devices/a+b',
         'devices/\u0000',
+        'devices/\u0001/status',
+        'devices/a\tb',
+        'devices/a\nb',
+        'devices/\u007f',
+        'devices/\u0085',
+        'devices/\ufdd0',
+        'devices/\uffff',
+        'devices/\u{10ffff}',
       ])(
         'should fail the request on %j without subscribing or publishing',
         pattern => {
@@ -1262,15 +1270,17 @@ describe('ClientMqtt', () => {
         expect(err).toBeInstanceOf(Error),
       );
     });
-    it.each(['devices/+/status', 'devices/#', 'devices/\u0000'])(
-      'should not publish an event on %j',
-      pattern => {
-        expect(() =>
-          client['dispatchEvent']({ pattern, data: 'data' }),
-        ).toThrow(InvalidMqttTopicNameException);
-        expect(publishStub).not.toHaveBeenCalled();
-      },
-    );
+    it.each([
+      'devices/+/status',
+      'devices/#',
+      'devices/\u0000',
+      'devices/\u0001',
+    ])('should not publish an event on %j', pattern => {
+      expect(() => client['dispatchEvent']({ pattern, data: 'data' })).toThrow(
+        InvalidMqttTopicNameException,
+      );
+      expect(publishStub).not.toHaveBeenCalled();
+    });
     it('should not publish an event whose topic exceeds the maximum topic length', () => {
       const pattern = 'a'.repeat(MQTT_MAX_TOPIC_LENGTH + 1);
 
