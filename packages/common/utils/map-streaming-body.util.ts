@@ -27,6 +27,11 @@ export function mapStreamingBody(
   ) {
     return body;
   }
+  // As the router does for a stream it holds: once wrapped, the router cannot
+  // see the stream, and one that fails while it is stopped unread (e.g. for a
+  // HEAD request) would otherwise emit an 'error' that nothing listens for.
+  // Whatever reads it still gets the error.
+  listenForStreamError(body);
   let iterator: BodyIterator | undefined;
   const open = () => (iterator ??= openStreamingBody(body));
   const mapResult = async (result: IteratorResult<unknown>) => {
@@ -55,6 +60,18 @@ export function mapStreamingBody(
     return: async (value?: unknown) => mapResult(await open().return(value)),
     throw: async (error?: unknown) => mapResult(await open().throw(error)),
   };
+}
+
+const ignoreError = () => undefined;
+
+function listenForStreamError(body: any) {
+  if (
+    isFunction(body.on) &&
+    isFunction(body.listeners) &&
+    !body.listeners('error').includes(ignoreError)
+  ) {
+    body.on('error', ignoreError);
+  }
 }
 
 function isBinary(value: unknown): boolean {
