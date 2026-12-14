@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import contentType from 'content-type';
 import qs from 'qs';
 import secureJson from 'secure-json-parse';
-import type { Readable, Transform } from 'stream';
+import type { Transform } from 'stream';
 import typeIs from 'type-is';
 import { createBrotliDecompress, createGunzip, createInflate } from 'zlib';
 
@@ -17,7 +17,8 @@ import { createBrotliDecompress, createGunzip, createInflate } from 'zlib';
 export interface NodeBodyParserOptions {
   /**
    * Maximum body size, in bytes or as a string such as `'100kb'`.
-   * Defaults to `'100kb'`.
+   * Defaults to `'100kb'`. It applies to the body after decompression; on the
+   * wire, a compressed body may be up to an eighth plus 64 KiB larger.
    */
   limit?: number | string;
   /**
@@ -251,13 +252,20 @@ function hasBody(req: IncomingMessage) {
   );
 }
 
-function getContentStream(req: IncomingMessage, inflate: boolean): Readable {
+/**
+ * Picks the function that creates the decoder of the body, `undefined` when
+ * the body is not compressed.
+ */
+function getDecoderFactory(
+  req: IncomingMessage,
+  inflate: boolean,
+): (() => Transform) | undefined {
   // An empty header is an empty list of codings, as body-parser reads it
   const encoding = (
     req.headers['content-encoding'] || 'identity'
   ).toLowerCase();
   if (encoding === 'identity') {
-    return req;
+    return undefined;
   }
   if (!inflate) {
     throw createHttpError(
@@ -267,18 +275,14 @@ function getContentStream(req: IncomingMessage, inflate: boolean): Readable {
       { encoding },
     );
   }
-  let stream: Transform;
   switch (encoding) {
     case 'gzip':
     case 'x-gzip':
-      stream = createGunzip();
-      break;
+      return createGunzip;
     case 'deflate':
-      stream = createInflate();
-      break;
+      return createInflate;
     case 'br':
-      stream = createBrotliDecompress();
-      break;
+      return createBrotliDecompress;
     default:
       throw createHttpError(
         415,
@@ -287,8 +291,124 @@ function getContentStream(req: IncomingMessage, inflate: boolean): Readable {
         { encoding },
       );
   }
-  req.pipe(stream);
-  return stream;
+}
+
+/**
+ * How many bytes of a compressed body are read off the request. The limit of
+ * the parser applies to the decompressed body, and a body within it can be
+ * larger once compressed: by one eighth at most (the fixed codes of DEFLATE
+ * spend up to 9 bits on a byte), plus the framing of the format, for which
+ * 64 KiB leave ample room.
+ */
+function getCompressedLimit(limit: number) {
+  return limit + limit / 8 + 64 * 1024;
+}
+
+/**
+ * How many bodies are decompressed at once, process-wide; the others wait
+ * for their turn. A decoder holds its state (up to 16 MiB of window for
+ * Brotli, as the stream declares) from its first byte to its last, and zlib
+ * works through all decoders a few output chunks at a time, on a thread pool
+ * of 4 by default, so without a bound every body in flight would hold one.
+ */
+const MAX_ACTIVE_DECODERS = 4;
+
+/**
+ * Runs the decoding of one body at a time per slot, in arrival order.
+ *
+ * @internal
+ */
+export class DecoderSlots {
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+
+  constructor(private readonly size: number) {}
+
+  /** The number of decodings that wait for a slot. */
+  public get pending() {
+    return this.waiting.length;
+  }
+
+  /**
+   * Calls `start` once a slot is free, which then has to be given back with
+   * `release()`. A start that waited runs in the async context of this call,
+   * not in that of the decoding that made room for it.
+   */
+  public acquire(start: () => void) {
+    if (this.active < this.size) {
+      this.active++;
+      return start();
+    }
+    const resource = new AsyncResource('NodeBodyParserDecoder');
+    this.waiting.push(() => resource.runInAsyncScope(start));
+  }
+
+  public release() {
+    const start = this.waiting.shift();
+    if (start) {
+      // The slot passes on as it is
+      start();
+    } else {
+      this.active--;
+    }
+  }
+}
+
+const decoderSlots = new DecoderSlots(MAX_ACTIVE_DECODERS);
+
+/**
+ * Decompresses a body read off the request in full, up to `limit` bytes of
+ * output, once a decoder slot is free.
+ *
+ * The request is not piped into the decoder: a stream queues what is written
+ * to it chunk by chunk, so whatever the client sends faster than the decoder
+ * consumes would wait there (and in the request the pipe pauses) as one
+ * Buffer per chunk. See `BodyChunks`.
+ */
+function decompress(
+  createDecoder: () => Transform,
+  compressed: Buffer,
+  limit: number,
+  callback: (error: Error | null, buffer?: Buffer) => void,
+) {
+  decoderSlots.acquire(() => {
+    const decoder = createDecoder();
+    const chunks = new BodyChunks();
+    let received = 0;
+    let finished = false;
+
+    const done = (error: Error | null) => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      decoder.destroy();
+      decoderSlots.release();
+      if (error) {
+        chunks.clear();
+        return callback(error);
+      }
+      callback(null, chunks.toBuffer());
+    };
+    decoder.on('data', (chunk: Buffer) => {
+      received += chunk.length;
+      if (received > limit) {
+        return done(
+          createHttpError(413, 'request entity too large', 'entity.too.large', {
+            limit,
+            received,
+          }),
+        );
+      }
+      chunks.push(chunk);
+    });
+    decoder.on('end', () => done(null));
+    // Stays for good: an "error" event with no listener would crash the process
+    decoder.on('error', (error: Error) =>
+      done(createHttpError(400, error.message, 'stream.error', {}, Error)),
+    );
+    decoder.end(compressed);
+  });
 }
 
 // See `BodyChunks`
@@ -396,13 +516,15 @@ function createReader(
     const length =
       contentLength !== undefined ? parseInt(contentLength, 10) : undefined;
     const limit = options.limit;
-    let stream: Readable;
+    let createDecoder: (() => Transform) | undefined;
     try {
-      stream = getContentStream(req, options.inflate);
+      createDecoder = getDecoderFactory(req, options.inflate);
     } catch (error) {
       return dump(req, () => next(error));
     }
-    if (stream === req && length !== undefined && length > limit) {
+    // Bounds the bytes as sent: the body itself, or its compressed form
+    const readLimit = createDecoder ? getCompressedLimit(limit) : limit;
+    if (length !== undefined && length > readLimit) {
       return dump(req, () =>
         next(
           createHttpError(413, 'request entity too large', 'entity.too.large', {
@@ -420,14 +542,10 @@ function createReader(
 
     const cleanup = () => {
       finished = true;
-      stream.off('data', onData);
-      stream.off('end', onEnd);
-      stream.off('error', onError);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
       req.off('close', onClose);
-      if (stream !== req) {
-        // An "error" event with no listener would crash the process
-        stream.on('error', noop);
-      }
     };
     const fail = (error: Error) => {
       if (finished) {
@@ -436,15 +554,11 @@ function createReader(
       cleanup();
       // Of no use anymore, while dump() waits for the client to end the body
       chunks.clear();
-      if (stream !== req) {
-        req.unpipe();
-        stream.destroy();
-      }
       dump(req, () => next(error));
     };
     const onData = (chunk: Buffer) => {
       received += chunk.length;
-      if (received > limit) {
+      if (received > readLimit) {
         return fail(
           createHttpError(413, 'request entity too large', 'entity.too.large', {
             limit,
@@ -459,7 +573,7 @@ function createReader(
         return;
       }
       cleanup();
-      if (stream === req && length !== undefined && received !== length) {
+      if (length !== undefined && received !== length) {
         return next(
           createHttpError(
             400,
@@ -469,7 +583,17 @@ function createReader(
           ),
         );
       }
-      const buffer = chunks.toBuffer();
+      const content = chunks.toBuffer();
+      if (!createDecoder) {
+        return onBody(content);
+      }
+      // The body is complete: it goes to the decoder whole, in a single write
+      chunks.clear();
+      decompress(createDecoder, content, limit, (error, buffer) =>
+        error ? next(error) : onBody(buffer!),
+      );
+    };
+    const onBody = (buffer: Buffer) => {
       if (options.verify) {
         try {
           options.verify(req, res, buffer, charset);
@@ -505,9 +629,9 @@ function createReader(
       }
     };
 
-    stream.on('data', onData);
-    stream.on('end', onEnd);
-    stream.on('error', onError);
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
     req.on('close', onClose);
   };
   // The adapter recognizes the default parsers by name (see
@@ -515,8 +639,6 @@ function createReader(
   Object.defineProperty(reader, 'name', { value: name });
   return reader;
 }
-
-function noop() {}
 
 /**
  * Same as `AsyncResource.bind(next)`: `next` runs in the async context of this
