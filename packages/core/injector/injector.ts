@@ -121,6 +121,15 @@ class HostSettlementRef {
  */
 const failedInstances = new WeakMap<InstancePerContext<unknown>, unknown>();
 
+/**
+ * Contexts in which a deferred load of a provider of a durable tree failed.
+ * Such a context stays failed (see `waitForDeferredLoads`), so it is refused
+ * the instances that the failed load marked rather than building them again
+ * (see `getInstanceHost`). Like `failedInstances`, it is shared by all
+ * injectors, as a context may go through several of them.
+ */
+const failedContexts = new WeakSet<ContextId>();
+
 export class Injector {
   private logger: LoggerService = new Logger('InjectorLogger');
   private readonly classesWithoutMetadata = new WeakSet<object>();
@@ -148,6 +157,7 @@ export class Injector {
     WeakMap<ContextId, Set<Promise<unknown>>>
   >();
   private readonly failedInstances = failedInstances;
+  private readonly failedContexts = failedContexts;
 
   constructor(
     private readonly options?: {
@@ -205,6 +215,7 @@ export class Injector {
       wrapper,
       hostContextId,
       inquirerId,
+      resolutionContext.contextId,
     );
 
     if (instanceHost.isPending) {
@@ -769,6 +780,7 @@ export class Injector {
       instanceWrapper,
       this.getContextId(resolutionContext.contextId, instanceWrapper),
       inquirerId,
+      resolutionContext.contextId,
     );
     if (!instanceHost.isResolved && !instanceWrapper.forwardRef) {
       this.insertSettlementRef(
@@ -1492,6 +1504,7 @@ export class Injector {
     const untrack = () => untrackers.forEach(untrackLoad => untrackLoad());
 
     deferredLoad.then(untrack, (err: unknown) => {
+      this.failedContexts.add(contextId);
       // Looked up again, as a context may have built another dependent with
       // the placeholder in the meantime
       this.forEachDurableDependent(wrapper, contextId, (dependent, hostId) =>
@@ -1539,16 +1552,23 @@ export class Injector {
   /**
    * Returns the instance of the wrapper for the given context, or a new one
    * when it was built with a provider whose deferred load failed (see
-   * `trackDurableDeferredLoad`), so that it is built again.
+   * `trackDurableDeferredLoad`), so that it is built again. Only for the
+   * next contexts: one in which such a load failed gets the error instead, as
+   * the loads it still runs would fail on the new instance too, and defer
+   * more of them, without end.
    */
   private getInstanceHost<T>(
     wrapper: InstanceWrapper<T>,
     contextId: ContextId,
     inquirerId: string | undefined,
+    resolutionContextId: ContextId,
   ): InstancePerContext<T> {
     const instanceHost = wrapper.getInstanceByContextId(contextId, inquirerId);
     if (!instanceHost.isResolved || !this.failedInstances.has(instanceHost)) {
       return instanceHost;
+    }
+    if (this.failedContexts.has(resolutionContextId)) {
+      throw this.failedInstances.get(instanceHost);
     }
     wrapper.removeInstanceByContextId(contextId, inquirerId);
     return wrapper.getInstanceByContextId(contextId, inquirerId);

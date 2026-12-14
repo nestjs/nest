@@ -811,6 +811,158 @@ describe('Request-scoped providers with a forward reference', () => {
     });
   });
 
+  describe('when a durable provider that throws references one of its dependents through a property', () => {
+    const knownTenants = ['acme'];
+    const tenantSubTrees = new Map<string, ContextId>();
+    // Constructions of TenantConnection per tenant. It lets a tenant in after
+    // this many of them, so that loads that keep building its dependents
+    // again fail the test instead of never leaving the microtask queue
+    const maxRefusals = 100;
+    const constructions = new Map<string, number>();
+
+    class TenantContextIdStrategy implements ContextIdStrategy<Request> {
+      attach(contextId: ContextId, request: Request) {
+        const tenantId = request.headers['x-tenant-id']!;
+        if (!tenantSubTrees.has(tenantId)) {
+          tenantSubTrees.set(tenantId, ContextIdFactory.create());
+        }
+        const tenantSubTree = tenantSubTrees.get(tenantId)!;
+        return {
+          resolve: (info: HostComponentInfo) =>
+            info.isTreeDurable ? tenantSubTree : contextId,
+          payload: { tenantId },
+        };
+      }
+    }
+
+    @Injectable({ scope: Scope.REQUEST, durable: true })
+    class TenantConnection {
+      @Inject(forwardRef(() => AuditService))
+      public readonly audit: any;
+
+      constructor(@Inject(REQUEST) { tenantId }: { tenantId: string }) {
+        const count = (constructions.get(tenantId) ?? 0) + 1;
+        constructions.set(tenantId, count);
+        if (!knownTenants.includes(tenantId) && count < maxRefusals) {
+          throw new UnauthorizedException();
+        }
+      }
+    }
+
+    @Injectable()
+    class UsersService {
+      constructor(
+        @Inject(forwardRef(() => TenantConnection))
+        public readonly connection: any,
+      ) {}
+    }
+
+    @Injectable()
+    class NotificationsService {
+      constructor(public readonly connection: TenantConnection) {}
+    }
+
+    // Asks for UsersService through a property, after its load has failed
+    @Injectable()
+    class AuditService {
+      @Inject(forwardRef(() => UsersService))
+      public readonly users: any;
+
+      constructor(
+        @Inject(forwardRef(() => NotificationsService))
+        public readonly notifications: any,
+      ) {}
+    }
+
+    @Controller('users')
+    class UsersController {
+      constructor(public readonly users: UsersService) {}
+
+      @Get()
+      list() {
+        return [];
+      }
+    }
+
+    let app: INestApplication;
+
+    beforeAll(async () => {
+      const moduleRef = await Test.createTestingModule({
+        controllers: [UsersController],
+        providers: [
+          TenantConnection,
+          UsersService,
+          NotificationsService,
+          AuditService,
+        ],
+      }).compile();
+      app = moduleRef.createNestApplication();
+      await listenOnLoopback(app);
+      ContextIdFactory.apply(new TenantContextIdStrategy());
+    });
+
+    afterAll(async () => {
+      ContextIdFactory.apply({ attach: () => undefined });
+      await app.close();
+    });
+
+    const resolve = <T>(type: Type<T>, tenantId: string) => {
+      const request: Request = { headers: { 'x-tenant-id': tenantId } };
+      const contextId = ContextIdFactory.getByRequest(request);
+      // as the router does for a durable tree
+      app.registerRequestByContextId(contextId.payload, contextId);
+      return app.resolve(type, contextId);
+    };
+    // Lets the loads that a request left behind run
+    const settle = () => new Promise(resolve => setTimeout(resolve, 10));
+
+    it('should construct its dependents for a tenant that it accepts', async () => {
+      const users = await resolve(UsersService, 'acme');
+
+      expect(users.connection).toBeInstanceOf(TenantConnection);
+      expect(users.connection.audit.users).toBe(users);
+    });
+
+    it('should reject every request of the tenant, and construct the provider once per request', async () => {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await expect(resolve(UsersService, 'soylent')).rejects.toBeInstanceOf(
+          UnauthorizedException,
+        );
+        await settle();
+        expect(constructions.get('soylent')).toBe(attempt);
+      }
+    });
+
+    it('should answer every request of the tenant over HTTP, and construct the provider once per request', async () => {
+      const server = app.getHttpServer();
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        await request(server)
+          .get('/users')
+          .set('x-tenant-id', 'initech')
+          .expect(401);
+        await settle();
+        expect(constructions.get('initech')).toBe(attempt);
+      }
+      await request(server)
+        .get('/users')
+        .set('x-tenant-id', 'acme')
+        .expect(200);
+    });
+
+    it('should construct its dependents for the next request of the tenant once it accepts it', async () => {
+      await expect(resolve(UsersService, 'stark')).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+      await settle();
+
+      knownTenants.push('stark');
+      const users = await resolve(UsersService, 'stark');
+      expect(users.connection).toBeInstanceOf(TenantConnection);
+      expect(users.connection.audit.users).toBe(users);
+      expect(constructions.get('stark')).toBe(2);
+    });
+  });
+
   describe('when a durable factory of a pair that references each other resolves its other side through "ModuleRef"', () => {
     const tenantSubTrees = new Map<string, ContextId>();
 
