@@ -455,7 +455,15 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       throw err;
     }
 
-    const rmqContext = new RmqContext([message, channel, pattern]);
+    // Where the routing key is checked, it is what the handler learns as the
+    // pattern: under a wildcard handler, the body may name any pattern that
+    // the same handler matches, not only the key the broker routed by
+    const checkedRoutingKey = this.getCheckedRoutingKey(fields);
+    const rmqContext = new RmqContext([
+      message,
+      channel,
+      checkedRoutingKey ?? pattern,
+    ]);
     if (!this.isPatternOfRoutingKey(pattern, fields)) {
       this.logger.warn(
         `Message dropped: its pattern does not name the handler of its routing key "${fields.routingKey}".`,
@@ -785,12 +793,29 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     pattern: string,
     fields: Record<string, any> | undefined,
   ): boolean {
+    const routingKey = this.getCheckedRoutingKey(fields);
+    if (isUndefined(routingKey)) {
+      return true;
+    }
+    return (
+      this.getHandlerByPattern(pattern) ===
+      this.getHandlerByRoutingKey(routingKey)
+    );
+  }
+
+  /**
+   * Returns the routing key of a delivery that "isPatternOfRoutingKey()"
+   * checks, or undefined for one it lets through unchecked.
+   */
+  private getCheckedRoutingKey(
+    fields: Record<string, any> | undefined,
+  ): string | undefined {
     if (
       !this.options.wildcards ||
       !fields?.exchange ||
       !isString(fields.routingKey)
     ) {
-      return true;
+      return undefined;
     }
     const exchange = this.getOptionsProp(
       this.options,
@@ -806,16 +831,13 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       fields.exchange !== exchange ||
       (exchangeType !== 'topic' && exchangeType !== 'direct')
     ) {
-      return true;
+      return undefined;
     }
     const { routingKey } = this.options;
     if (routingKey && this.matchRmqPattern(routingKey, fields.routingKey)) {
-      return true;
+      return undefined;
     }
-    return (
-      this.getHandlerByPattern(pattern) ===
-      this.getHandlerByRoutingKey(fields.routingKey)
-    );
+    return fields.routingKey;
   }
 
   /**

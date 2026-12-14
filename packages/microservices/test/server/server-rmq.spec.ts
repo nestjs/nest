@@ -972,6 +972,48 @@ describe('ServerRMQ', () => {
         },
       );
 
+      it('should give a request handler the routing key as its pattern', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'accounts', routingKey: 'public.acme' },
+            { pattern: 'public.globex', data: 'data', id: '3' },
+          ),
+          channel,
+        );
+
+        expect(publicHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.acme');
+      });
+
+      it('should give an event handler the routing key as its pattern', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'accounts', routingKey: 'public.acme.created' },
+            { pattern: 'public.globex.created', data: 'data' },
+          ),
+          channel,
+        );
+
+        expect(publicEventHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicEventHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.acme.created');
+      });
+
+      it('should give the handler the pattern of a message whose routing key is not checked', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'retries', routingKey: 'public.acme' },
+            { pattern: 'public.globex', data: 'data', id: '3' },
+          ),
+          channel,
+        );
+
+        expect(publicHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.globex');
+      });
+
       it.each([
         ['to the queue itself', { exchange: '', routingKey: 'accounts' }, {}],
         [
