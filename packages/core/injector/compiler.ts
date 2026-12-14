@@ -1,5 +1,6 @@
 import { ModuleOpaqueKeyFactory } from './opaque-key-factory/interfaces/module-opaque-key-factory.interface.js';
 import type { DynamicModule, ForwardReference, Type } from '@nestjs/common';
+import { isThenable } from '../helpers/is-thenable.js';
 
 export interface ModuleFactory {
   type: Type<any>;
@@ -25,10 +26,13 @@ export class ModuleCompiler {
     moduleClsOrDynamic = await moduleClsOrDynamic;
     if (this.isForwardReference(moduleClsOrDynamic)) {
       // The token is the one of the module the reference resolves to, which
-      // may be given without the reference elsewhere
-      moduleClsOrDynamic = (await this.resolveForwardReference(
-        moduleClsOrDynamic,
-      )) as Type | DynamicModule;
+      // may be given without the reference elsewhere. It is awaited only
+      // when it is a promise, as an extra await would add the module to the
+      // container after the modules listed next to it
+      const resolved = this.resolveForwardReference(moduleClsOrDynamic);
+      moduleClsOrDynamic = (
+        isThenable(resolved) ? await resolved : resolved
+      ) as Type | DynamicModule;
     }
 
     const { type, dynamicMetadata } = this.extractMetadata(moduleClsOrDynamic);
