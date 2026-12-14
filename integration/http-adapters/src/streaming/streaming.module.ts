@@ -223,6 +223,13 @@ class ReplacingInterceptor implements NestInterceptor {
   }
 }
 
+// e.g. a per-request context or transaction interceptor
+class StoreSettingInterceptor implements NestInterceptor {
+  intercept(_context: ExecutionContext, next: CallHandler): Observable<any> {
+    return requestStore.run({ id: 'interceptor' }, () => next.handle());
+  }
+}
+
 class DelayingInterceptor implements NestInterceptor {
   intercept(_context: ExecutionContext, next: CallHandler): Observable<any> {
     return next.handle().pipe(delay(20));
@@ -608,6 +615,19 @@ export class GeneratorController {
       streaming.pulled++;
       seen.add(requestStore.getStore()?.id);
       yield chunk;
+    }
+    seen.add(requestStore.getStore()?.id);
+    yield `\n${JSON.stringify([...seen])}`;
+  }
+
+  @Get('interceptor-context')
+  @UseInterceptors(StoreSettingInterceptor)
+  async *interceptorContext() {
+    const seen = new Set<string | undefined>();
+    for (let i = 0; i < 3; i++) {
+      seen.add(requestStore.getStore()?.id);
+      yield 'x';
+      await new Promise(resolve => setImmediate(resolve));
     }
     seen.add(requestStore.getStore()?.id);
     yield `\n${JSON.stringify([...seen])}`;

@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import {
   HttpException,
   type HttpServer,
@@ -288,7 +289,7 @@ export class RouterResponseController {
     body: StreamingBody,
     response: TResponse,
     request: TRequest,
-    options: { statusCode?: number } = {},
+    options: { statusCode?: number; asyncScope?: AsyncResource } = {},
   ) {
     const webResponse = isWebResponse(body) ? body : undefined;
     const source = webResponse ? webResponse.body : (body as ReadableStream);
@@ -315,7 +316,10 @@ export class RouterResponseController {
       return reply(new StreamableFile(Readable.from([])));
     }
 
-    const iterator = openStreamingBody(source);
+    const iterator = runIteratorInScope(
+      openStreamingBody(source),
+      options.asyncScope,
+    );
     const first = await this.readFirst(
       iterator,
       rawRequest,
@@ -796,4 +800,21 @@ export class RouterResponseController {
     }
     return carrier[SSE_ABORT_CONTROLLER];
   }
+}
+
+/**
+ * Reads the body in the async context the route handler returned it in, if
+ * known, rather than in the request's, which lacks what the interceptors set.
+ */
+function runIteratorInScope(
+  iterator: StreamingBodyIterator,
+  asyncScope: AsyncResource | undefined,
+): StreamingBodyIterator {
+  if (!asyncScope) {
+    return iterator;
+  }
+  return {
+    next: () => asyncScope.runInAsyncScope(() => iterator.next()),
+    return: () => asyncScope.runInAsyncScope(() => iterator.return()),
+  };
 }

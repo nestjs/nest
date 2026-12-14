@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import type {
   ArgumentMetadata,
   ContextType,
@@ -125,6 +126,12 @@ const lateHandlerStreams = new WeakMap<
   (stream: HandlerStream) => void
 >();
 
+/**
+ * The async context a handler returned its streaming body in, by the
+ * request's list of handler streams.
+ */
+const handlerStreamScopes = new WeakMap<HandlerStream[], AsyncResource>();
+
 export class RouterExecutionContext {
   private readonly handlerMetadataStorage = new HandlerMetadataStorage();
   private readonly contextUtils = new ContextUtils();
@@ -240,6 +247,16 @@ export class RouterExecutionContext {
         // (e.g. a lazy query builder) is still called once, as its value is
         // returned in its place.
         const value = isThenable(result) ? await result : result;
+        if (isStreamingBody(value)) {
+          // A generator only runs once the body is read, after the
+          // interceptors: it reads in the async context it was returned in,
+          // as a handler that returns a value runs in it (e.g. a store an
+          // interceptor set with AsyncLocalStorage#run())
+          handlerStreamScopes.set(
+            handlerStreams,
+            new AsyncResource('StreamingBody'),
+          );
+        }
         this.observeHandlerResult(value, handlerObservable$, handlerStreams);
         return isObservable(value)
           ? value.pipe(
@@ -748,6 +765,7 @@ export class RouterExecutionContext {
           await (streamingBody
             ? this.responseController.stream(streamingBody, res, req, {
                 statusCode: httpStatusCode,
+                asyncScope: handlerStreamScopes.get(handlerStreams),
               })
             : this.responseController.apply(result, res, httpStatusCode));
         } catch (err) {
