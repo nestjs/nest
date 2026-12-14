@@ -1652,6 +1652,28 @@ describe('ServerRMQ', () => {
         { correlationId },
       );
     });
+    describe('when the reply is larger than "maxMessageSize"', () => {
+      beforeEach(() => {
+        server = new ServerRMQ({ maxMessageSize: 64 });
+        server['channel'] = channel;
+      });
+
+      it('should reject it without publishing it', async () => {
+        await expect(
+          server.sendMessage(
+            { response: 'x'.repeat(64) },
+            'test',
+            '0',
+            context,
+          ),
+        ).rejects.toBeInstanceOf(MaxPacketLengthExceededException);
+        expect(channel.sendToQueue).not.toHaveBeenCalled();
+      });
+      it('should still publish a reply within the limit', async () => {
+        await server.sendMessage({ response: 'x' }, 'test', '0', context);
+        expect(channel.sendToQueue).toHaveBeenCalledOnce();
+      });
+    });
     it('should reject if the reply cannot be published', async () => {
       const error = new Error('Channel closed');
       channel.sendToQueue.mockRejectedValueOnce(error);

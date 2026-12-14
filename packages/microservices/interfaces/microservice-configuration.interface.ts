@@ -516,8 +516,12 @@ export interface RmqOptions {
      * larger message instead of decoding it (it is negatively acknowledged,
      * without requeue, when "noAck" is false, and a request is answered with an
      * error), and the client fails the request that a larger reply answers.
-     * Decoding JSON can take dozens of times the size of the body in memory,
-     * so a process with a small heap may need a lower limit.
+     * The server also applies it to its own replies: a larger reply fails
+     * before it is published (RabbitMQ closes the channel on a message above
+     * its "max_message_size", 16 MiB by default since 4.0), and the requester
+     * gets an error instead. Decoding JSON can take dozens of times the size
+     * of the body in memory, so a process with a small heap may need a lower
+     * limit.
      * @default 16777216 (16 MiB)
      */
     maxMessageSize?: number;

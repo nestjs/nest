@@ -731,6 +731,15 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     }
 
     const buffer = Buffer.from(JSON.stringify(outgoingResponse));
+    // RabbitMQ closes the channel on a message above its "max_message_size"
+    // (16 MiB by default since 4.0), which fails every reply and request in
+    // flight on it, so a reply above the limit of the messages this server
+    // reads fails on its own instead
+    if (buffer.length > this.maxMessageSize) {
+      return Promise.reject(
+        new MaxPacketLengthExceededException(buffer.length),
+      );
+    }
     const sendOptions = { ...options, correlationId };
 
     return this.channel!.sendToQueue(replyTo, buffer, sendOptions);
