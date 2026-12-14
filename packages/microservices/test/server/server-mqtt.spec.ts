@@ -1411,10 +1411,20 @@ describe('ServerMqtt', () => {
       expect(server.getHandlerByPattern('{"cmd":"sum","role":"math"}')).toBe(
         handler,
       );
-      expect(
-        server.getHandlerByPattern('{ "role": "math", "cmd": "sum" }'),
-      ).toBe(handler);
     });
+    it.each([
+      ['with its keys out of order', '{"role":"math","cmd":"sum"}'],
+      ['with spaces', '{ "cmd": "sum", "role": "math" }'],
+      ['with an escaped character', '{"cmd":"\\u0073um","role":"math"}'],
+      ['with a duplicate key', '{"cmd":"x","cmd":"sum","role":"math"}'],
+    ])(
+      'should not route the topic of an object pattern %s to its handler',
+      (_, topic) => {
+        server.addHandler({ cmd: 'sum', role: 'math' }, vi.fn());
+
+        expect(server.getHandlerByPattern(topic)).toBeNull();
+      },
+    );
     describe('when the topic of an object pattern also matches a wildcard filter', () => {
       // A broker ACL that lets a peer publish on "+/telemetry/#" only
       let telemetryHandler: ReturnType<typeof vi.fn>;
@@ -1443,8 +1453,21 @@ describe('ServerMqtt', () => {
         server.addHandler({ b: '/telemetry/', a: '/admin/' }, objectHandler);
 
         expect(
-          server.getHandlerByPattern('{"b":"/telemetry/","a":"/admin/"}'),
+          server.getHandlerByPattern('{"a":"/admin/","b":"/telemetry/"}'),
         ).toBe(objectHandler);
+      });
+      it('should not route another spelling of the topic to the handler of its object pattern', () => {
+        const objectHandler = vi.fn();
+        server.addHandler({ a: '/admin/', b: '/telemetry/' }, objectHandler);
+
+        expect(
+          server.getHandlerByPattern('{"b":"/telemetry/","a":"/admin/"}'),
+        ).toBe(telemetryHandler);
+        expect(
+          server.getHandlerByPattern(
+            '{"a":"/telemetry/","b":"/telemetry/","a":"/admin/"}',
+          ),
+        ).toBe(telemetryHandler);
       });
     });
   });

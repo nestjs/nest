@@ -367,18 +367,15 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   public getHandlerByPattern(pattern: string): MessageHandler | null {
     // The topic is matched as the broker delivered it, which is what its ACLs
     // checked: decoded as JSON, '"admin/reset"' would reach the handler of
-    // "admin/reset". Only the topic of an object pattern is decoded, so that
-    // its keys are sorted as the handler's are.
-    const route = pattern.startsWith('{')
-      ? this.getRouteFromPattern(pattern)
-      : pattern;
-    if (this.messageHandlers.has(route)) {
-      return this.messageHandlers.get(route) || null;
+    // "admin/reset", and an object topic with a duplicate key the handler of
+    // its last value. The server subscribes to the topic of an object pattern
+    // as written by the client (keys sorted, no spaces), so that is the one
+    // spelling that reaches its handler.
+    if (this.messageHandlers.has(pattern)) {
+      return this.messageHandlers.get(pattern) || null;
     }
 
-    // Wildcard filters are matched against the topic itself: decoding moves
-    // its levels around ('/' inside a JSON string is a level separator), so
-    // the decoded topic can match a filter that the topic does not.
+    // Wildcard filters are matched against the topic itself as well
     for (const [key, value] of this.messageHandlers) {
       const keyWithoutSharedPrefix = this.removeHandlerKeySharedPrefix(key);
       if (this.matchMqttPattern(keyWithoutSharedPrefix, pattern)) {
