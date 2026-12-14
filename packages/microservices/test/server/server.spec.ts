@@ -1123,6 +1123,54 @@ describe('Server', () => {
       expect(endHook).toHaveBeenCalledOnce();
     });
 
+    it('should hand the transport the promise of "done" when the start hook does not return it', async () => {
+      untypedServer.onProcessingStartHook = (
+        _transportId: unknown,
+        _ctx: unknown,
+        done: () => Promise<void>,
+      ) => {
+        void done();
+      };
+
+      await expect(
+        untypedServer.runWithProcessingHooks(context, async () => {
+          throw new Error('handler failed');
+        }),
+      ).rejects.toThrow('handler failed');
+    });
+
+    it('should log a failure of "done" that the start hook calls later without returning it', async () => {
+      const loggerErrorSpy = vi
+        .spyOn(untypedServer.logger, 'error')
+        .mockImplementation(() => {});
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        let callDone!: () => void;
+        untypedServer.onProcessingStartHook = (
+          _transportId: unknown,
+          _ctx: unknown,
+          done: () => Promise<void>,
+        ) => {
+          callDone = () => void done();
+        };
+        const error = new Error('handler failed');
+
+        expect(
+          untypedServer.runWithProcessingHooks(context, async () => {
+            throw error;
+          }),
+        ).toBeUndefined();
+        callDone();
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(loggerErrorSpy).toHaveBeenCalledWith(error);
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
+    });
+
     it('should pass the start and end hook contexts separately', async () => {
       const startHook = vi.fn(
         (_transportId: unknown, _ctx: unknown, fn: () => Promise<void>) => fn(),
