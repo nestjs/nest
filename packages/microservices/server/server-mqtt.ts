@@ -278,10 +278,11 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     context: MqttContext,
     id: string,
   ): any {
+    const replyTopic = this.getReplyPattern(context.getTopic());
     // Checked before the handler runs, as none of its replies could be sent
-    this.assertTopicLength(this.getReplyPattern(context.getTopic()));
+    this.assertTopicLength(replyTopic);
 
-    return (response: any) => {
+    return (response: any): Promise<void> => {
       Object.assign(response, { id });
 
       const options =
@@ -293,10 +294,13 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
       const outgoingResponse: string | Buffer =
         this.serializer.serialize(response);
 
-      return client.publish(
-        this.getReplyPattern(context.getTopic()),
-        outgoingResponse,
-        options,
+      // Settles once mqtt.js has sent the reply (for QoS 1 and 2, once the
+      // broker has acknowledged it), so that the replies a handler streams
+      // are handed over one at a time rather than all held in memory at once
+      return new Promise((resolve, reject) =>
+        client.publish(replyTopic, outgoingResponse, options, (err: unknown) =>
+          err ? reject(err) : resolve(),
+        ),
       );
     };
   }

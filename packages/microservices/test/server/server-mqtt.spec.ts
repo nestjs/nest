@@ -1053,6 +1053,34 @@ describe('ServerMqtt', () => {
         expect(publisherSpy).toHaveBeenCalledOnce();
       });
     });
+    describe('when the handler streams its replies', () => {
+      const flush = () => new Promise(resolve => setImmediate(resolve));
+
+      it('should hand each reply to mqtt.js once the previous one is sent', async () => {
+        const callbacks: Array<(err?: Error) => void> = [];
+        publisherSpy.mockImplementation((_topic, _data, _options, callback) =>
+          callbacks.push(callback),
+        );
+
+        server.send(of('first', 'second'), publisher);
+        await flush();
+        expect(publisherSpy).toHaveBeenCalledOnce();
+
+        callbacks[0]();
+        await flush();
+        expect(publisherSpy).toHaveBeenCalledTimes(2);
+      });
+
+      it('should report a reply mqtt.js fails to send', async () => {
+        publisherSpy.mockImplementation((_topic, _data, _options, callback) =>
+          callback(new Error('client disconnecting')),
+        );
+
+        await expect(publisher({ response: 'test' })).rejects.toThrow(
+          'client disconnecting',
+        );
+      });
+    });
     it(`should call "publish" with expected arguments`, () => {
       const response = 'test';
       publisher({ response, isDisposed: true });
@@ -1060,6 +1088,7 @@ describe('ServerMqtt', () => {
         `${pattern}/reply`,
         JSON.stringify({ response, isDisposed: true, id }),
         {},
+        expect.any(Function),
       );
     });
     it(`should publish a plain object that looks like a record as is, with empty options`, () => {
@@ -1069,6 +1098,7 @@ describe('ServerMqtt', () => {
         `${pattern}/reply`,
         JSON.stringify({ response, isDisposed: true, id }),
         {},
+        expect.any(Function),
       );
     });
     describe('when the response is a record', () => {
@@ -1096,6 +1126,7 @@ describe('ServerMqtt', () => {
             id,
           }),
           options,
+          expect.any(Function),
         );
       });
       it(`should publish the record sent through "send" unwrapped, with its options, once disposed`, async () => {
@@ -1116,6 +1147,7 @@ describe('ServerMqtt', () => {
             id,
           }),
           options,
+          expect.any(Function),
         );
       });
       it(`should not change the record`, () => {
