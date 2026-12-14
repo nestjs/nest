@@ -1,4 +1,4 @@
-import { of } from 'rxjs';
+import { EMPTY, EmptyError, of, throwError } from 'rxjs';
 import { ExternalExceptionFilter } from '../../exceptions/external-exception-filter.js';
 import { ExternalExceptionsHandler } from '../../exceptions/external-exceptions-handler.js';
 
@@ -25,10 +25,43 @@ describe('ExternalExceptionsHandler', () => {
           observable$ as any,
         );
       });
-      it('should return observable', () => {
-        const result = handler.next(new Error(), null!);
-        expect(result).toEqual(observable$);
+      it('should return the last value of the observable', async () => {
+        await expect(handler.next(new Error(), null!)).resolves.toBe(true);
       });
+    });
+    describe('when a filter returns a stream or a promise', () => {
+      const exception = new Error('refused');
+      const reply = { status: 'error', message: 'Internal server error' };
+      const nextWith = (func: () => unknown) => {
+        handler.setCustomFilters([{ exceptionMetatypes: [], func }] as any);
+        return handler.next(exception, null!);
+      };
+
+      it('should reject when the filter returns a stream that fails', async () => {
+        await expect(nextWith(() => throwError(() => reply))).rejects.toBe(
+          reply,
+        );
+      });
+      it('should reject when an async filter resolves to a stream that fails', async () => {
+        await expect(
+          nextWith(async () => throwError(() => reply)),
+        ).rejects.toBe(reply);
+      });
+      it('should reject when an async filter rejects', async () => {
+        await expect(nextWith(() => Promise.reject(reply))).rejects.toBe(reply);
+      });
+      it('should resolve to the last value of the stream an async filter resolves to', async () => {
+        await expect(nextWith(async () => of(1, 2))).resolves.toBe(2);
+      });
+      it('should reject when the stream is empty', async () => {
+        await expect(nextWith(() => EMPTY)).rejects.toBeInstanceOf(EmptyError);
+      });
+      it.each([undefined, null, false, 0, ''])(
+        'should resolve to %j when an async filter returns it',
+        async value => {
+          await expect(nextWith(async () => value)).resolves.toBe(value);
+        },
+      );
     });
     describe('when a filter catches the exception', () => {
       class TestException extends Error {}
