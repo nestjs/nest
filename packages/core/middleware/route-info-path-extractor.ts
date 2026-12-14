@@ -137,12 +137,16 @@ export class RouteInfoPathExtractor {
     if (controllerRoutes.length === 0 || this.isAWildcard(path)) {
       return [];
     }
+    // The adapters mount the route without its trailing slashes, and kept
+    // in the expression they would let no path below it match ("admin/")
+    const routePath = stripEndSlashes(addLeadingSlash(path));
+    const isPlainString = (method as number) === -1;
     let routeRegex: RegExp;
     try {
       routeRegex = pathToRegexp(
-        LegacyRouteConverter.tryConvert(addLeadingSlash(path), { logs: false }),
+        LegacyRouteConverter.tryConvert(routePath, { logs: false }),
         // A plain string is mounted on its sub-paths (Express "use()")
-        { sensitive: false, end: (method as number) !== -1 },
+        { sensitive: false, end: !isPlainString },
       ).regexp;
     } catch {
       // The adapter reports a path it cannot mount
@@ -156,6 +160,15 @@ export class RouteInfoPathExtractor {
     const mountedVersionPaths = this.toMountedVersionPaths(
       this.extractVersionPathFrom(version),
     );
+    if (
+      isMountedOutsidePrefix &&
+      isPlainString &&
+      routePath === '' &&
+      mountedVersionPaths.includes('')
+    ) {
+      // The mount on "/" already runs for every path under the prefix
+      return [];
+    }
     return controllerRoutes.flatMap(controllerRoute => {
       if (
         controllerRoute.isExcludedFromPrefix === isMountedOutsidePrefix ||
