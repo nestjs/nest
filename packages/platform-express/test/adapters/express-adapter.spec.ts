@@ -8,9 +8,12 @@ import {
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { EventEmitter } from 'events';
 import express from 'express';
+import { mkdtemp, rm, writeFile } from 'fs/promises';
 import * as http from 'http';
 import createHttpError from 'http-errors';
 import type { AddressInfo } from 'net';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { PassThrough, Readable, Writable } from 'stream';
 import request from 'supertest';
 
@@ -1087,6 +1090,74 @@ describe('ExpressAdapter', () => {
       );
 
       await request(app).get('/').expect(500, 'Failed to render');
+    });
+  });
+
+  describe('useStaticAssets', () => {
+    let root: string;
+
+    beforeEach(async () => {
+      root = await mkdtemp(join(tmpdir(), 'nest-static-'));
+      await writeFile(join(root, 'report.txt'), 'report');
+    });
+
+    afterEach(() => rm(root, { recursive: true, force: true }));
+
+    it('should end only the response when setHeaders throws', async () => {
+      const logError = vi
+        .spyOn(expressAdapter['logger'], 'error')
+        .mockImplementation(() => {});
+      const headerError = new Error('Invalid character in header content');
+      expressAdapter.useStaticAssets(root, {
+        setHeaders: () => {
+          throw headerError;
+        },
+      });
+
+      await expect(
+        request(expressAdapter.getInstance()).get('/report.txt'),
+      ).rejects.toThrow();
+      expect(logError).toHaveBeenCalledWith(headerError);
+    });
+
+    it('should log a rejection of an async setHeaders', async () => {
+      const logError = vi
+        .spyOn(expressAdapter['logger'], 'error')
+        .mockImplementation(() => {});
+      const headerError = new Error('Lookup failed');
+      expressAdapter.useStaticAssets(root, {
+        setHeaders: async () => {
+          throw headerError;
+        },
+      });
+
+      await request(expressAdapter.getInstance())
+        .get('/report.txt')
+        .expect(200, 'report');
+      await vi.waitFor(() =>
+        expect(logError).toHaveBeenCalledWith(headerError),
+      );
+    });
+
+    it('should call setHeaders with the arguments and receiver send gives it', async () => {
+      let receiver: unknown;
+      const setHeaders = vi.fn(function (this: unknown, res: any) {
+        receiver = this;
+        res.setHeader('X-Report', 'yes');
+      });
+      expressAdapter.useStaticAssets(root, { prefix: '/files', setHeaders });
+
+      await request(expressAdapter.getInstance())
+        .get('/files/report.txt')
+        .expect('X-Report', 'yes')
+        .expect(200, 'report');
+      expect(setHeaders).toHaveBeenCalledWith(
+        expect.anything(),
+        join(root, 'report.txt'),
+        expect.objectContaining({ size: 6 }),
+      );
+      // send's SendStream
+      expect(receiver).toBeInstanceOf(EventEmitter);
     });
   });
 
