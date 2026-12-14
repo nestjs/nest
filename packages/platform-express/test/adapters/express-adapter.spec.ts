@@ -1090,6 +1090,101 @@ describe('ExpressAdapter', () => {
     });
   });
 
+  describe('enableCors', () => {
+    // The route and an error handler, after the CORS middleware
+    const serve = () =>
+      expressAdapter
+        .getInstance()
+        .get('/', (_req, res) => res.send('ok'))
+        .use(
+          (
+            err: Error,
+            _req: express.Request,
+            res: express.Response,
+            _next: express.NextFunction,
+          ) => res.status(500).send(err.message),
+        );
+
+    it('should fail the request when an async origin function rejects', async () => {
+      expressAdapter.enableCors({
+        origin: async () => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+      serve();
+
+      await request(expressAdapter.getInstance())
+        .get('/')
+        .set('Origin', 'https://shop.example')
+        .expect(500, 'Tenant lookup failed');
+    });
+
+    it('should fail the request when an async options delegate rejects', async () => {
+      expressAdapter.enableCors(async () => {
+        throw new Error('Tenant lookup failed');
+      });
+      serve();
+
+      await request(expressAdapter.getInstance())
+        .get('/')
+        .set('Origin', 'https://shop.example')
+        .expect(500, 'Tenant lookup failed');
+    });
+
+    it('should fail the request when the origin function of delegated options rejects', async () => {
+      expressAdapter.enableCors((_req, callback) =>
+        callback(null, {
+          origin: async () => {
+            throw new Error('Tenant lookup failed');
+          },
+        }),
+      );
+      serve();
+
+      await request(expressAdapter.getInstance())
+        .get('/')
+        .set('Origin', 'https://shop.example')
+        .expect(500, 'Tenant lookup failed');
+    });
+
+    it('should apply the origin an async origin function passes on', async () => {
+      expressAdapter.enableCors({
+        origin: async (origin, callback) => {
+          await Promise.resolve();
+          callback(null, origin);
+        },
+      });
+      serve();
+
+      await request(expressAdapter.getInstance())
+        .get('/')
+        .set('Origin', 'https://shop.example')
+        .expect('Access-Control-Allow-Origin', 'https://shop.example')
+        .expect(200, 'ok');
+    });
+
+    it('should log a rejection after the origin was passed on', async () => {
+      const logError = vi
+        .spyOn(expressAdapter['logger'], 'error')
+        .mockImplementation(() => {});
+      const lateError = new Error('Audit failed');
+      expressAdapter.enableCors({
+        origin: async (origin, callback) => {
+          callback(null, origin);
+          throw lateError;
+        },
+      });
+      serve();
+
+      await request(expressAdapter.getInstance())
+        .get('/')
+        .set('Origin', 'https://shop.example')
+        .expect(200, 'ok');
+
+      await vi.waitFor(() => expect(logError).toHaveBeenCalledWith(lateError));
+    });
+  });
+
   describe('mapException', () => {
     it('should map URIError with status code to BadRequestException', () => {
       // What the router throws for a malformed parameter
