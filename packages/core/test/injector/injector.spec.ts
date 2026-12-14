@@ -1971,6 +1971,39 @@ describe('Injector', () => {
       expect(instance).toBe(wrapper.instance);
     });
 
+    it('should load the registration that holds the instance when its class is registered under another token as well', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class ScopedClass {}
+
+      const container = new NestContainer();
+      const moduleCtor = class TestModule {};
+      const { moduleRef } = (await container.addModule(moduleCtor, []))!;
+
+      moduleRef.addProvider(ScopedClass);
+      moduleRef.addProvider({ provide: 'TOKEN', useClass: ScopedClass });
+      const classWrapper = moduleRef.providers.get(ScopedClass)!;
+      const tokenWrapper = moduleRef.providers.get('TOKEN')!;
+      injector.loadPrototype(classWrapper, moduleRef.providers);
+      injector.loadPrototype(tokenWrapper, moduleRef.providers);
+
+      const contextId = { id: 2 };
+      const instance = await injector.loadPerContext(
+        tokenWrapper.instance,
+        moduleRef,
+        moduleRef.providers,
+        contextId,
+      );
+      expect(instance).toBeInstanceOf(ScopedClass);
+      expect(instance).toBe(
+        tokenWrapper.getInstanceByContextId(contextId, tokenWrapper.id)
+          .instance,
+      );
+      expect(
+        classWrapper.getInstanceByContextId(contextId, classWrapper.id)
+          .isResolved,
+      ).toBe(false);
+    });
+
     describe('when a transient provider depends on a durable one', () => {
       @Injectable({ scope: Scope.REQUEST, durable: true })
       class TenantDatabase {}

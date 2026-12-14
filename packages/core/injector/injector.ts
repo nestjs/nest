@@ -1283,12 +1283,15 @@ export class Injector {
   ): Promise<T> {
     if (!wrapper) {
       const injectionToken = (instance as any).constructor!;
+      const holdsInstance = (item: InstanceWrapper) =>
+        !item.isAlias && item.instance === instance;
+      const classWrapper = collection.get(injectionToken);
       wrapper =
-        collection.get(injectionToken) ??
-        // A class provider registered under a token other than its class
-        iterate(collection.values()).find(
-          item => !item.isAlias && item.instance === instance,
-        );
+        classWrapper && holdsInstance(classWrapper)
+          ? classWrapper
+          : // A class provider registered under a token other than its class
+            // (which may be registered under its class as well)
+            (iterate(collection.values()).find(holdsInstance) ?? classWrapper);
     } else {
       wrapper = collection.get(wrapper.token) ?? wrapper;
     }
