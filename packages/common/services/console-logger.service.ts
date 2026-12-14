@@ -831,7 +831,11 @@ export class ConsoleLogger implements LoggerService {
       return JSON.stringify(
         logObject,
         function (this: unknown, key: string, value: unknown) {
-          value = replacer(key, value);
+          // Past the limit an object is truncated whatever it would be
+          // converted to (e.g. an `Error` inspected), so it isn't converted.
+          if (length <= MAX_JSON_LENGTH || !isObject(value)) {
+            value = replacer(key, value);
+          }
           length +=
             // The separator. It also makes every value count: an empty string
             // in an array would otherwise add nothing.
