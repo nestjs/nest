@@ -1457,6 +1457,33 @@ describe('FastifyAdapter', () => {
       );
     });
 
+    describe('with a path that starts with an optional group', () => {
+      it.each([
+        ['{/:locale}/account', '/account'],
+        ['{/:locale}/account', '/en/account'],
+        ['{/en}/account', '/account'],
+        ['{/en}/account', '/en/account'],
+        ['{/*path}', '/'],
+        ['{/*path}', '/account'],
+      ])('should run the middleware of "%s" for "%s"', async (path, url) => {
+        const adapter = new FastifyAdapter();
+        const middleware = vi.fn((_req, _res, next: Function) => next());
+        const register = await adapter.createMiddlewareFactory(
+          RequestMethod.GET,
+        );
+        register(path, middleware);
+        adapter.get('/', () => 'route');
+        adapter.get('/account', () => 'route');
+        adapter.get('/:locale/account', () => 'route');
+
+        const res = await adapter.inject({ method: 'GET', url });
+
+        expect(res.body).toBe('route');
+        expect(middleware).toHaveBeenCalledOnce();
+        await adapter.close();
+      });
+    });
+
     // The router ends the first parameter at the last "-for-" of the
     // segment as written, so the second one may hold "-FOR-"
     describe('with text between two parameters of a segment', () => {
