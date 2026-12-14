@@ -894,6 +894,40 @@ describe('ValidationPipe', () => {
         ).rejects.toBeDefined();
       });
 
+      describe('when class-transformer builds the array from an object', () => {
+        class ImplicitTagsDto {
+          @ArrayMinSize(2)
+          @IsString({ each: true })
+          tags: string[];
+        }
+        const implicitTagsMetadata: ArgumentMetadata = {
+          type: 'body',
+          metatype: ImplicitTagsDto,
+          data: '',
+        };
+
+        it('should validate the array without its gaps', async () => {
+          target = new ValidationPipe({
+            transformOptions: { enableImplicitConversion: true },
+          });
+          await expect(
+            target.transform({ tags: { 4: 'a' } }, implicitTagsMetadata),
+          ).rejects.toBeDefined();
+        });
+
+        it('should return the array without its gaps', async () => {
+          target = new ValidationPipe({
+            transform: true,
+            transformOptions: { enableImplicitConversion: true },
+          });
+          const result = await target.transform(
+            { tags: { 1: 'a', 1000: 'b' } },
+            implicitTagsMetadata,
+          );
+          expect(result.tags).toEqual(['a', 'b']);
+        });
+      });
+
       it('should let a subclass override closeArrayGaps', async () => {
         class KeepGapsPipe extends ValidationPipe {
           protected override closeArrayGaps() {}

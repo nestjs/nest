@@ -208,6 +208,10 @@ export class ValidationPipe implements PipeTransform {
       value,
       this.transformOptions,
     );
+    // class-transformer turns an object into an array where the class
+    // declares one (e.g. with "enableImplicitConversion"), with its keys as
+    // indexes, so the entity may hold sparse arrays the value did not.
+    this.closeArrayGaps(entity);
 
     const originalEntity = entity;
     const isCtorNotEqual = entity.constructor !== metatype;
