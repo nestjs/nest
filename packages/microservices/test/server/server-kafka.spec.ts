@@ -1030,6 +1030,8 @@ describe('ServerKafka', () => {
         ['a schema payload', '\0test.topic.reply'],
         ['too long', 'a'.repeat(250)],
         ['made of illegal characters', 'test topic/reply'],
+        ['a single dot', '.'],
+        ['two dots', '..'],
       ])(
         'should log an error and not run the handler if it is %s',
         async (_, replyTopicHeader) => {

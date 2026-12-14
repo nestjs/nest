@@ -52,8 +52,8 @@ import { Server } from './server.js';
 import { Logger } from '@nestjs/common';
 import { isNil, isString } from '@nestjs/common/internal';
 
-// Topic names the broker accepts
-const KAFKA_TOPIC_NAME_REGEX = /^[a-zA-Z0-9._-]{1,249}$/;
+// Topic names the broker accepts ("." and ".." are refused)
+const KAFKA_TOPIC_NAME_REGEX = /^(?!\.{1,2}$)[a-zA-Z0-9._-]{1,249}$/;
 // The errors kafkajs tells by their name and never retries: a message handler
 // that rejects with one of them stops the consumer, which is not restarted
 const KAFKA_UNRECOVERABLE_ERRORS = [
