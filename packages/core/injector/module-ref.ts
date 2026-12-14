@@ -179,7 +179,12 @@ export abstract class ModuleRef extends AbstractInstanceResolver {
       name: type && type.name,
       metatype: type,
       isResolved: false,
-      scope: getClassScope(type),
+      // The class is built once, on the spot: in the static context, its
+      // dependencies are loaded as for a default-scoped consumer
+      scope:
+        (contextId ?? STATIC_CONTEXT) === STATIC_CONTEXT
+          ? Scope.DEFAULT
+          : getClassScope(type),
       durable: isDurable(type),
       host: moduleRef,
       // Thrown away once the instance is created, and never a node of the
