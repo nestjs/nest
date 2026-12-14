@@ -188,6 +188,9 @@ export class WsAdapter extends AbstractWsAdapter {
   // complete anyway
   private readonly refusedUpgrades = new WeakSet<object>();
   private readonly closingServers = new WeakSet<object>();
+  // The HTTP servers created for gateways on a port of their own without a
+  // path, by the server of each
+  private readonly ownHttpServers = new WeakMap<object, http.Server>();
   private readonly clientClosing = new WeakSet<object>();
   private readonly clientActiveHandlers = new WeakMap<object, number>();
   private readonly clientPendingReplies = new WeakMap<object, number>();
@@ -287,13 +290,18 @@ export class WsAdapter extends AbstractWsAdapter {
       this.addWsServerToRegistry(wsServer, port, path);
       return wsServer;
     }
+    // The HTTP server is created here rather than by ws, which keeps its own
+    // to itself, so that closeServer() can close its idle connections too
+    const httpServer = http.createServer(rejectNonUpgradeRequest);
     const wsServer = this.bindErrorHandler(
       new WebSocketServer({
-        port,
+        server: httpServer,
         path,
         ...wsOptions,
       }),
     );
+    this.ownHttpServers.set(wsServer, httpServer);
+    httpServer.listen(port, wsOptions.host, wsOptions.backlog);
     return wsServer;
   }
 
@@ -715,7 +723,33 @@ export class WsAdapter extends AbstractWsAdapter {
     // gateway closed itself), which is the state this is after anyway. Like
     // AbstractWsAdapter, it resolves, as a rejection would stop app.close()
     // before the HTTP server is closed.
-    return new Promise(resolve => server.close(() => resolve()));
+    const wsServerClosed = new Promise<void>(resolve =>
+      server.close(() => resolve()),
+    );
+    const httpServer = this.ownHttpServers.get(server);
+    if (!httpServer) {
+      return wsServerClosed;
+    }
+    this.ownHttpServers.delete(server);
+    return Promise.all([
+      wsServerClosed,
+      this.closeOwnHttpServer(httpServer),
+    ]).then(() => undefined);
+  }
+
+  /**
+   * An HTTP server created here only ever answers 426, so there is nothing to
+   * wait for on its connections. Node's close() waits for a connection that
+   * has not sent a request yet, e.g. a client that connected and said nothing,
+   * so those are closed rather than left to hold up the shutdown. Upgraded
+   * clients are no longer connections of the HTTP server.
+   */
+  private closeOwnHttpServer(httpServer: http.Server): Promise<void> {
+    const closed = new Promise<void>(resolve =>
+      httpServer.close(() => resolve()),
+    );
+    httpServer.closeAllConnections?.();
+    return closed;
   }
 
   private async drainAndCloseClients(clients: any[]): Promise<void> {
@@ -813,7 +847,7 @@ export class WsAdapter extends AbstractWsAdapter {
   public async dispose() {
     const closeEventSignals = Array.from(this.httpServersRegistry)
       .filter(([port]) => port !== UNDERLYING_HTTP_SERVER_PORT)
-      .map(([_, server]) => new Promise(resolve => server.close(resolve)));
+      .map(([_, server]) => this.closeOwnHttpServer(server));
 
     // A server passed in by the caller outlives this adapter, so the listener
     // added to it has to be taken off explicitly. Servers created here are
