@@ -380,29 +380,30 @@ describe('ClientNats', () => {
         });
       });
     });
-    describe('disposed and "id" is incorrect', () => {
+    describe('reply with an "id" of its own', () => {
+      const foreignReply = { id: 42, name: 'document' };
+
       beforeEach(async () => {
         callback = vi.fn();
         subscription = client.createSubscriptionHandler(
-          {
-            ...msg,
-            id: '2',
-          },
+          msg,
           callback as (packet: WritePacket) => any,
         );
-        subscription(undefined, {
-          data: JSON.stringify({
-            ...responseMessage,
-            isDisposed: true,
-          }),
+        await subscription(undefined, {
+          data: JSON.stringify(foreignReply),
           json: function () {
             return JSON.parse(this.data);
           },
         });
       });
 
-      it('should not call callback', () => {
-        expect(callback).not.toHaveBeenCalled();
+      it('should pass the reply as it is to the callback', () => {
+        expect(callback).toHaveBeenCalledTimes(1);
+        expect(callback).toHaveBeenCalledWith({
+          isDisposed: true,
+          response: foreignReply,
+          err: undefined,
+        });
       });
     });
     describe('reply that cannot be deserialized', () => {

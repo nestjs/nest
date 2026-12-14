@@ -291,9 +291,9 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
       } catch (err) {
         return callback({ err, isDisposed: true });
       }
-      if (message.id && message.id !== packet.id) {
-        return undefined;
-      }
+      // The inbox belongs to this request alone, so whatever arrives on it is
+      // its reply. The "id" is not compared: in a reply from a service that is
+      // not a Nest app, it is part of the payload.
       const { err, response, isDisposed } = message;
       if (isDisposed || err) {
         return callback({
