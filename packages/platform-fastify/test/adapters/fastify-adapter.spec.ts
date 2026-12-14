@@ -1457,6 +1457,38 @@ describe('FastifyAdapter', () => {
       );
     });
 
+    // The router ends the first parameter at the last "-for-" of the
+    // segment as written, so the second one may hold "-FOR-"
+    describe('with text between two parameters of a segment', () => {
+      it.each([
+        [{}, '/invoices/17-for-acme'],
+        [{}, '/invoices/17-for-x-FOR-'],
+        [{}, '/invoices/17-for-x-FOR-y'],
+        [{}, '/invoices/1-for-2-for-3'],
+        [
+          { routerOptions: { caseSensitive: false } },
+          '/invoices/1-for-2-for-3',
+        ],
+      ])(
+        'should run the middleware (options: %j) for "%s"',
+        async (options, url) => {
+          const adapter = new FastifyAdapter(options);
+          const middleware = vi.fn((_req, _res, next: Function) => next());
+          const register = await adapter.createMiddlewareFactory(
+            RequestMethod.GET,
+          );
+          register('/invoices/:id-for-:customer', middleware);
+          adapter.get('/invoices/:id-for-:customer', () => 'route');
+
+          const res = await adapter.inject({ method: 'GET', url });
+
+          expect(res.body).toBe('route');
+          expect(middleware).toHaveBeenCalledOnce();
+          await adapter.close();
+        },
+      );
+    });
+
     describe('on a case-insensitive router', () => {
       let adapter: FastifyAdapter;
       let urls: { url: string; originalUrl: string };
