@@ -202,6 +202,52 @@ describe('StandardSchemaSerializerInterceptor', () => {
       });
     });
 
+    describe('when an object that can also be iterated is sent whole', () => {
+      class UserPage {
+        users = [{ id: 1, password: 'secret' }];
+
+        async *[Symbol.asyncIterator]() {
+          yield* this.users;
+        }
+      }
+      const schema = createSchema((value: any) => ({
+        value: { users: value.users.map(({ id }: any) => ({ id })) },
+      }));
+
+      it.each(['rpc', 'ws'])('should serialize it for %s', async type => {
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema,
+        });
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of(new UserPage()),
+        );
+        const context = { ...mockExecutionContext, getType: () => type };
+
+        expect(
+          await lastValueFrom(
+            interceptor.intercept(context as ExecutionContext, mockCallHandler),
+          ),
+        ).toEqual({ users: [{ id: 1 }] });
+      });
+
+      it('should leave a byte stream alone for rpc', async () => {
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+          schema,
+        });
+        const stream = Readable.from(['a']);
+        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+          of(stream),
+        );
+        const context = { ...mockExecutionContext, getType: () => 'rpc' };
+
+        expect(
+          await lastValueFrom(
+            interceptor.intercept(context as ExecutionContext, mockCallHandler),
+          ),
+        ).toBe(stream);
+      });
+    });
+
     describe('when an item of an array response fails', () => {
       it('should not validate the items after it', async () => {
         const validate = vi.fn((value: any) =>

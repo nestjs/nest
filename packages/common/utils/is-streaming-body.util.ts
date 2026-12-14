@@ -12,3 +12,17 @@ export function isStreamingBody(value: unknown): boolean {
       Object.prototype.toString.call(value) === '[object Response]')
   );
 }
+
+/**
+ * Whether a value the router would stream is a stream of bytes or chunks (a
+ * web `Response` or `ReadableStream`, or a Node stream), rather than an object
+ * that can also be iterated (e.g. a page of results).
+ */
+export function isByteStream(value: unknown): boolean {
+  return (
+    isStreamingBody(value) &&
+    (Object.prototype.toString.call(value) === '[object Response]' ||
+      isFunction((value as Record<string, unknown>).getReader) ||
+      isFunction((value as Record<string, unknown>).pipe))
+  );
+}
