@@ -273,6 +273,27 @@ describe('ParseArrayPipe', () => {
           ).rejects.toThrow(`[${index}] item must be a boolean value`);
         }
       });
+      it('should reject an array or an object in the array when items is String', async () => {
+        target = new ParseArrayPipe({ items: String });
+
+        for (const [value, index] of [
+          [[['a', 'b']], 0],
+          [[['a', ['b', ['c']]]], 0],
+          [['a', {}], 1],
+          [['a', { b: 'c' }], 1],
+        ] as const) {
+          await expect(
+            target.transform(value, {} as ArgumentMetadata),
+          ).rejects.toThrow(`[${index}] item must be a string`);
+        }
+      });
+      it('should still convert other items to strings when items is String', async () => {
+        target = new ParseArrayPipe({ items: String });
+
+        expect(
+          await target.transform(['a', 1, true, null], {} as ArgumentMetadata),
+        ).toEqual(['a', '1', 'true', 'null']);
+      });
       it('should not parse a JSON string nested in the array when items is a class', async () => {
         class ArrItemWithProp {
           @IsNumber()
