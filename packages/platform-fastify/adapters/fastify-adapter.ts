@@ -983,20 +983,28 @@ export class FastifyAdapter<
     if (!isNil(statusCode)) {
       fastifyReply.status(statusCode);
     }
-    // Node sends a "Trailer" header only with a chunked body, and throws when
-    // it commits the headers of any other response (e.g. an error reply on a
-    // route that declares trailers, or a HEAD response). Of the responses sent
-    // here, only a stream without a length is chunked. Fastify sets the header
-    // of its own trailers (reply.trailer()) when it sends the response.
+    // Over HTTP/1, Node sends a "Trailer" header only with a chunked body, and
+    // throws when it commits the headers of any other response (e.g. an error
+    // reply on a route that declares trailers, or a HEAD response). Of the
+    // responses sent here, only a stream without a length is chunked. Fastify
+    // sets the header of its own trailers (reply.trailer()) when it sends the
+    // response.
     const removeTrailerHeader = () => {
       if (
         isFunction(fastifyReply.removeHeader) &&
+        !(fastifyReply.raw instanceof http2.Http2ServerResponse) &&
         fastifyReply.getHeader('Trailer') !== undefined
       ) {
         fastifyReply.removeHeader('Trailer');
       }
     };
-    if (!(body instanceof StreamableFile)) {
+    // Fastify streams these as they are, as for a StreamableFile below
+    const isStreamPayload =
+      isObject(body) &&
+      (isFunction((body as any).pipe) ||
+        isFunction((body as any).getReader) ||
+        Object.prototype.toString.call(body) === '[object Response]');
+    if (!(body instanceof StreamableFile) && !isStreamPayload) {
       removeTrailerHeader();
     }
     // Fastify drops the body of a 204, but sends the one of a 205, which must

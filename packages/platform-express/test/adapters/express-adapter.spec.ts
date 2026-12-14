@@ -11,6 +11,7 @@ import express from 'express';
 import { mkdtemp, rm, writeFile } from 'fs/promises';
 import * as http from 'http';
 import createHttpError from 'http-errors';
+import * as net from 'net';
 import type { AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -478,6 +479,38 @@ describe('ExpressAdapter', () => {
         );
         expect(response.headers.trailer).toBe('Content-MD5');
         expect(response.trailers).toEqual({ 'content-md5': 'abc' });
+      });
+
+      it('should send a file to an HTTP/1.0 client without the header', async () => {
+        serve(res =>
+          expressAdapter.reply(
+            res,
+            new StreamableFile(Readable.from([Buffer.from('data')])),
+          ),
+        );
+
+        const raw = await new Promise<string>((resolve, reject) => {
+          const server = expressAdapter
+            .getInstance()
+            .listen(0, '127.0.0.1', () => {
+              const { port } = server.address() as AddressInfo;
+              let data = '';
+              net
+                .connect(port, '127.0.0.1', function () {
+                  this.write('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n');
+                })
+                .setEncoding('utf8')
+                .on('data', chunk => (data += chunk))
+                .on('end', () => {
+                  server.close();
+                  resolve(data);
+                })
+                .on('error', reject);
+            });
+        });
+        expect(raw).toMatch(/^HTTP\/1\.1 200 OK\r\n/);
+        expect(raw).not.toMatch(/^Trailer:/im);
+        expect(raw.endsWith('\r\n\r\ndata')).toBe(true);
       });
     });
 

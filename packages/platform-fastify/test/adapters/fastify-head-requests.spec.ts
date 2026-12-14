@@ -1,5 +1,7 @@
 import { StreamableFile } from '@nestjs/common';
 import { createReadStream } from 'fs';
+import * as net from 'net';
+import type { AddressInfo } from 'net';
 import { join } from 'path';
 import { Readable } from 'stream';
 import { FastifyAdapter } from '../../adapters/fastify-adapter.js';
@@ -158,6 +160,46 @@ describe('FastifyAdapter HEAD requests', () => {
 
       expect(response.statusCode).toBe(204);
       expect(response.headers.trailer).toBeUndefined();
+    });
+
+    it.each([
+      ['a stream', () => Readable.from([Buffer.from('data')])],
+      ['a web Response', () => new Response('data')],
+    ])('should keep the header of %s', async (_, createBody) => {
+      serve(reply => adapter.reply(reply, createBody()));
+
+      const response = await adapter.inject({ method: 'GET', url: '/' });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.headers.trailer).toBe('Content-MD5');
+      expect(response.payload).toBe('data');
+    });
+
+    it('should send a file to an HTTP/1.0 client without the header', async () => {
+      serve(reply =>
+        adapter.reply(
+          reply,
+          new StreamableFile(Readable.from([Buffer.from('data')])),
+        ),
+      );
+      await adapter.listen(0, '127.0.0.1');
+      const { port } = adapter.getHttpServer().address() as AddressInfo;
+
+      const raw = await new Promise<string>((resolve, reject) => {
+        let data = '';
+        net
+          .connect(port, '127.0.0.1', function () {
+            this.write('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n');
+          })
+          .setEncoding('utf8')
+          .on('data', chunk => (data += chunk))
+          .on('end', () => resolve(data))
+          .on('error', reject);
+      });
+
+      expect(raw).toMatch(/^HTTP\/1\.1 200 OK\r\n/);
+      expect(raw).not.toMatch(/^Trailer:/im);
+      expect(raw.endsWith('\r\n\r\ndata')).toBe(true);
     });
 
     it('should keep the header of a file without a length', async () => {
