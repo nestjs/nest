@@ -3258,6 +3258,38 @@ describe('FastifyAdapter', () => {
       },
     );
 
+    it('should listen on the default host for an empty host', () => {
+      const listen = spyOnListen();
+
+      fastifyAdapter.listen(3000, '');
+
+      expect(listen).toHaveBeenCalledOnce();
+      expect(listen.mock.calls[0][0]).toEqual({ port: 3000 });
+      expect(listen.mock.calls[0][0]).not.toHaveProperty('host', '');
+    });
+
+    it('should listen on the default host for an empty host option', () => {
+      const listen = spyOnListen();
+      const callback = vi.fn();
+
+      fastifyAdapter.listen({ port: 3000, host: '' }, callback);
+
+      expect(listen).toHaveBeenCalledOnce();
+      expect(listen.mock.calls[0][0]).not.toHaveProperty('host', '');
+      expect(listen.mock.calls[0][1]).toBe(callback);
+    });
+
+    it('should listen on the host it is given', () => {
+      const listen = spyOnListen();
+
+      fastifyAdapter.listen(3000, '0.0.0.0');
+
+      expect(listen).toHaveBeenCalledWith(
+        { port: 3000, host: '0.0.0.0' },
+        undefined,
+      );
+    });
+
     it('should listen on a string that is not a number as a path', () => {
       const listen = spyOnListen();
 

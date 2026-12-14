@@ -843,6 +843,11 @@ export class FastifyAdapter<
         options.backlog = args[1];
       }
     }
+    // Fastify listens on localhost when no host is given, but on every
+    // interface for an empty one (e.g. a "HOST=" line in an env file)
+    if (options.host === '') {
+      options.host = undefined;
+    }
     if (options.port !== undefined && !this.isValidPort(options.port)) {
       // Fastify calls `server.listen()` from its ready callback, where the
       // RangeError Node throws for a bad port becomes an unhandled rejection
