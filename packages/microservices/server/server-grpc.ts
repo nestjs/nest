@@ -927,10 +927,22 @@ export class ServerGrpc extends Server<never, never> {
             runEndHook();
             return fail(this.toInternalError(err));
           }
+          if (call.cancelled) {
+            // The client is already gone, and the "cancelled" event that
+            // would end the subscription has fired before it could be
+            // listened for.
+            return runEndHook();
+          }
           try {
-            await lastValueFrom(handlerStream.pipe(finalize(runEndHook)), {
-              defaultValue: undefined,
-            });
+            await lastValueFrom(
+              handlerStream.pipe(
+                // Ends with the call, as on the other kinds of call, rather
+                // than staying subscribed to a stream that outlives it
+                takeUntil(fromEvent(call as any, CANCELLED_EVENT)),
+                finalize(runEndHook),
+              ),
+              { defaultValue: undefined },
+            );
           } catch (err) {
             // The error the exception filters answered with
             fail(toSendableError(err));

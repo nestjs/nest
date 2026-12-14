@@ -1924,6 +1924,48 @@ describe('ServerGrpc', () => {
     });
 
     describe('createStreamCallMethod', () => {
+      it.each([true, false])(
+        'should end the subscription and run the end hook when the call is cancelled (response stream: %s)',
+        async isResponseStream => {
+          const endHook = bindHooks();
+          const call = Object.assign(new EventEmitter(), {
+            request: {},
+            cancelled: false,
+          });
+          const shared = new Subject<unknown>();
+
+          const done = server.createStreamCallMethod(
+            async () => shared,
+            isResponseStream,
+          )(call as any, vi.fn());
+          await new Promise(resolve => setImmediate(resolve));
+          expect(shared.observed).toBe(true);
+
+          call.emit('cancelled');
+          await done;
+
+          expect(shared.observed).toBe(false);
+          expect(endHook).toHaveBeenCalledOnce();
+        },
+      );
+
+      it('should not subscribe for a call cancelled while the handler ran', async () => {
+        const endHook = bindHooks();
+        const call = Object.assign(new EventEmitter(), {
+          request: {},
+          cancelled: true,
+        });
+        const shared = new Subject<unknown>();
+
+        await server.createStreamCallMethod(async () => shared, true)(
+          call as any,
+          vi.fn(),
+        );
+
+        expect(shared.observed).toBe(false);
+        expect(endHook).toHaveBeenCalledOnce();
+      });
+
       it('should run the end hook and resolve when the handler stream completes empty', async () => {
         const endHook = bindHooks();
         const call = createCall();
