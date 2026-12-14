@@ -28,9 +28,11 @@ import {
 import { MqttRecord } from '../record-builders/mqtt.record-builder.js';
 import { MqttRecordSerializer } from '../serializers/mqtt-record.serializer.js';
 import { Server } from './server.js';
-import { isUndefined } from '@nestjs/common/internal';
+import { isObject, isString, isUndefined } from '@nestjs/common/internal';
 
 const INFINITE_CONNECTION_ATTEMPTS = -1;
+// In bytes, for an MQTT 5 string or binary property
+const MQTT_MAX_PROPERTY_LENGTH = 65535;
 
 // To enable type safety for MQTT. This cant be uncommented by default
 // because it would require the user to install the mqtt package even if they dont use MQTT
@@ -286,6 +288,7 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
         response.response instanceof MqttRecord
           ? response.response.options
           : {};
+      this.assertPropertyLengths(options);
 
       const outgoingResponse: string | Buffer =
         this.serializer.serialize(response);
@@ -386,6 +389,40 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
    * has written the start of the packet, so the broker would read the packets
    * sent after it as the rest of that packet.
    */
+  /**
+   * mqtt-packet writes the length of an MQTT 5 string or binary property in
+   * two bytes without checking it, so a longer one corrupts the packet (it
+   * throws after writing part of it), and mqtt.js resends a stored QoS 1 or
+   * 2 packet on every reconnect. The values of a reply record can come from
+   * the request, so such a reply fails instead of being published.
+   */
+  private assertPropertyLengths(options: Record<string, any> | undefined) {
+    const properties = options?.properties;
+    if (this.options?.protocolVersion !== 5 || !isObject(properties)) {
+      return;
+    }
+    const { contentType, responseTopic, correlationData, userProperties } =
+      properties as Record<string, any>;
+    const values: unknown[] = [contentType, responseTopic, correlationData];
+    if (isObject(userProperties)) {
+      for (const name of Object.getOwnPropertyNames(userProperties)) {
+        const value = (userProperties as Record<string, unknown>)[name];
+        values.push(name, ...(Array.isArray(value) ? value : [value]));
+      }
+    }
+    const isTooLong = (value: unknown) =>
+      (isString(value)
+        ? Buffer.byteLength(value)
+        : Buffer.isBuffer(value)
+          ? value.length
+          : 0) > MQTT_MAX_PROPERTY_LENGTH;
+    if (values.some(isTooLong)) {
+      throw new Error(
+        `A property of the reply is longer than ${MQTT_MAX_PROPERTY_LENGTH} bytes, which MQTT cannot encode`,
+      );
+    }
+  }
+
   protected assertTopicLength(topic: string) {
     const length = Buffer.byteLength(topic);
     if (length > MQTT_MAX_TOPIC_LENGTH) {

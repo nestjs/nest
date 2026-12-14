@@ -1008,6 +1008,51 @@ describe('ServerMqtt', () => {
         server.getPublisher(pub, new MqttContext([longestTopic, {}]), id),
       ).not.toThrow();
     });
+    describe('when a property of an MQTT 5 reply record is too long for MQTT', () => {
+      const tooLong = 'a'.repeat(65536);
+      const longest = 'a'.repeat(65535);
+      const publishRecord = (
+        properties: Record<string, any>,
+        protocolVersion = 5,
+      ) => {
+        const mqttServer = new ServerMqtt({ protocolVersion } as any);
+        const record = new MqttRecordBuilder('data')
+          .setQoS(1)
+          .setProperties(properties)
+          .build();
+        return () =>
+          mqttServer.getPublisher(pub, context, id)({ response: record });
+      };
+
+      it.each([
+        ['a content type', { contentType: tooLong }],
+        ['a response topic', { responseTopic: tooLong }],
+        ['correlation data', { correlationData: Buffer.alloc(65536) }],
+        ['a user property name', { userProperties: { [tooLong]: 'x' } }],
+        ['a user property value', { userProperties: { 'x-a': tooLong } }],
+        [
+          'a repeated user property',
+          { userProperties: { 'x-a': ['b', tooLong] } },
+        ],
+      ])('should throw instead of publishing for %s', (_, properties) => {
+        expect(publishRecord(properties)).toThrow(/65535 bytes/);
+        expect(publisherSpy).not.toHaveBeenCalled();
+      });
+
+      it('should publish properties of the longest length', () => {
+        publishRecord({
+          contentType: longest,
+          userProperties: { [longest]: longest },
+        })();
+        expect(publisherSpy).toHaveBeenCalledOnce();
+      });
+
+      // Before MQTT 5, mqtt-packet does not send properties at all
+      it('should publish them with an earlier protocol version', () => {
+        publishRecord({ contentType: tooLong }, 4)();
+        expect(publisherSpy).toHaveBeenCalledOnce();
+      });
+    });
     it(`should call "publish" with expected arguments`, () => {
       const response = 'test';
       publisher({ response, isDisposed: true });
