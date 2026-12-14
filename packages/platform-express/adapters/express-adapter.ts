@@ -288,7 +288,25 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     // object it is given. Here that is the value the handler returned, which
     // may outlive the request (e.g. a cached view model). The view gets the
     // same variables from a copy, as app.render() spreads them anyway.
-    return response.render(view, isObject(options) ? { ...options } : options);
+    //
+    // Express' default callback sends the html on a later tick, after the
+    // router's error handling has returned, so a throw from res.send() (e.g.
+    // a response already answered) would go unhandled. Both kinds of error
+    // go to the next error handler instead, as Express does for a view error.
+    return response.render(
+      view,
+      isObject(options) ? { ...options } : options,
+      (err: Error | null, html?: string) => {
+        if (err) {
+          return response.req.next(err);
+        }
+        try {
+          response.send(html);
+        } catch (sendError) {
+          response.req.next(sendError);
+        }
+      },
+    );
   }
 
   public redirect(response: any, statusCode: number, url: string) {

@@ -987,7 +987,10 @@ describe('ExpressAdapter', () => {
         callback: (err: Error | null, html?: string) => void,
       ) {
         const { name, user } = options;
-        callback(null, `${this.name}:${JSON.stringify({ name, user })}`);
+        // Express calls back on a later tick for a synchronous engine
+        process.nextTick(() =>
+          callback(null, `${this.name}:${JSON.stringify({ name, user })}`),
+        );
       }
     }
 
@@ -1026,7 +1029,64 @@ describe('ExpressAdapter', () => {
 
       expressAdapter.render(response, 'index', undefined);
 
-      expect(response.render).toHaveBeenCalledWith('index', undefined);
+      expect(response.render).toHaveBeenCalledWith(
+        'index',
+        undefined,
+        expect.any(Function),
+      );
+    });
+
+    it('should pass an error sending the html to the error handler', async () => {
+      const errorHandler = vi.fn(
+        (
+          _err: Error,
+          _req: express.Request,
+          _res: express.Response,
+          _next: express.NextFunction,
+        ) => {},
+      );
+      const app = expressAdapter.getInstance();
+      app.get('/', (_req, res) => {
+        // e.g. a timeout middleware that answered and let the request go on
+        res.status(503).send('Service Unavailable');
+        expressAdapter.render(res, 'index', { name: 'Corner Shop' });
+      });
+      app.use(errorHandler);
+
+      await request(app).get('/').expect(503, 'Service Unavailable');
+
+      await vi.waitFor(() =>
+        expect(errorHandler).toHaveBeenCalledWith(
+          expect.objectContaining({ code: 'ERR_HTTP_HEADERS_SENT' }),
+          expect.anything(),
+          expect.anything(),
+          expect.any(Function),
+        ),
+      );
+    });
+
+    it('should pass a view error to the error handler', async () => {
+      const viewError = new Error('Failed to render');
+      expressAdapter.getInstance().set(
+        'view',
+        class extends InlineView {
+          render(_options: unknown, callback: (err: Error) => void) {
+            callback(viewError);
+          }
+        },
+      );
+      const app = expressAdapter.getInstance();
+      app.get('/', (_req, res) => expressAdapter.render(res, 'index', {}));
+      app.use(
+        (
+          err: Error,
+          _req: express.Request,
+          res: express.Response,
+          _next: express.NextFunction,
+        ) => res.status(500).send(err.message),
+      );
+
+      await request(app).get('/').expect(500, 'Failed to render');
     });
   });
 
