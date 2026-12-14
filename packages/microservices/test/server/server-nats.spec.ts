@@ -883,6 +883,40 @@ describe('ServerNats', () => {
         { headers: undefined },
       );
     });
+    describe('when JSON would reduce the reply to its id', () => {
+      const respondTo = () =>
+        ({
+          data: new Uint8Array(),
+          subject: '',
+          sid: +id,
+          respond: vi.fn(),
+          reply: 'test',
+        }) as NatsMsg;
+
+      // Otherwise it would not read as a reply where it arrives
+      it.each([
+        ['undefined', undefined],
+        ['a function', () => {}],
+        ['a record without data', new NatsRecordBuilder().build()],
+      ])('should mark a value that is %s as a reply', (_, response) => {
+        const natsMsg = respondTo();
+        server.getPublisher(natsMsg, id, context)({ response });
+
+        const [body] = (natsMsg.respond as ReturnType<typeof vi.fn>).mock
+          .calls[0];
+        expect(JSON.parse(body)).toEqual({ id, isDisposed: false });
+      });
+
+      it('should send other values as before', () => {
+        const natsMsg = respondTo();
+        server.getPublisher(natsMsg, id, context)({ response: null });
+
+        expect(natsMsg.respond).toHaveBeenCalledWith(
+          JSON.stringify({ response: null, id }),
+          { headers: undefined },
+        );
+      });
+    });
     describe('when the response is a record', () => {
       const payload = JSON.stringify({
         response: { value: 'test' },

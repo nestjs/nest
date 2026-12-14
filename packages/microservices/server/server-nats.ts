@@ -1,4 +1,9 @@
-import { isObject, isPlainObject, isUndefined } from '@nestjs/common/internal';
+import {
+  isFunction,
+  isObject,
+  isPlainObject,
+  isUndefined,
+} from '@nestjs/common/internal';
 import { EventEmitter } from 'events';
 import { NATS_DEFAULT_URL, NO_MESSAGE_HANDLER } from '../constants.js';
 import { NatsContext } from '../ctx-host/nats.context.js';
@@ -254,6 +259,20 @@ export class ServerNats<
     );
   }
 
+  private isSentAsIdAlone(response: Record<string, any>) {
+    const value =
+      response.response instanceof NatsRecord
+        ? response.response.data
+        : response.response;
+    const isDroppedByJson = (val: unknown) =>
+      isUndefined(val) || isFunction(val) || typeof val === 'symbol';
+    return (
+      isDroppedByJson(value) &&
+      isDroppedByJson(response.err) &&
+      isUndefined(response.isDisposed)
+    );
+  }
+
   /**
    * Whether the packet is a reply of a Nest server, which the default
    * deserializer leaves as it is: a packet with an id that carries a
@@ -333,6 +352,12 @@ export class ServerNats<
     if (natsMsg.reply) {
       return (response: any) => {
         Object.assign(response, { id });
+        if (this.isSentAsIdAlone(response)) {
+          // A reply that JSON reduces to its id ("undefined" among the values
+          // of a stream) would not read as a reply, but as an event for the
+          // handler of the subject the requester named
+          response.isDisposed = false;
+        }
         const outgoingResponse: NatsRecord =
           this.serializer.serialize(response);
 
