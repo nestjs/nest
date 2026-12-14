@@ -1617,6 +1617,36 @@ describe('ServerRMQ', () => {
         server.sendMessage({ test: true }, 'test', '0', context),
       ).rejects.toBe(error);
     });
+    describe('when the reply record has an "expiration" RabbitMQ refuses', () => {
+      const reply = (expiration: unknown) =>
+        server.sendMessage(
+          {
+            response: new RmqRecordBuilder('data')
+              .setOptions({ expiration } as any)
+              .build(),
+          },
+          'test',
+          '0',
+          context,
+        );
+
+      it.each([-1, 1e21, 1.5, '10s', ''])(
+        'should reject instead of publishing %o',
+        async expiration => {
+          await expect(reply(expiration)).rejects.toThrow('expiration');
+          expect(channel.sendToQueue).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([0, 60000, '60000'])('should publish %o', async expiration => {
+        await reply(expiration);
+        expect(channel.sendToQueue).toHaveBeenCalledWith(
+          'test',
+          expect.any(Buffer),
+          { expiration, correlationId: '0' },
+        );
+      });
+    });
     describe('when "replyTo" or "correlationId" is too long for AMQP', () => {
       // amqplib decodes 86 bytes of invalid UTF-8 as 86 replacement
       // characters, which take 258 bytes to encode again

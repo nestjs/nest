@@ -708,6 +708,19 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     );
     const options = outgoingResponse.options;
     delete outgoingResponse.options;
+    // amqplib sends the expiration as text, and RabbitMQ closes the channel
+    // on one that is not a whole number of milliseconds ("-1", "1e+21"),
+    // which fails every reply and request in flight on it
+    if (
+      !isNil(options?.expiration) &&
+      !/^\d+$/.test(String(options.expiration))
+    ) {
+      return Promise.reject(
+        new Error(
+          'The "expiration" of the reply is not a whole number of milliseconds',
+        ),
+      );
+    }
 
     const buffer = Buffer.from(JSON.stringify(outgoingResponse));
     const sendOptions = { ...options, correlationId };
