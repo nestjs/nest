@@ -1455,6 +1455,53 @@ describe('WebSocketsController', () => {
           error.stack,
         );
       });
+
+      it('should close the client when neither its hook nor a filter could run', async () => {
+        vi.spyOn(injector, 'loadEnhancersPerContext').mockRejectedValue(
+          new Error('session lookup failed again'),
+        );
+        vi.spyOn(untypedInstance.logger, 'error').mockImplementation(
+          () => undefined,
+        );
+        const closeClient = vi.fn();
+        vi.spyOn(config, 'getIoAdapter').mockReturnValue({
+          closeClient,
+        } as any);
+        const client = {};
+
+        await instance.createRequestScopedEventHandler(
+          gatewayWrapper,
+          { providers: new Map() } as Module,
+          'moduleKey',
+          'handleConnection',
+          {},
+        )(client);
+
+        expect(closeClient).toHaveBeenCalledWith(client);
+      });
+
+      it('should not close the client when its filters handle the error', async () => {
+        vi.spyOn(injector, 'loadEnhancersPerContext').mockResolvedValue(
+          undefined,
+        );
+        vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue({
+          handle: vi.fn(),
+        } as any);
+        const closeClient = vi.fn();
+        vi.spyOn(config, 'getIoAdapter').mockReturnValue({
+          closeClient,
+        } as any);
+
+        await instance.createRequestScopedEventHandler(
+          gatewayWrapper,
+          { providers: new Map() } as Module,
+          'moduleKey',
+          'handleConnection',
+          {},
+        )({});
+
+        expect(closeClient).not.toHaveBeenCalled();
+      });
     });
 
     describe('when the client disconnects while the gateway is being resolved', () => {

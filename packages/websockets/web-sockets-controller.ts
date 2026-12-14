@@ -594,6 +594,11 @@ export class WebSocketsController {
             );
           } catch {
             this.logResolutionError(instance, methodName, err);
+            if (methodName === 'handleConnection') {
+              // Neither the hook nor a filter ran for this client, so it is
+              // closed rather than left connected without either check
+              this.config.getIoAdapter()?.closeClient?.(client);
+            }
             return;
           }
         }
