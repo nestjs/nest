@@ -110,6 +110,15 @@ class RouteHandlerObservableNotifier implements HandlerObservableNotifier {
   }
 }
 
+/**
+ * What releases a stream the handler produces once its request has settled,
+ * by the request's list of handler streams.
+ */
+const lateHandlerStreams = new WeakMap<
+  HandlerStream[],
+  (stream: HandlerStream) => void
+>();
+
 export class RouterExecutionContext {
   private readonly handlerMetadataStorage = new HandlerMetadataStorage();
   private readonly contextUtils = new ContextUtils();
@@ -668,6 +677,7 @@ export class RouterExecutionContext {
         if (!disconnected || !(err instanceof EmptyError)) {
           // An interceptor failed with a stream of the handler still in hand
           handlerStreams.forEach(destroyUnsentBody);
+          this.settleHandlerStreams(handlerStreams, destroyUnsentBody);
           throw err;
         }
       }
@@ -677,6 +687,7 @@ export class RouterExecutionContext {
         // open file) for good, also one the handler emitted that an
         // interceptor held when the chain was torn down.
         [result, ...handlerStreams].forEach(destroyUnsentBody);
+        this.settleHandlerStreams(handlerStreams, destroyUnsentBody);
         return res;
       }
       if (!isResponseHandled) {
@@ -692,6 +703,9 @@ export class RouterExecutionContext {
           req,
           res,
         );
+        this.settleHandlerStreams(handlerStreams, stream =>
+          this.releaseOnceResponseIsOver([stream], req, res),
+        );
         try {
           await (streamingBody
             ? this.responseController.stream(streamingBody, res, req, {
@@ -701,11 +715,25 @@ export class RouterExecutionContext {
         } catch (err) {
           // Not sent either, e.g. for a header value Node.js rejects
           [result, streamingBody, ...handlerStreams].forEach(destroyUnsentBody);
+          this.settleHandlerStreams(handlerStreams, destroyUnsentBody);
           throw err;
         }
       }
       return res;
     };
+  }
+
+  /**
+   * Marks the streams of a request as settled: the handler may still produce
+   * one afterwards (e.g. behind an interceptor that awaits it, once an outer
+   * timeout failed the request), which nobody reads, so it is handed to
+   * `release` instead of the list.
+   */
+  private settleHandlerStreams(
+    handlerStreams: HandlerStream[],
+    release: (stream: HandlerStream) => void,
+  ) {
+    lateHandlerStreams.set(handlerStreams, release);
   }
 
   /**
@@ -770,14 +798,18 @@ export class RouterExecutionContext {
   }
 
   private trackHandlerStream(value: unknown, handlerStreams: HandlerStream[]) {
-    if (value instanceof StreamableFile) {
-      handlerStreams.push(value);
-    } else if (isStreamingBody(value)) {
-      handlerStreams.push(value);
-      // An 'error' emitted while an interceptor awaits, before anything
-      // listens, would bring the process down.
-      listenForStreamError(value);
+    if (!(value instanceof StreamableFile) && !isStreamingBody(value)) {
+      return;
     }
+    // An 'error' emitted while an interceptor awaits, before anything
+    // listens, would bring the process down.
+    listenForStreamError(value);
+    const release = lateHandlerStreams.get(handlerStreams);
+    if (release) {
+      release(value);
+      return;
+    }
+    handlerStreams.push(value);
   }
 
   private observeHandlerResult(

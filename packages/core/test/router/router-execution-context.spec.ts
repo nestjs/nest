@@ -4,10 +4,12 @@ import {
   concatMap,
   EMPTY,
   EmptyError,
+  from,
   lastValueFrom,
   map,
   Observable,
   of,
+  race,
   ReplaySubject,
   retry,
   Subject,
@@ -1513,6 +1515,66 @@ describe('RouterExecutionContext', () => {
 
         // For the exception filters to answer
         await expect(pending).rejects.toBe(error);
+      });
+
+      describe('when the handler produces a stream after the request failed', () => {
+        // e.g. a timeout interceptor outside one that awaits the handler (a
+        // transaction), which the timeout cannot stop
+        it('should destroy it', async () => {
+          const stream = new PassThrough();
+          const timeoutError = new Error('timeout');
+          let returnFile!: (file: StreamableFile) => void;
+          const file = new Promise<StreamableFile>(
+            resolve => (returnFile = resolve),
+          );
+          vi.spyOn(contextCreator, 'getMetadata').mockReturnValue({
+            argsLength: 0,
+            fnHandleResponse: handler,
+            isSseHandler: false,
+            paramtypes: [],
+            getParamsMetadata: vi.fn().mockReturnValue([]),
+            httpStatusCode: 200,
+            hasCustomHeaders: false,
+            responseHeaders: [],
+          } as any);
+          vi.spyOn(contextCreator, 'createGuardsFn').mockReturnValue(
+            null as any,
+          );
+          vi.spyOn(contextCreator, 'createPipesFn').mockReturnValue(
+            null as any,
+          );
+          vi.spyOn(
+            (contextCreator as any).interceptorsContextCreator,
+            'create',
+          ).mockReturnValue([
+            {
+              intercept: (_, next) =>
+                race(
+                  next.handle(),
+                  throwError(() => timeoutError),
+                ),
+            },
+            {
+              intercept: (_, next) => from(lastValueFrom(next.handle())),
+            },
+          ]);
+          const proxy = contextCreator.create(
+            {} as any,
+            { apply: () => file } as any,
+            '',
+            '',
+            0,
+          );
+
+          await expect(proxy(request, response, vi.fn())).rejects.toBe(
+            timeoutError,
+          );
+          returnFile(new StreamableFile(stream));
+          await new Promise(resolve => setImmediate(resolve));
+
+          expect(adapterReplySpy).not.toHaveBeenCalled();
+          expect(stream.destroyed).toBe(true);
+        });
       });
 
       const disconnectWhileAnInterceptorHolds = async (
