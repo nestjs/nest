@@ -763,6 +763,64 @@ describe('RouterResponseController', () => {
         }),
       }) as T & { socket: EventEmitter };
 
+    describe('when the response waits for the connection', () => {
+      // A request pipelined behind an unfinished response, e.g. another event
+      // stream on the same connection
+      const createWaitingResponse = () => {
+        const request = attachSocket(new PassThrough());
+        const response = new ServerResponse(
+          request as unknown as IncomingMessage,
+        );
+        return { request, response };
+      };
+      const createConnection = () =>
+        Object.assign(new PassThrough(), {
+          setKeepAlive() {},
+          setNoDelay() {},
+          setTimeout() {},
+        });
+
+      it('should subscribe to the producer only once it gets the connection', async () => {
+        const { request, response } = createWaitingResponse();
+        let subscribed = false;
+        const events = new Observable(() => {
+          subscribed = true;
+        });
+
+        void routerResponseController.sse(
+          events,
+          response,
+          request as unknown as IncomingMessage,
+        );
+        await new Promise(resolve => setTimeout(resolve, 5));
+        expect(subscribed).toBe(false);
+
+        response.assignSocket(createConnection() as any);
+        expect(subscribed).toBe(true);
+        request.socket.emit('close');
+      });
+
+      it('should not subscribe to the producer when the client leaves first', async () => {
+        const { request, response } = createWaitingResponse();
+        let subscribed = false;
+        const events = new Observable(() => {
+          subscribed = true;
+        });
+
+        const pending = routerResponseController.sse(
+          events,
+          response,
+          request as unknown as IncomingMessage,
+        );
+        await new Promise(resolve => setImmediate(resolve));
+        request.socket.emit('close');
+        await pending;
+        response.assignSocket(createConnection() as any);
+
+        expect(subscribed).toBe(false);
+      });
+    });
+
     it('should accept only observables', async () => {
       const result = Promise.resolve('test');
       const response = new Writable();
