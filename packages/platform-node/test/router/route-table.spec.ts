@@ -233,6 +233,23 @@ describe('RouteTable', () => {
       expect(table.lookup('GET', '/docs//edit')).toBeNull();
     });
 
+    it('should not match a less specific route registered before when the most specific one leaves its wildcard empty in a path with an empty segment', () => {
+      table.add('GET', '/documents/*path', handler());
+      table.add('GET', '/documents/:section/:book{/*page}', handler());
+      table.add('GET', '/files/*path', handler());
+      table.add('GET', '/files/:id/*rest', handler());
+
+      expect(table.lookup('GET', '/documents/public/handbook//')?.seqs).toEqual(
+        [1],
+      );
+      expect(table.lookup('GET', '/files/a//')?.seqs).toEqual([3]);
+      // Without an empty segment, as before
+      expect(table.lookup('GET', '/documents/public/handbook/')?.seqs).toEqual([
+        1,
+      ]);
+      expect(table.lookup('GET', '/files/a/')?.seqs).toEqual([2]);
+    });
+
     it('should match "//" with a "/" route sharing its record with a root optional group', () => {
       const root = handler();
       // Not in the record of "/": "/*path" needs a character after the "/"

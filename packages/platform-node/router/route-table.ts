@@ -207,15 +207,31 @@ export const PARAM_TOO_LONG: RouteMatch = Object.freeze({
 
 // What `find()` returns in that case (find-my-way's onMaxParamLength result)
 const TOO_LONG = {} as FoundRoute;
-// What `find()` returns when path-to-regexp does not match what find-my-way
-// did, as for an empty parameter (see `lookup()`)
+// What `find()` returns for a wildcard the path leaves empty, without an
+// empty segment (see `emptyWildcard()` and `lookup()`): "/files/v-" for
+// "/files/v-*rest"
 const EMPTY_PARAM = {} as FoundRoute;
-// The same, for a parameter or wildcard that is a whole segment of the route:
-// the path then has an empty segment ("/users//profile" for
-// "/users/:id/profile"), or is "/" (for "/:id")
+// The same, for a wildcard that is a whole segment of the route: "/files/"
+// for "/files/*path"
 const EMPTY_SEGMENT = {} as FoundRoute;
 
 function noop() {}
+
+/**
+ * What `find()` returns for a wildcard that `path` leaves empty. In a path
+ * with an empty segment ("/docs/a//" for "/docs/:id/*page"), only the routes
+ * of the record may still match, as for an empty parameter (see `lookup()`);
+ * other paths may go to another route.
+ */
+function emptyWildcard(
+  record: RouteRecord,
+  path: string,
+  sentinel: FoundRoute,
+): FoundRoute {
+  return path.indexOf('//') === -1
+    ? sentinel
+    : { handlers: [], seqs: record.seqs, params: {}, mismatch: 'param' };
+}
 
 const GET_AND_HEAD = ['GET', 'HEAD'];
 
@@ -399,13 +415,6 @@ export class RouteTable {
   private readonly records = new Map<string, RouteRecord>();
   private readonly fallbackRoutes: FallbackRoute[] = [];
   private readonly routes: RegisteredRoute[] = [];
-  /**
-   * The routes that can match a path with an empty segment ("/a//b"), in
-   * registration order: those with a wildcard, a variant ending with "/" or
-   * holding "//", a variant in the tree as "/" (where "//" goes), or a variant
-   * find-my-way cannot express.
-   */
-  private readonly emptySegmentRoutes: RegisteredRoute[] = [];
   /** See `getPrefixSkips()`, for `lookupFirst()` and `lookupRest()`. */
   private routeSkips: number[] | undefined;
   private seq = 0;
@@ -443,22 +452,6 @@ export class RouteTable {
         ? undefined
         : expandGroups(tokens);
     const variants = expanded?.map(toFindMyWayPath) ?? [undefined];
-    // A variant ending with "/" also matches the path with one more "/"
-    // ("/a{/}" matches "/a//"), as "/" does ("//"); one find-my-way cannot
-    // express may be anything
-    if (
-      variants.some(
-        variant =>
-          variant === undefined ||
-          variant.hasWildcard ||
-          variant.trailingSlash ||
-          variant.path === '/' ||
-          variant.path.includes('//'),
-      )
-    ) {
-      this.emptySegmentRoutes.push(route);
-    }
-
     if (
       variants.some(variant => variant === undefined) ||
       variants.every(variant => variant!.trailingSlash)
@@ -675,12 +668,9 @@ export class RouteTable {
         found.seqs.map(seq => this.routes[seq]),
       );
     } else if (found === EMPTY_PARAM || found === EMPTY_SEGMENT) {
-      // A wildcard left empty: find-my-way does not look past the most
-      // specific route, while another one may match. A path with an empty
-      // segment can only match `emptySegmentRoutes`.
-      if (path.indexOf('//') !== -1) {
-        return this.lookupFirst(method, path, this.emptySegmentRoutes);
-      }
+      // A wildcard left empty, in a path without an empty segment (see
+      // `emptyWildcard()`): find-my-way does not look past the most specific
+      // route, while another one may match
       if (found === EMPTY_PARAM) {
         return this.lookupFirst(
           method,
@@ -755,7 +745,7 @@ export class RouteTable {
       for (let i = 0; i < record.wildcardSlashes; i++) {
         const slash = path.indexOf('/', start);
         if (slash === -1) {
-          return EMPTY_PARAM;
+          return emptyWildcard(record, path, EMPTY_PARAM);
         }
         start = slash + 1;
       }
@@ -768,9 +758,13 @@ export class RouteTable {
       }
       // path-to-regexp wildcards match one or more characters
       if (start === 0 || end <= start) {
-        return record.wildcardOffset > 0 || record.hasMixedSegment
-          ? EMPTY_PARAM
-          : EMPTY_SEGMENT;
+        return emptyWildcard(
+          record,
+          path,
+          record.wildcardOffset > 0 || record.hasMixedSegment
+            ? EMPTY_PARAM
+            : EMPTY_SEGMENT,
+        );
       }
       wildcard = path.slice(start, end).split('/').map(decodeSegment);
     }
