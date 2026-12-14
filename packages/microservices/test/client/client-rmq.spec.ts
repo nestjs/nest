@@ -988,6 +988,41 @@ describe('ClientRMQ', function () {
         },
       );
 
+      it.each([-1, 1.5, 1e21, '10s', '', null])(
+        'should fail the request without publishing when "expiration" is %j',
+        expiration => {
+          const callback = vi.fn();
+
+          client['publish'](
+            { pattern, data: new RmqRecord('data', { expiration } as any) },
+            callback,
+          );
+
+          expect(callback).toHaveBeenCalledExactlyOnceWith({
+            err: expect.objectContaining({
+              message: expect.stringContaining('"expiration"'),
+            }),
+          });
+          expect(sendToQueueStub).not.toHaveBeenCalled();
+          expect(client['routingMap'].size).toBe(0);
+        },
+      );
+
+      it.each([0, 60000, '60000'])(
+        'should publish a request whose "expiration" is %j',
+        expiration => {
+          const callback = vi.fn();
+
+          client['publish'](
+            { pattern, data: new RmqRecord('data', { expiration }) },
+            callback,
+          );
+
+          expect(callback).not.toHaveBeenCalled();
+          expect(sendToQueueStub.mock.calls[0][2].expiration).toBe(expiration);
+        },
+      );
+
       it('should fail the request without publishing when a header name is too long', () => {
         const callback = vi.fn();
 

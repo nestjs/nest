@@ -732,6 +732,10 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
    * properties are AMQP short strings. amqplib only throws on a longer one
    * once the channel wrapper has queued the message as unconfirmed, and the
    * wrapper then neither settles the publish nor releases the message.
+   *
+   * The `expiration` must also be a whole number of milliseconds, 0 or more:
+   * RabbitMQ closes the channel over any other value, which fails every
+   * request of this client that is waiting for a reply.
    */
   protected assertShortStrings(
     sendOptions: Record<string, any>,
@@ -758,6 +762,13 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
           assertLength('header name', name);
         }
       }
+    }
+    const { expiration } = sendOptions;
+    // amqplib sends `expiration.toString()`, so 1e21 goes out as "1e+21"
+    if (expiration !== undefined && !/^\d+$/.test(String(expiration))) {
+      throw new TypeError(
+        'The "expiration" property must be a whole number of milliseconds, 0 or more',
+      );
     }
   }
 
