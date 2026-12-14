@@ -31,6 +31,33 @@ function getArgumentsAfterRequest(hookedArgs: any[]): any[] {
   return hookedArgs.slice(1).filter(value => !isNil(value));
 }
 
+// Header names that apply to one HTTP/2 connection, not to a request
+const CONNECTION_HEADERS = new Set([
+  'connection',
+  'http2-settings',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+/**
+ * Throws for a metadata entry that `Metadata#set` accepts but Node.js refuses
+ * when the call opens its HTTP/2 stream: a connection-specific header name, a
+ * colon after the first character of the name, or a list of values.
+ * `@grpc/grpc-js` takes that refusal for a broken connection: it drops the
+ * connection every call of the client shares and tries the call again.
+ */
+function assertSendableMetadataEntry(key: string, value: unknown) {
+  const name = key.toLowerCase();
+  if (CONNECTION_HEADERS.has(name) || name.indexOf(':') > 0) {
+    throw new Error(`Metadata key "${key}" cannot be sent over HTTP/2`);
+  }
+  if (Array.isArray(value)) {
+    throw new Error(`Metadata value for key "${key}" must not be a list`);
+  }
+}
+
 // To enable type safety for gRPC. This cant be uncommented by default
 // because it would require the user to install the @grpc/grpc-js package even if they dont use gRPC
 // Otherwise, TypeScript would fail to compile the code.
@@ -391,6 +418,7 @@ export class ClientGrpcProxy
       ? maybeMetadata.clone()
       : new grpcPackage.Metadata();
     for (const [key, value] of Object.entries(packet.metadata)) {
+      assertSendableMetadataEntry(key, value);
       if (metadata.get(key).length === 0) {
         metadata.set(key, value);
       }

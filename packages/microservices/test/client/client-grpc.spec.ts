@@ -727,6 +727,30 @@ describe('ClientGrpcProxy', () => {
       expect(unary).not.toHaveBeenCalled();
     });
 
+    it.each([
+      [{ connection: 'keep-alive' }, /cannot be sent over HTTP\/2/],
+      [{ 'Keep-Alive': 'timeout=5' }, /cannot be sent over HTTP\/2/],
+      [{ upgrade: 'h2c' }, /cannot be sent over HTTP\/2/],
+      [{ 'x:y': 'value' }, /cannot be sent over HTTP\/2/],
+      [{ authorization: ['a', 'b'] }, /must not be a list/],
+    ])(
+      'should fail the call over %o, which HTTP/2 refuses for the whole connection',
+      async (entry, message) => {
+        client.setOnDispatchHook(packet => {
+          packet.metadata = entry as Record<string, string>;
+        });
+        const callerMetadata = new Metadata();
+        callerMetadata.set('x-request-id', 'caller');
+
+        await expect(
+          lastValueFrom(
+            client.createServiceMethod(grpcClient, 'find')({}, callerMetadata),
+          ),
+        ).rejects.toThrow(message);
+        expect(unary).not.toHaveBeenCalled();
+      },
+    );
+
     it('should send the metadata with a response stream call', () => {
       client.setOnDispatchHook(attachTraceId);
       const serverStream = vi.fn(() => ({ on: vi.fn() }));
