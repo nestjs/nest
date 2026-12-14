@@ -1,4 +1,4 @@
-import { HttpException } from '@nestjs/common';
+import { HttpException, IntrinsicException } from '@nestjs/common';
 import { isNil, isObject } from '@nestjs/common/utils/shared.utils.js';
 import createHttpError from 'http-errors';
 import { of, throwError } from 'rxjs';
@@ -330,6 +330,48 @@ describe('ExceptionsHandler', () => {
 
         expect(statusStub).not.toHaveBeenCalled();
         expect(jsonStub).not.toHaveBeenCalled();
+      });
+    });
+    describe('when the headers have been sent already', () => {
+      beforeEach(() => {
+        vi.spyOn(adapter, 'isHeadersSent').mockReturnValue(true);
+      });
+
+      describe.each([
+        ['an HttpException', () => new HttpException('Timeout', 408)],
+        ['an unknown error', () => new IntrinsicException('unknown')],
+      ])('and the exception is %s', (_, getException) => {
+        // e.g. a handler on "@Res()" that is still writing when a timeout
+        // interceptor fails the request
+        it('should destroy a response that has not been ended', () => {
+          const endSpy = vi.spyOn(adapter, 'end');
+          const res = { writableEnded: false, destroy: vi.fn() };
+
+          handler.next(getException(), new ExecutionContextHost([0, res]));
+
+          expect(res.destroy).toHaveBeenCalledOnce();
+          expect(endSpy).not.toHaveBeenCalled();
+        });
+
+        it('should destroy the raw response of a reply that has not been ended', () => {
+          const endSpy = vi.spyOn(adapter, 'end');
+          const raw = { writableEnded: false, destroy: vi.fn() };
+
+          handler.next(getException(), new ExecutionContextHost([0, { raw }]));
+
+          expect(raw.destroy).toHaveBeenCalledOnce();
+          expect(endSpy).not.toHaveBeenCalled();
+        });
+
+        it('should leave a response that has been ended to the adapter', () => {
+          const endSpy = vi.spyOn(adapter, 'end');
+          const res = { writableEnded: true, destroy: vi.fn() };
+
+          handler.next(getException(), new ExecutionContextHost([0, res]));
+
+          expect(res.destroy).not.toHaveBeenCalled();
+          expect(endSpy).toHaveBeenCalledWith(res);
+        });
       });
     });
     describe('when a custom filter returns something else', () => {

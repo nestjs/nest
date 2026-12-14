@@ -13,7 +13,7 @@ import { STATUS_CODES } from 'http';
 import { AbstractHttpAdapter } from '../adapters/index.js';
 import { MESSAGES } from '../constants.js';
 import { HttpAdapterHost } from '../helpers/http-adapter-host.js';
-import { isObject } from '@nestjs/common/internal';
+import { isFunction, isObject } from '@nestjs/common/internal';
 
 export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
   private static readonly logger = new Logger('ExceptionsHandler');
@@ -47,7 +47,7 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
     if (!applicationRef.isHeadersSent(response)) {
       applicationRef.reply(response, message, exception.getStatus());
     } else {
-      applicationRef.end(response);
+      this.abortResponse(response, applicationRef);
     }
   }
 
@@ -70,12 +70,37 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
     if (!applicationRef.isHeadersSent(response)) {
       applicationRef.reply(response, body, body.statusCode);
     } else {
-      applicationRef.end(response);
+      this.abortResponse(response, applicationRef);
     }
 
     if (!(exception instanceof IntrinsicException)) {
       BaseExceptionFilter.logger.error(exception);
     }
+  }
+
+  /**
+   * Closes a response whose headers have left already. The code that began
+   * the reply (e.g. a handler on "@Res()" that a timeout interceptor gave up
+   * on) is not stopped by the exception and may keep writing: ending the
+   * response would pass the partial body off as complete, and a later write
+   * to an ended response that has not finished yet emits an "error" nobody
+   * listens to. A response that is still open is destroyed instead, which
+   * discards such writes; one its writer has ended is left to finish.
+   */
+  private abortResponse(
+    response: any,
+    applicationRef: AbstractHttpAdapter | HttpServer,
+  ) {
+    // A Fastify reply keeps the Node.js response in "raw"
+    const rawResponse = response?.raw ?? response;
+    if (
+      rawResponse?.writableEnded === false &&
+      isFunction(rawResponse.destroy)
+    ) {
+      rawResponse.destroy();
+      return;
+    }
+    applicationRef.end(response);
   }
 
   public isExceptionObject(err: any): err is Error {
