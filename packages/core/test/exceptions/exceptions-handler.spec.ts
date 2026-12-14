@@ -281,7 +281,7 @@ describe('ExceptionsHandler', () => {
     // What an RPC exception filter (such as GrpcExceptionFilter) does when a
     // hybrid application binds it to its HTTP routes as a global filter
     describe('when a custom filter returns a stream', () => {
-      it('should answer as if no filter had matched', () => {
+      it('should answer as if no filter had matched', async () => {
         handler.setCustomFilters([
           {
             exceptionMetatypes: [],
@@ -292,6 +292,8 @@ describe('ExceptionsHandler', () => {
           new HttpException('Not Found', 404),
           new ExecutionContextHost([0, response]),
         );
+        // Once a filter that answers later itself would have answered
+        await new Promise(resolve => setImmediate(resolve));
 
         expect(statusStub).toHaveBeenCalledWith(404);
         expect(jsonStub).toHaveBeenCalledWith({
@@ -317,7 +319,7 @@ describe('ExceptionsHandler', () => {
     // What a GraphQL exception filter does when it is bound globally, and so
     // to the HTTP routes as well
     describe('when a custom filter returns the exception', () => {
-      it('should answer as if no filter had matched', () => {
+      it('should answer as if no filter had matched', async () => {
         handler.setCustomFilters([
           { exceptionMetatypes: [], func: (exception: unknown) => exception },
         ]);
@@ -325,6 +327,8 @@ describe('ExceptionsHandler', () => {
           new HttpException('Not Found', 404),
           new ExecutionContextHost([0, response]),
         );
+        // Once a filter that answers later itself would have answered
+        await new Promise(resolve => setImmediate(resolve));
 
         expect(statusStub).toHaveBeenCalledWith(404);
         expect(jsonStub).toHaveBeenCalledWith({
@@ -389,6 +393,38 @@ describe('ExceptionsHandler', () => {
         });
       });
     });
+    // e.g. a filter shared with GraphQL that answers HTTP with res.render(),
+    // which sends from the next tick, and returns the exception
+    describe('when a custom filter answers a little later and returns the exception', () => {
+      it.each([
+        ['on the next tick', (fn: () => void) => process.nextTick(fn)],
+        ['after an await', (fn: () => void) => void Promise.resolve().then(fn)],
+      ])('should leave the request to the filter (%s)', async (_, defer) => {
+        let headersSent = false;
+        vi.spyOn(adapter, 'isHeadersSent').mockImplementation(
+          () => headersSent,
+        );
+        const filterAnswer = vi.fn(() => (headersSent = true));
+        handler.setCustomFilters([
+          {
+            exceptionMetatypes: [],
+            func: (exception: unknown) => {
+              defer(filterAnswer);
+              return exception;
+            },
+          },
+        ]);
+        handler.next(
+          new HttpException('Not Found', 404),
+          new ExecutionContextHost([0, response]),
+        );
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(filterAnswer).toHaveBeenCalledOnce();
+        expect(statusStub).not.toHaveBeenCalled();
+        expect(jsonStub).not.toHaveBeenCalled();
+      });
+    });
     describe('when a custom filter returns something else', () => {
       // e.g. "return response.status(404).json(...)", or "return
       // stream.pipe(response)" that answers a little later
@@ -416,7 +452,11 @@ describe('ExceptionsHandler', () => {
       });
     });
     describe('when a custom filter is async', () => {
-      const settled = () => new Promise(resolve => setImmediate(resolve));
+      // The filter's promise, then the turn its own late answer gets
+      const settled = async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+      };
       const next = () =>
         handler.next(
           new HttpException('Not Found', 404),
