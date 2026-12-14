@@ -189,6 +189,33 @@ export function stripEndSlashes(path: string): string {
 export const LINE_TERMINATOR = /[\n\r\u2028\u2029]|%0[ad]|%e2%80%a[89]/i;
 
 /**
+ * U+0130 in a request path, as it is or percent-encoded: the one character
+ * whose lower case ("i" followed by a combining dot) is longer than itself.
+ */
+const LENGTHENED_BY_LOWER_CASE = /\u0130|%c4%b0/i;
+
+/**
+ * Tells whether the router lower-cases the request path into a longer one.
+ * A case-insensitive find-my-way (Fastify) looks for the static parts of a
+ * route in the lower-cased path but takes the parameters from the path as
+ * written (see `caseSensitiveParamSuffix`), and walks both with a single
+ * index. After such a character the two are one position apart, so the
+ * router misses the "/thumbnail" that follows the parameter in
+ * "/files/%C4%B0/thumbnail" and serves that path with another route than
+ * "files/:id/thumbnail" (a wildcard, for instance).
+ */
+export function isLengthenedByRouter(
+  pathname: string,
+  { caseSensitive, caseSensitiveParamSuffix }: Partial<RouteMatchingOptions>,
+): boolean {
+  return (
+    caseSensitive === false &&
+    !!caseSensitiveParamSuffix &&
+    LENGTHENED_BY_LOWER_CASE.test(pathname)
+  );
+}
+
+/**
  * Characters with a meaning in a route path (parameters, wildcards, groups),
  * and the "$" that marks an exact-match path.
  */
@@ -374,6 +401,15 @@ export function isMiddlewareRouteExcluded(
   // "/reports/1%0A.pdf" with another route. No route path holds one, so the
   // middleware runs for such a path
   if (LINE_TERMINATOR.test(pathname)) {
+    return false;
+  }
+  // The router may serve a path that it lower-cases into a longer one with
+  // another route than the excluded one, so the middleware runs for such a
+  // path as well
+  if (
+    typeof matchingOptions !== 'boolean' &&
+    isLengthenedByRouter(pathname, matchingOptions)
+  ) {
     return false;
   }
 

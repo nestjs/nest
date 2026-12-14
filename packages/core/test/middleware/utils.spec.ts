@@ -504,6 +504,41 @@ describe('middleware utils', () => {
         );
       });
     });
+    describe('when a case-insensitive router lower-cases the path into a longer one', () => {
+      const lowerCasing = {
+        caseSensitive: false,
+        ignoreTrailingSlash: false,
+        caseSensitiveParamSuffix: true,
+      };
+      const isExcluded = (url: string, options = lowerCasing) => {
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
+        return isMiddlewareRouteExcluded(
+          {},
+          mapToExcludeRoute(['files/:id/thumbnail/:size'], options),
+          adapter,
+          options,
+        );
+      };
+
+      it('should not exclude a path with U+0130, which the router may serve with another route', () => {
+        expect(isExcluded('/files/7/thumbnail/64')).toBe(true);
+        expect(isExcluded('/files/%C4%B0/thumbnail/64')).toBe(false);
+        expect(isExcluded('/files/%c4%b0/thumbnail/64')).toBe(false);
+        expect(isExcluded('/files/a%C4%B0b/thumbnail/64')).toBe(false);
+        expect(isExcluded('/files/\u0130/thumbnail/64')).toBe(false);
+        expect(isExcluded('/files/7/thumbnail/64?name=%C4%B0')).toBe(true);
+      });
+
+      it('should exclude it when the router reads the whole path as written', () => {
+        const url = '/files/%C4%B0/thumbnail/64';
+        expect(isExcluded(url, { ...lowerCasing, caseSensitive: true })).toBe(
+          true,
+        );
+        expect(
+          isExcluded(url, { ...lowerCasing, caseSensitiveParamSuffix: false }),
+        ).toBe(true);
+      });
+    });
     describe('when the router serves "/x/" with the first route that matches it', () => {
       const matchingOptions = {
         caseSensitive: true,
