@@ -543,6 +543,45 @@ describe('ParseArrayPipe', () => {
           ).rejects.toBe('lookup failed');
         });
 
+        it('should reject an invalid item whose exception has no messages', async () => {
+          class Role {
+            @IsString()
+            name: string;
+          }
+          class ArrItemWithNested {
+            @ValidateNested()
+            @Type(() => Role)
+            role: Role;
+          }
+          // Reads only the constraints of the top-level properties, so an
+          // item whose only error is nested gets an empty list
+          const exceptionFactory = vi.fn(
+            (errors: any[]) =>
+              new BadRequestException(
+                errors.flatMap(error =>
+                  typeof error === 'string'
+                    ? [error]
+                    : Object.values(error.constraints ?? {}),
+                ),
+              ),
+          );
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithNested,
+            stopAtFirstError: false,
+            exceptionFactory,
+          });
+
+          const error = await pipe
+            .transform(
+              [{ role: { name: 'user' } }, { role: { name: 1 } }] as any[],
+              {} as ArgumentMetadata,
+            )
+            .catch(err => err);
+
+          expect(error).toBeInstanceOf(BadRequestException);
+          expect(exceptionFactory).toHaveBeenLastCalledWith([]);
+        });
+
         it('should rethrow the rejection of an async constraint', async () => {
           const error = new Error('lookup failed');
           @ValidatorConstraint({ name: 'isKnown', async: true })

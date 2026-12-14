@@ -167,6 +167,10 @@ export class ParseArrayPipe implements PipeTransform {
         // strict compare to "false" to make sure
         // that this option is disabled by default
         const errors: string[] = [];
+        // An item's exception may carry no message (e.g. from a custom
+        // exception factory that reads only top-level constraints), so a
+        // failed item is recorded apart from the messages.
+        let hasInvalidItem = false;
         // The validation pipe applies "maxErrorMessagesLength" to the
         // messages of one item, and a string splits into up to one item per
         // character, so the messages of all the items count against it here.
@@ -189,6 +193,7 @@ export class ParseArrayPipe implements PipeTransform {
               // never logged.
               throw err;
             }
+            hasInvalidItem = true;
             if (remainingLength <= 0) {
               // The array is rejected either way, so the items that are left
               // are not validated.
@@ -239,7 +244,7 @@ export class ParseArrayPipe implements PipeTransform {
             }
           }
         }
-        if (errors.length > 0) {
+        if (hasInvalidItem) {
           throw this.exceptionFactory(errors as any);
         }
         return targetArray;
