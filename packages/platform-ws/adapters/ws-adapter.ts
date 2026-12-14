@@ -64,10 +64,10 @@ export type WsAdapterOptions = {
   /**
    * How many milliseconds an upgrade request for a path that no gateway serves
    * is left open when another `upgrade` listener on the same server may claim
-   * it. A socket that nothing has been written to by then is closed. Raise it
-   * when another listener answers the handshake late, for example after a slow
-   * authentication, or set it to `0` to leave such sockets to the other
-   * listeners entirely.
+   * it. A socket that no listener has both answered and started to read by
+   * then is closed. Raise it when another listener answers the handshake late,
+   * for example after a slow authentication, or set it to `0` to leave such
+   * sockets to the other listeners entirely.
    *
    * @default 1000
    */
@@ -871,13 +871,18 @@ export class WsAdapter extends AbstractWsAdapter {
             // "upgrade", so it would otherwise stay open until the client
             // hangs up. engine.io handles the same case this way. The count
             // covers the whole connection, so on a keep-alive connection it
-            // already includes the responses to earlier requests.
+            // already includes the responses to earlier requests, but not one
+            // to a request sent in the same read as the upgrade that a route
+            // answers later. So a write alone does not show a claim: the
+            // listener that takes the socket over also reads from it, while
+            // Node hands it over with no reader.
             const writtenBeforeUpgrade = (socket as Socket).bytesWritten;
             setTimeout(() => {
-              if (
-                socket.writable &&
-                (socket as Socket).bytesWritten <= writtenBeforeUpgrade
-              ) {
+              const isClaimed =
+                (socket as Socket).bytesWritten > writtenBeforeUpgrade &&
+                (socket.listenerCount('data') > 0 ||
+                  socket.listenerCount('readable') > 0);
+              if (socket.writable && !isClaimed) {
                 socket.destroy();
               }
             }, this.unclaimedUpgradeTimeout).unref();

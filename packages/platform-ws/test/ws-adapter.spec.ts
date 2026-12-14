@@ -913,11 +913,23 @@ describe('WsAdapter', () => {
 
       it('should keep the socket of an upgrade request that another listener answered', async () => {
         const { adapter, socket } = upgrade(0);
-        // the other listener's handshake response
+        // the other listener's handshake response, and its reader
         socket.bytesWritten += 129;
+        socket.on('data', () => undefined);
 
         vi.advanceTimersByTime(1000);
         expect(socket.destroy).not.toHaveBeenCalled();
+
+        await adapter.dispose();
+      });
+
+      it('should close a socket written to after the upgrade that nobody reads', async () => {
+        const { adapter, socket } = upgrade(0);
+        // a route's late response to a request sent in the same read
+        socket.bytesWritten += 124;
+
+        vi.advanceTimersByTime(1000);
+        expect(socket.destroy).toHaveBeenCalledOnce();
 
         await adapter.dispose();
       });
@@ -935,6 +947,7 @@ describe('WsAdapter', () => {
       it('should keep an answered socket that arrives with bytes already written', async () => {
         const { adapter, socket } = upgrade(124);
         socket.bytesWritten += 129;
+        socket.on('data', () => undefined);
 
         vi.advanceTimersByTime(1000);
         expect(socket.destroy).not.toHaveBeenCalled();
