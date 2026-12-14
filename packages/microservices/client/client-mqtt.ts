@@ -34,6 +34,7 @@ import {
   loadPackage,
   loadPackageSync,
   isObject,
+  isString,
 } from '@nestjs/common/internal';
 import { createRequire } from 'module';
 
@@ -49,6 +50,39 @@ type MqttClient = any;
 // Control characters (U+0000 included) and noncharacters, which the MQTT
 // specification lets a broker close the connection over
 const MQTT_DISALLOWED_TOPIC_CHARACTERS = /[\p{Cc}\p{Noncharacter_Code_Point}]/u;
+
+/**
+ * Throws for an MQTT 5 string property longer than a two-byte length allows.
+ * mqtt-packet writes such a string without a check and throws halfway
+ * through the packet; at QoS 1 and 2, mqtt.js has stored the packet by then
+ * and sends it again, and throws again, on every reconnect.
+ */
+function assertPropertyLengths(properties: Record<string, any> | undefined) {
+  const assertLength = (name: string, value: unknown) => {
+    const length = isString(value)
+      ? Buffer.byteLength(value)
+      : Buffer.isBuffer(value)
+        ? value.length
+        : 0;
+    if (length > MQTT_MAX_TOPIC_LENGTH) {
+      throw new Error(
+        `The MQTT 5 ${name} must not be longer than ${MQTT_MAX_TOPIC_LENGTH} bytes`,
+      );
+    }
+  };
+  if (!properties) {
+    return;
+  }
+  assertLength('"contentType" property', properties.contentType);
+  assertLength('"responseTopic" property', properties.responseTopic);
+  assertLength('"correlationData" property', properties.correlationData);
+  for (const [name, value] of Object.entries(properties.userProperties ?? {})) {
+    assertLength('user property name', name);
+    for (const item of Array.isArray(value) ? value : [value]) {
+      assertLength('user property value', item);
+    }
+  }
+}
 
 /**
  * @publicApi
@@ -633,6 +667,10 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
           ...options.properties?.userProperties,
         },
       };
+    }
+    // MQTT 3 has no properties, so mqtt-packet does not write them
+    if (this.options?.protocolVersion === 5) {
+      assertPropertyLengths(options.properties);
     }
     return options;
   }

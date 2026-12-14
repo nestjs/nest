@@ -347,6 +347,78 @@ describe('ClientMqtt', () => {
       });
     });
 
+    describe('MQTT 5 properties longer than 65535 bytes', () => {
+      const tooLong = 'a'.repeat(65536);
+
+      it.each([
+        ['contentType', { contentType: tooLong }],
+        ['responseTopic', { responseTopic: tooLong }],
+        ['correlationData', { correlationData: Buffer.alloc(65536) }],
+        ['a user property name', { userProperties: { [tooLong]: 'value' } }],
+        ['a user property value', { userProperties: { name: tooLong } }],
+        [
+          'a listed user property value',
+          { userProperties: { name: ['a', tooLong] } },
+        ],
+      ])(
+        'should fail the request over %s without publishing',
+        (_, properties) => {
+          untypedClient.options.protocolVersion = 5;
+          msg.data = new MqttRecord('data', { qos: 1, properties });
+          const callback = vi.fn();
+
+          client['publish'](msg, callback);
+
+          expect(callback).toHaveBeenCalledExactlyOnceWith({
+            err: expect.objectContaining({
+              message: expect.stringContaining('longer than 65535 bytes'),
+            }),
+          });
+          expect(publishSpy).not.toHaveBeenCalled();
+          expect(client['routingMap'].size).toBe(0);
+        },
+      );
+
+      it('should fail an event over one without publishing it', async () => {
+        untypedClient.options.protocolVersion = 5;
+
+        await expect(
+          client['dispatchEvent']({
+            pattern,
+            data: new MqttRecord('data', {
+              properties: { contentType: tooLong },
+            }),
+          }),
+        ).rejects.toThrow('longer than 65535 bytes');
+        expect(publishSpy).not.toHaveBeenCalled();
+      });
+
+      it('should publish properties of 65535 bytes', () => {
+        untypedClient.options.protocolVersion = 5;
+        const longest = 'a'.repeat(65535);
+        msg.data = new MqttRecord('data', {
+          properties: {
+            contentType: longest,
+            userProperties: { [longest]: longest },
+          },
+        });
+
+        client['publish'](msg, vi.fn());
+
+        expect(publishSpy).toHaveBeenCalledOnce();
+      });
+
+      it('should leave them to MQTT 3, which does not send them', () => {
+        msg.data = new MqttRecord('data', {
+          properties: { contentType: tooLong },
+        });
+
+        client['publish'](msg, vi.fn());
+
+        expect(publishSpy).toHaveBeenCalledOnce();
+      });
+    });
+
     describe('packet metadata', () => {
       it('should send it as MQTT 5 user properties, and not in the payload', () => {
         untypedClient.options.protocolVersion = 5;
