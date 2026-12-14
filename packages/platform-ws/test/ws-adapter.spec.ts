@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { EventEmitter, once } from 'events';
 import { createServer } from 'http';
 import { type AddressInfo, connect } from 'net';
@@ -259,6 +260,24 @@ describe('WsAdapter', () => {
         // the replies are out, whatever else may still be queued
         client.sendCallbacks[1]();
         expect(client.resume).toHaveBeenCalledTimes(1);
+      });
+
+      it('should resume a client in the async context it was bound in', () => {
+        const storage = new AsyncLocalStorage<string>();
+        const client = pausableClient();
+        client.resume = vi.fn(() => resumedIn.push(storage.getStore()));
+        const resumedIn: (string | undefined)[] = [];
+        storage.run('client', () =>
+          bindHandler(new WsAdapter(), client, () => 'reply'),
+        );
+
+        client.bufferedAmount = 2 * 1024 * 1024;
+        client.emit('message', frame({ event: 'event' }));
+        expect(client.pause).toHaveBeenCalledTimes(1);
+
+        // e.g. the write callback of a reply to another client
+        storage.run('another client', () => client.sendCallbacks[0]());
+        expect(resumedIn).toEqual(['client']);
       });
 
       it('should stop reading from a client while its messages wait for their turn', () => {

@@ -1,5 +1,6 @@
 import { type INestApplicationContext, Logger } from '@nestjs/common';
 import { AbstractWsAdapter } from '@nestjs/websockets';
+import { AsyncResource } from 'async_hooks';
 import * as http from 'http';
 import type { Socket } from 'net';
 import type { Duplex } from 'stream';
@@ -456,6 +457,7 @@ export class WsAdapter extends AbstractWsAdapter {
         client.ping?.();
       }
     };
+    const clientScope = new AsyncResource('WsAdapter.client');
     const updatePaused = () => {
       const shouldPause =
         isBacklogged ||
@@ -476,7 +478,10 @@ export class WsAdapter extends AbstractWsAdapter {
       if (isPaused && pauseRequests === 1) {
         client.pause?.();
       } else if (!isPaused && pauseRequests === 0) {
-        client.resume?.();
+        // Frames read while the client was paused are emitted from here, in
+        // the async context of whatever let it go on, e.g. a write callback
+        // of another client's reply, so it is resumed in its own
+        clientScope.runInAsyncScope(() => client.resume?.());
       }
     };
 
