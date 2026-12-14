@@ -1527,6 +1527,29 @@ describe('ServerKafka', () => {
       expect(endHook).toHaveBeenCalledOnce();
     });
 
+    it('should answer with an unknown error when the exception filter fails', async () => {
+      const loggerErrorSpy = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => {});
+      const filterError = Object.assign(new Error('filter failed'), {
+        path: '/srv/data/orders',
+      });
+      const endHook = bindHandler(() => Promise.reject(filterError), {
+        isEventHandler: false,
+      });
+
+      await server.handleMessage(payload);
+      await flushPublishes();
+
+      expect(producerSend).toHaveBeenCalledOnce();
+      const [{ messages }] = producerSend.mock.calls[0];
+      expect(
+        JSON.parse(messages[0].headers[KafkaHeaders.NEST_ERR].toString()),
+      ).toEqual({ status: 'error', message: 'Internal server error' });
+      expect(loggerErrorSpy).toHaveBeenCalledWith(filterError);
+      expect(endHook).toHaveBeenCalledOnce();
+    });
+
     it('should not run the end hook when there is no message handler', async () => {
       const endHook = bindHandler(async () => 'plain', {
         isEventHandler: false,

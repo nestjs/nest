@@ -15,6 +15,7 @@ import {
   NO_EVENT_HANDLER,
   NO_MESSAGE_HANDLER,
 } from '../constants.js';
+import { handleExceptionFilterFailure } from '../context/rpc-proxy.js';
 import { KafkaContext } from '../ctx-host/index.js';
 import { KafkaRequestDeserializer } from '../deserializers/kafka-request.deserializer.js';
 import { KafkaHeaders, Transport } from '../enums/index.js';
@@ -529,9 +530,14 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     return this.handleRequest(
       kafkaContext,
       async () => {
-        const response$ = this.transformToObservable(
+        // The handler's promise rejects with what an exception filter threw,
+        // which no filter has handled. It is answered as an unknown error, as
+        // on the other transports. Rejecting here instead would make kafkajs
+        // deliver the message again once it has been answered.
+        const result = await Promise.resolve(
           handler(packet.data, kafkaContext),
-        );
+        ).catch(handleExceptionFilterFailure);
+        const response$ = this.transformToObservable(result);
 
         const replyStream$ =
           await this.combineStreamsAndThrowIfRetriable(response$);
