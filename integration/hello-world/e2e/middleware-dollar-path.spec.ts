@@ -85,6 +85,33 @@ describe.each([
       .expect(200, 'usd-legacy');
   });
 
+  it.each([
+    ['a plain string', '*path/usd$'],
+    ['a route', { path: '*path/usd$', method: RequestMethod.GET }],
+    ['an optional group', '{:group}/usd$'],
+  ] as const)(
+    'should run on the "$" route bound by %s that starts with a wildcard',
+    async (__, route) => {
+      await createApp(route);
+      await request(app.getHttpServer())
+        .get('/prices/usd$')
+        .expect(200, MIDDLEWARE_VALUE);
+      await request(app.getHttpServer())
+        .get('/prices/usd')
+        .expect(200, 'usd-legacy');
+    },
+  );
+
+  it('should run on the "$" route bound by a wildcard under a global prefix', async () => {
+    await createApp('*path/usd$', 'api');
+    await request(app.getHttpServer())
+      .get('/api/prices/usd$')
+      .expect(200, MIDDLEWARE_VALUE);
+    await request(app.getHttpServer())
+      .get('/api/prices/usd')
+      .expect(200, 'usd-legacy');
+  });
+
   it('should run on the "$" route under a global prefix', async () => {
     await createApp(PricesController, 'api');
     await request(app.getHttpServer())

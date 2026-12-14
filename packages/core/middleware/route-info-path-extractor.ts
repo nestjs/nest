@@ -72,17 +72,20 @@ export class RouteInfoPathExtractor {
       const wildcardVersionPaths = versionPaths.includes('')
         ? []
         : versionPaths;
+      // The route's own path may really end in "$" ("*branch/totals/US$") and
+      // gets the slash; the exact-match marks built below are left as they are.
+      const routePath = escapeEndOfPath(addLeadingSlash(path));
       const entries =
         wildcardVersionPaths.length > 0
           ? wildcardVersionPaths
               .map(versionPath => [
                 this.prefixPath + versionPath + '$',
-                this.prefixPath + versionPath + addLeadingSlash(path),
+                this.prefixPath + versionPath + routePath,
               ])
               .flat()
           : this.prefixPath
-            ? [this.prefixPath + '$', this.prefixPath + addLeadingSlash(path)]
-            : [addLeadingSlash(path)];
+            ? [this.prefixPath + '$', this.prefixPath + routePath]
+            : [routePath];
 
       if (!Array.isArray(this.excludedGlobalPrefixRoutes)) {
         return entries;

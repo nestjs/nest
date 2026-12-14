@@ -1102,4 +1102,32 @@ describe('RouteInfoPathExtractor - paths ending in "$"', () => {
       }),
     ).toEqual(['/api$', '/api/{*path}', '/health$/']);
   });
+
+  it('should add a slash to a path that starts with a wildcard and ends in "$"', () => {
+    const mount = (
+      path: string,
+      configure?: (config: ApplicationConfig) => void,
+    ) => {
+      const appConfig = new ApplicationConfig();
+      configure?.(appConfig);
+      return new RouteInfoPathExtractor(appConfig).extractPathsFrom({
+        path,
+        method: RequestMethod.GET,
+        version: '1',
+      });
+    };
+
+    expect(mount('/*branch/totals/US$')).toEqual(['/*branch/totals/US$/']);
+    expect(mount('/{*path}/US$')).toEqual(['/{*path}/US$/']);
+    expect(mount('/{:region}/US$')).toEqual(['/{:region}/US$/']);
+    expect(
+      mount('/*branch/totals/US$', config => config.setGlobalPrefix('api')),
+    ).toEqual(['/api$', '/api/*branch/totals/US$/']);
+    expect(
+      mount('/*branch/totals/US$', config => {
+        config.setGlobalPrefix('api');
+        config.enableVersioning({ type: VersioningType.URI });
+      }),
+    ).toEqual(['/api/v1$', '/api/v1/*branch/totals/US$/']);
+  });
 });
