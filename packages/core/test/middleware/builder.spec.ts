@@ -255,6 +255,52 @@ describe('MiddlewareBuilder', () => {
           ]);
         });
 
+        it.each(['{/:lang}', '{/:lang}{/:page}', '{/*path}'])(
+          'should not remove the root route next to "%s"',
+          path => {
+            // An empty match of the route plus a trailing slash is all that
+            // makes it reach "/", and the root route is served at "//" as well
+            const routes = [
+              { path: '/', method: RequestMethod.GET },
+              { path, method: RequestMethod.GET },
+            ];
+            configProxy.forRoutes(...routes);
+
+            expect(builder.build()[0].forRoutes).toEqual(routes);
+          },
+        );
+
+        it('should not remove the root route of a controller next to a controller at an optional parameter', () => {
+          @Controller()
+          class RootController {
+            @Get()
+            findAll() {}
+          }
+
+          @Controller('{/:lang}')
+          class LocalizedController {
+            @Get()
+            findPage() {}
+          }
+          configProxy.forRoutes(RootController, LocalizedController);
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/', method: RequestMethod.GET },
+            { path: '{/:lang}/', method: RequestMethod.GET },
+          ]);
+        });
+
+        it('should remove the root route covered by a route that matches it without a trailing slash', () => {
+          configProxy.forRoutes(
+            { path: '/', method: RequestMethod.GET },
+            { path: '/{:lang}', method: RequestMethod.GET },
+          );
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/{:lang}', method: RequestMethod.GET },
+          ]);
+        });
+
         it('should not remove a route of another version than the parameterized one', () => {
           const routes = [
             { path: '/accounts/:id', method: RequestMethod.GET, version: '1' },
