@@ -275,6 +275,17 @@ describe('ParseDatePipe', () => {
         }
       });
 
+      it('should read a day-first date with a long month name', () => {
+        const letters = 'a'.repeat(200_000);
+
+        expect(() => target.transform(`30 Feb${letters} 2024`)).toThrow(
+          BadRequestException,
+        );
+        // No month-name pattern reads it: the year follows the letters
+        const value = `1 Jan${letters}2024`;
+        expect(target.transform(value)).toEqual(new Date(value));
+      });
+
       it('should throw for a day past its month end in a numeric date without a year', () => {
         for (const value of [
           '2/30',
