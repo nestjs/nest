@@ -191,6 +191,10 @@ export class WsAdapter extends AbstractWsAdapter {
   // The HTTP servers created for gateways on a port of their own without a
   // path, by the server of each
   private readonly ownHttpServers = new WeakMap<object, http.Server>();
+  private readonly closingHttpServers = new WeakMap<
+    http.Server,
+    Promise<void>
+  >();
   private readonly clientClosing = new WeakSet<object>();
   private readonly clientActiveHandlers = new WeakMap<object, number>();
   private readonly clientPendingReplies = new WeakMap<object, number>();
@@ -301,6 +305,9 @@ export class WsAdapter extends AbstractWsAdapter {
       }),
     );
     this.ownHttpServers.set(wsServer, httpServer);
+    // ws does not close a server it was given, and a gateway may close its
+    // server by itself, which used to free the port
+    wsServer.once(CLOSE_EVENT, () => void this.closeOwnHttpServer(httpServer));
     httpServer.listen(port, wsOptions.host, wsOptions.backlog);
     return wsServer;
   }
@@ -745,10 +752,12 @@ export class WsAdapter extends AbstractWsAdapter {
    * clients are no longer connections of the HTTP server.
    */
   private closeOwnHttpServer(httpServer: http.Server): Promise<void> {
-    const closed = new Promise<void>(resolve =>
-      httpServer.close(() => resolve()),
-    );
-    httpServer.closeAllConnections?.();
+    let closed = this.closingHttpServers.get(httpServer);
+    if (!closed) {
+      closed = new Promise<void>(resolve => httpServer.close(() => resolve()));
+      this.closingHttpServers.set(httpServer, closed);
+      httpServer.closeAllConnections?.();
+    }
     return closed;
   }
 

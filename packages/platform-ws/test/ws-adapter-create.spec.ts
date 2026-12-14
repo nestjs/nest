@@ -245,6 +245,20 @@ describe('WsAdapter on a port of its own', () => {
     },
   );
 
+  it('should free the port when the gateway closes its server by itself', async () => {
+    const adapter = new WsAdapter();
+    const port = await getFreePort();
+    const server = adapter.create(port, { host: '127.0.0.1' });
+    await once(server, 'listening');
+
+    await new Promise(resolve => server.close(resolve));
+
+    const httpServer = adapter['ownHttpServers'].get(server);
+    await adapter['closingHttpServers'].get(httpServer);
+    expect(httpServer.listening).toBe(false);
+    await adapter.close(server);
+  });
+
   it('should still serve a client and answer other requests with 426 without a path', async () => {
     const adapter = new WsAdapter();
     const port = await getFreePort();
