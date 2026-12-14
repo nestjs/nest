@@ -313,8 +313,12 @@ function readingAhead<T>(iterator: AsyncIterator<T>) {
  * not followed by an empty line: the parse loop would then wait after the
  * client is gone, and the files stored so far would never be removed. The
  * connection's `close` is watched, as the request's own is emitted once its
- * body has been read. Returns the promise, which is only awaited while the
- * parse loop waits for a part, and a function that stops watching.
+ * body has been read. The connection may be closed before the watch starts
+ * (e.g. the client left while a guard or an interceptor bound earlier was
+ * awaited): neither it nor its request emits `close` a second time, so the
+ * promise is then rejected right away. Returns the promise, which is only
+ * awaited while the parse loop waits for a part, and a function that stops
+ * watching.
  */
 function rejectWhenDisconnected(raw: IncomingMessage) {
   const socket = raw?.socket;
@@ -329,7 +333,11 @@ function rejectWhenDisconnected(raw: IncomingMessage) {
           busboyExceptions.MULTIPART_UNEXPECTED_END_OF_FORM,
         ),
       );
-    socket.once('close', onClose);
+    if (socket.destroyed) {
+      onClose();
+    } else {
+      socket.once('close', onClose);
+    }
   });
   disconnected.catch(() => undefined);
   return { disconnected, stop: () => socket.off('close', onClose) };

@@ -18,7 +18,7 @@ import {
 } from '@nestjs/common';
 import { createHash } from 'crypto';
 import multer from 'multer';
-import { throwError, timeout } from 'rxjs';
+import { finalize, throwError, timeout } from 'rxjs';
 import type { Readable } from 'stream';
 import type { UploadApi } from './upload-api.js';
 
@@ -88,6 +88,24 @@ class TimeoutInterceptor implements NestInterceptor {
         with: () => throwError(() => new RequestTimeoutException()),
       }),
     );
+  }
+}
+
+/** The requests that `AfterDisconnectInterceptor` is still waiting to end. */
+export const requestsInFlight = new Set<unknown>();
+
+/**
+ * Waits for the client to disconnect before it passes the request on, which
+ * is what an interceptor (or a guard) awaiting anything may end up doing, and
+ * then counts on the request ending one way or another.
+ */
+class AfterDisconnectInterceptor implements NestInterceptor {
+  async intercept(context: ExecutionContext, next: CallHandler) {
+    const req = context.switchToHttp().getRequest();
+    requestsInFlight.add(req);
+    const { socket } = req.raw ?? req;
+    await new Promise(resolve => socket.once('close', resolve));
+    return next.handle().pipe(finalize(() => requestsInFlight.delete(req)));
   }
 }
 
@@ -257,6 +275,27 @@ export function createUploadModule(
     )
     diskTimeout(@UploadedFiles() files: any) {
       return { files: describeFiles(files) };
+    }
+
+    // The upload interceptor only gets the request after its client left.
+    @Post('after-disconnect')
+    @UseInterceptors(
+      AfterDisconnectInterceptor,
+      api.FilesInterceptor('docs', 5, { dest: uploadDir }),
+    )
+    afterDisconnect(@UploadedFiles() files: any) {
+      return { files: describeFiles(files) };
+    }
+
+    @Post('after-disconnect-stream')
+    @UseInterceptors(
+      AfterDisconnectInterceptor,
+      api.FileStreamInterceptor
+        ? api.FileStreamInterceptor('docs')
+        : api.FileInterceptor('docs'),
+    )
+    afterDisconnectStream(@UploadedFile() file: any, @Body() body: any) {
+      return describeUpload(file, body);
     }
 
     // A pipe rejects the request after the files were stored, so the route

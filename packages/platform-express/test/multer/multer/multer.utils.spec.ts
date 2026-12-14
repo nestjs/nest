@@ -4,7 +4,7 @@ import {
   PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
-import { EventEmitter } from 'events';
+import { EventEmitter, once } from 'events';
 import multer from 'multer';
 import {
   busboyExceptions,
@@ -613,6 +613,47 @@ describe('runMulter', () => {
     res.end();
     await tick();
     expect(req.destroyed).toBe(false);
+  });
+
+  describe('when the request has closed before multer is run', () => {
+    const closedRequest = async () => {
+      const req = new PassThrough();
+      req.destroy();
+      await once(req, 'close');
+      return req;
+    };
+
+    it('should fail, as multer waits for an event of the request', async () => {
+      const req = await closedRequest();
+      const waitForClose: Parameters<typeof runMulter>[0] = (r, _res, next) =>
+        r.once('close', () => next());
+      await expect(runMulter(waitForClose, req, response())).rejects.toThrow(
+        'Request closed',
+      );
+    });
+
+    it('should settle with what multer calls back with at once', async () => {
+      const req = await closedRequest();
+      await expect(
+        runMulter((_req, _res, next) => next(), req, response()),
+      ).resolves.toBeUndefined();
+      const error = new multer.MulterError('LIMIT_FILE_SIZE', 'f');
+      await expect(
+        runMulter((_req, _res, next) => next(error), req, response()),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+    });
+
+    it('should leave a request that was read to its end to multer', async () => {
+      const req = new PassThrough();
+      req.end();
+      req.resume();
+      await once(req, 'close');
+      let next!: (err?: any) => void;
+      const result = runMulter((_req, _res, n) => (next = n), req, response());
+      await tick();
+      next();
+      await expect(result).resolves.toBeUndefined();
+    });
   });
 });
 

@@ -235,6 +235,29 @@ describe('FileStreamInterceptor', () => {
     });
   });
 
+  describe('when the client has disconnected before the form is parsed', () => {
+    it('should fail at once, as the connection does not close again', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([]);
+      const socket = Object.assign(new EventEmitter(), { destroyed: true });
+      req.raw.socket = socket;
+      // Nothing comes out of a request destroyed before it was read: the
+      // parser is handed no part, and the form never ends either.
+      req.parts = () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => new Promise(() => undefined),
+        }),
+      });
+
+      await expect(
+        target.intercept(createContext(req, createReply()), handler),
+      ).rejects.toEqual(
+        new BadRequestException('Multipart: Unexpected end of form'),
+      );
+      expect(socket.listenerCount('close')).toBe(0);
+    });
+  });
+
   describe('when the handler leaves the stream unread', () => {
     it('should discard the rest of the body before responding', async () => {
       const target = new (FileStreamInterceptor('upload'))();

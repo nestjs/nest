@@ -249,9 +249,18 @@ export async function runMulter(
     }
   });
   try {
-    await new Promise<void>((resolve, reject) =>
-      middleware(req, res, (err: any) => (err ? reject(err) : resolve())),
-    );
+    await new Promise<void>((resolve, reject) => {
+      const next = (err?: any) => (err ? reject(err) : resolve());
+      middleware(req, res, next);
+      // multer hears of a request closing early through the request's events
+      // alone, and fails it then. A request closed beforehand (e.g. while a
+      // guard or an interceptor bound earlier was awaited) emits nothing
+      // more, so multer would never call back: fail it here, as multer does,
+      // unless multer has settled it already.
+      if (req?.destroyed && !req.readableEnded) {
+        next(new Error('Request closed'));
+      }
+    });
   } catch (error) {
     // Mapped here rather than in multer's callback, which multer calls from
     // events of the request, where nothing would catch a throw.
