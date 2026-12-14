@@ -1,5 +1,15 @@
 import { ExecutionContextHost } from '@nestjs/core/helpers/execution-context-host.js';
-import { firstValueFrom, lastValueFrom, Observable, of, toArray } from 'rxjs';
+import { AsyncLocalStorage } from 'async_hooks';
+import {
+  catchError,
+  defer,
+  firstValueFrom,
+  lastValueFrom,
+  Observable,
+  of,
+  throwError,
+  toArray,
+} from 'rxjs';
 import { CallHandler, Injectable, UseGuards, UsePipes } from '../../../common';
 import { CUSTOM_ROUTE_ARGS_METADATA } from '../../../common/constants';
 import { ApplicationConfig } from '../../../core/application-config';
@@ -1006,6 +1016,138 @@ describe('RpcContextCreator', () => {
       }
 
       expect(correlationIdInGuard).toBe('test-id-123');
+    });
+
+    it('should run the hooks behind a hook that calls "next()" again', async () => {
+      const order: string[] = [];
+      let attempts = 0;
+      const retryHook = (_ctx: any, next: () => Observable<unknown>) =>
+        next().pipe(catchError(() => next()));
+      const checkHook = (_ctx: any, next: () => Observable<unknown>) => {
+        order.push('check');
+        return ++attempts === 1 ? throwError(() => new Error('once')) : next();
+      };
+      const creator = makeCreatorWithHooks([retryHook, checkHook]);
+
+      const proxy = creator.create(instance, instance.test, module, 'test');
+      const result = await proxy('data');
+
+      await expect(firstValueFrom(result as Observable<unknown>)).resolves.toBe(
+        false,
+      );
+      expect(order).toEqual(['check', 'check']);
+    });
+
+    describe('when a hook sets up an AsyncLocalStorage store', () => {
+      const als = new AsyncLocalStorage<string>();
+
+      class Controller {
+        handle() {
+          return als.getStore();
+        }
+      }
+
+      function createProxy(hooks: any[], seenByGuard: (string | undefined)[]) {
+        const container: any = new NestContainer();
+        const localRpcProxy = new RpcProxy();
+        vi.spyOn(localRpcProxy, 'create').mockImplementation(a => a);
+        const localGuardsContextCreator = new GuardsContextCreator(container);
+        vi.spyOn(localGuardsContextCreator, 'create').mockReturnValue([
+          {
+            canActivate: () => {
+              seenByGuard.push(als.getStore());
+              return true;
+            },
+          },
+        ] as any);
+
+        const controller = new Controller();
+        return new RpcContextCreator(
+          localRpcProxy,
+          new ExceptionFiltersContext(
+            container,
+            new ApplicationConfig() as any,
+          ),
+          new PipesContextCreator(container) as any,
+          new PipesConsumer() as any,
+          localGuardsContextCreator as any,
+          new GuardsConsumer() as any,
+          new InterceptorsContextCreator(container) as any,
+          new InterceptorsConsumer() as any,
+          { getGlobalPreRequestHooks: () => hooks } as any,
+        ).create(controller, controller.handle as any, module, 'handle');
+      }
+
+      // As a transport does: the proxy is called in one async context and the
+      // response it resolves to is subscribed to in another one
+      const callIn = (store: string, proxy: (...args: any[]) => any) =>
+        als.run(store, () => proxy('data')) as Promise<Observable<unknown>>;
+      const subscribeIn = (store: string, response$: Observable<unknown>) =>
+        als.run(store, () => firstValueFrom(response$));
+
+      it('should run the guards and the handler in the store entered with "enterWith()"', async () => {
+        const seenByGuard: (string | undefined)[] = [];
+        const hook = (_ctx: any, next: () => Observable<unknown>) => {
+          als.enterWith('from-hook');
+          return next();
+        };
+        const proxy = createProxy([hook], seenByGuard);
+
+        const response$ = await callIn('caller', proxy);
+
+        expect(await subscribeIn('subscriber', response$)).toBe('from-hook');
+        expect(seenByGuard).toEqual(['from-hook']);
+      });
+
+      it('should run the guards and the handler in the store "next()" was called in', async () => {
+        const seenByGuard: (string | undefined)[] = [];
+        const hook = (_ctx: any, next: () => Observable<unknown>) =>
+          als.run('from-hook', () => next());
+        const proxy = createProxy([hook], seenByGuard);
+
+        const response$ = await callIn('caller', proxy);
+
+        expect(await subscribeIn('subscriber', response$)).toBe('from-hook');
+        expect(seenByGuard).toEqual(['from-hook']);
+      });
+
+      it('should keep the store of each message when the responses are subscribed to afterwards', async () => {
+        const seenByGuard: (string | undefined)[] = [];
+        let calls = 0;
+        const hook = (_ctx: any, next: () => Observable<unknown>) => {
+          als.enterWith(`from-hook-${++calls}`);
+          return next();
+        };
+        const proxy = createProxy([hook], seenByGuard);
+
+        const first$ = await callIn('caller', proxy);
+        const second$ = await callIn('caller', proxy);
+
+        expect(await subscribeIn('subscriber', first$)).toBe('from-hook-1');
+        expect(await subscribeIn('subscriber', second$)).toBe('from-hook-2');
+        expect(seenByGuard).toEqual(['from-hook-1', 'from-hook-2']);
+      });
+
+      it('should subscribe to what a hook returns in the store that hook entered', async () => {
+        const seenByGuard: (string | undefined)[] = [];
+        const seenByLazyHook: (string | undefined)[] = [];
+        const hook = (_ctx: any, next: () => Observable<unknown>) => {
+          als.enterWith('from-hook');
+          return defer(() => next());
+        };
+        const lazyHook = (_ctx: any, next: () => Observable<unknown>) =>
+          defer(() => {
+            seenByLazyHook.push(als.getStore());
+            return next();
+          });
+        const proxy = createProxy([hook, lazyHook], seenByGuard);
+
+        const response$ = await callIn('caller', proxy);
+
+        expect(await subscribeIn('subscriber', response$)).toBe('from-hook');
+        expect(seenByLazyHook).toEqual(['from-hook']);
+        expect(seenByGuard).toEqual(['from-hook']);
+      });
     });
   });
 });
