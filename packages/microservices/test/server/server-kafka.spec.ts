@@ -1527,6 +1527,59 @@ describe('ServerKafka', () => {
       expect(endHook).toHaveBeenCalledOnce();
     });
 
+    describe('when a retriable exception fails the stream after its first value', () => {
+      const replyErrors = () =>
+        producerSend.mock.calls.map(([{ messages }]) =>
+          messages[0].headers[KafkaHeaders.NEST_ERR]
+            ? JSON.parse(messages[0].headers[KafkaHeaders.NEST_ERR].toString())
+            : undefined,
+        );
+
+      it('should answer what it holds as the default filter does', async () => {
+        bindHandler(
+          async () =>
+            concat(
+              of('first'),
+              throwError(
+                () => new KafkaRetriableException({ code: 'UNAVAILABLE' }),
+              ),
+            ),
+          { isEventHandler: false },
+        );
+
+        await server.handleMessage(payload);
+        await flushPublishes();
+
+        expect(replyErrors()).toEqual([undefined, { code: 'UNAVAILABLE' }]);
+      });
+
+      it('should answer with an unknown error when it holds an error', async () => {
+        const loggerErrorSpy = vi
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => {});
+        const heldError = Object.assign(new Error('unavailable'), {
+          host: 'db.internal',
+        });
+        bindHandler(
+          async () =>
+            concat(
+              of('first'),
+              throwError(() => new KafkaRetriableException(heldError)),
+            ),
+          { isEventHandler: false },
+        );
+
+        await server.handleMessage(payload);
+        await flushPublishes();
+
+        expect(replyErrors()).toEqual([
+          undefined,
+          { status: 'error', message: 'Internal server error' },
+        ]);
+        expect(loggerErrorSpy).toHaveBeenCalledWith(heldError);
+      });
+    });
+
     it('should answer with an unknown error when the exception filter fails', async () => {
       const loggerErrorSpy = vi
         .spyOn(Logger.prototype, 'error')

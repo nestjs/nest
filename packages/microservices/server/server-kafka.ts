@@ -20,7 +20,11 @@ import { KafkaContext } from '../ctx-host/index.js';
 import { KafkaRequestDeserializer } from '../deserializers/kafka-request.deserializer.js';
 import { KafkaHeaders, Transport } from '../enums/index.js';
 import { KafkaStatus } from '../events/index.js';
-import { KafkaRetriableException } from '../exceptions/index.js';
+import {
+  BaseRpcExceptionFilter,
+  KafkaRetriableException,
+  RpcException,
+} from '../exceptions/index.js';
 import {
   BrokersFunction,
   Consumer,
@@ -58,6 +62,8 @@ const KAFKA_UNRECOVERABLE_ERRORS = [
   'SyntaxError',
   'TypeError',
 ];
+
+const defaultExceptionFilter = new BaseRpcExceptionFilter();
 
 /**
  * @publicApi
@@ -630,6 +636,14 @@ export class ServerKafka extends Server<never, KafkaStatus> {
           if (err instanceof KafkaRetriableException && !isPromiseResolved) {
             isPromiseResolved = true;
             reject(err);
+          } else if (err instanceof KafkaRetriableException) {
+            // A reply has been sent, so the message can no longer be
+            // delivered again. What the exception holds is answered as the
+            // default filter answers an RpcException holding it.
+            const heldError = RpcException.prototype.getError.call(err);
+            return defaultExceptionFilter
+              .catch(new RpcException(heldError), undefined!)
+              .subscribe({ error: filtered => stream$.error(filtered) });
           } else {
             settle();
           }
