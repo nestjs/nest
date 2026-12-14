@@ -246,6 +246,7 @@ export class WsAdapter extends AbstractWsAdapter {
     wsOptions.maxPayload = resolveLimit(wsOptions.maxPayload, this.maxPayload);
     this.guardUpgradeHooks(wsOptions);
     this.ensureNoNamespace(wsOptions);
+    this.warnOfIgnoredAllowRequest(wsOptions);
 
     if (port === UNDERLYING_HTTP_SERVER_PORT && this.httpServer) {
       this.ensureHttpServerExists(port, this.httpServer);
@@ -322,6 +323,21 @@ export class WsAdapter extends AbstractWsAdapter {
       );
       this.logger.error(error);
       throw error;
+    }
+  }
+
+  /**
+   * "allowRequest" is the connection check of socket.io, which ws knows
+   * nothing of, so a gateway that sets it alone would admit every client.
+   */
+  private warnOfIgnoredAllowRequest(options: {
+    allowRequest?: unknown;
+    verifyClient?: unknown;
+  }) {
+    if (isFunction(options.allowRequest) && !options.verifyClient) {
+      this.logger.warn(
+        '"WsAdapter" does not call "allowRequest", a Socket.IO option, so this gateway admits every client. Use "verifyClient" to check clients with "WsAdapter".',
+      );
     }
   }
 

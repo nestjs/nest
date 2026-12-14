@@ -163,3 +163,32 @@ describe('WsAdapter createWithoutListener', () => {
     );
   });
 });
+
+describe('WsAdapter allowRequest', () => {
+  const create = (options: Record<string, unknown>) => {
+    const adapter = new WsAdapter(createServer());
+    const warn = vi
+      .spyOn(adapter['logger'], 'warn')
+      .mockImplementation(() => undefined);
+    adapter.create(0, { path: '/live', ...options });
+    return { adapter, warn };
+  };
+
+  it('should warn that a gateway with only "allowRequest" checks no client', async () => {
+    const { adapter, warn } = create({ allowRequest: () => undefined });
+
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0][0]).toMatch(/does not call "allowRequest"/);
+    await adapter.dispose();
+  });
+
+  it('should not warn when the gateway sets "verifyClient" too', async () => {
+    const { adapter, warn } = create({
+      allowRequest: () => undefined,
+      verifyClient: () => true,
+    });
+
+    expect(warn).not.toHaveBeenCalled();
+    await adapter.dispose();
+  });
+});
