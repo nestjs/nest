@@ -1764,6 +1764,27 @@ data: test
         request.destroy();
       });
 
+      it('should drop the connection once a few large events wait for it', async () => {
+        const producer = new Subject<MessageEvent>();
+        const response = new StalledSink();
+        const request = new PassThrough();
+
+        const lifecycle = routerResponseController.sse(
+          producer,
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+          { maxPendingDataLength: 1024 },
+        );
+        for (let i = 0; i < 8; i++) {
+          producer.next({ data: 'x'.repeat(1000) });
+          await new Promise(resolve => setImmediate(resolve));
+        }
+
+        expect(response.destroyed).toBe(true);
+        await lifecycle;
+        request.destroy();
+      });
+
       it.each<MessageEvent>([
         { type: 'changed', data: '' },
         { type: 'changed' },
