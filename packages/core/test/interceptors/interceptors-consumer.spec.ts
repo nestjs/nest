@@ -373,6 +373,18 @@ describe('InterceptorsConsumer', () => {
         expect(errorLogSpy).toHaveBeenCalled();
       });
 
+      it('should log what the teardown throws when the request succeeds behind an async interceptor', async () => {
+        await settle(
+          (await run(
+            [throwingTeardown, { intercept: async (_c, h) => h.handle() }],
+            async () => 1,
+          )) as Observable<unknown>,
+        );
+
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(errorLogSpy).toHaveBeenCalled();
+      });
+
       it('should log what the teardown throws when an interceptor rejects', async () => {
         await settle(
           (await run(

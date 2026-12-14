@@ -45,9 +45,9 @@ export class InterceptorsConsumer {
           : from(Promise.resolve(result) as Promise<ObservableInput<unknown>>)
               .pipe(mergeAll())
               .subscribe({
-                next: value => subscriber.next(value),
-                error: err => notifyError(subscriber, err),
-                complete: () => subscriber.complete(),
+                next: value => notify(() => subscriber.next(value)),
+                error: err => notify(() => subscriber.error(err)),
+                complete: () => notify(() => subscriber.complete()),
               });
       } catch (err) {
         subscriber.error(err);
@@ -105,7 +105,7 @@ export class InterceptorsConsumer {
         })
         .catch(err => {
           if (!subscriber.closed) {
-            notifyError(subscriber, err);
+            notify(() => subscriber.error(err));
           }
         });
 
@@ -119,14 +119,14 @@ export class InterceptorsConsumer {
 const logger = new Logger('InterceptorsConsumer');
 
 /**
- * Hands an error to the subscriber outside of an rxjs operator, which would
- * catch what the teardowns of the chain throw meanwhile (e.g. an interceptor's
+ * Notifies a subscriber from outside of an rxjs operator, which would catch
+ * what the teardowns of the chain throw meanwhile (e.g. an interceptor's
  * `finalize()`, which is application code). Run from a promise callback, such a
  * throw would go unhandled.
  */
-function notifyError(subscriber: Subscriber<unknown>, err: unknown) {
+function notify(notification: () => void) {
   try {
-    subscriber.error(err);
+    notification();
   } catch (teardownErr) {
     logger.error(teardownErr);
   }
