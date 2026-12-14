@@ -419,6 +419,86 @@ describe('ServerGrpc', () => {
   });
 
   describe('createServiceMethod', () => {
+    describe('when a processing hook throws', () => {
+      const hookError = new Error('hook failed');
+      let loggerErrorSpy: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        loggerErrorSpy = vi
+          .spyOn(untypedServer.logger, 'error')
+          .mockImplementation(() => {});
+      });
+
+      it.each([
+        ['unary', false, GrpcMethodStreamingType.NO_STREAMING],
+        ['client streaming', true, GrpcMethodStreamingType.RX_STREAMING],
+        ['pass-through stream', true, GrpcMethodStreamingType.PT_STREAMING],
+      ])(
+        'should fail a %s call with an internal error before the handler runs',
+        async (_, requestStream, streamType) => {
+          server.setOnProcessingStartHook(() => {
+            throw hookError;
+          });
+          const handler = vi.fn();
+          const callback = vi.fn();
+          const call = Object.assign(new EventEmitter(), { request: {} });
+
+          await expect(
+            server.createServiceMethod(
+              handler,
+              { requestStream, responseStream: false },
+              streamType,
+            )(call, callback),
+          ).resolves.toBeUndefined();
+
+          expect(handler).not.toHaveBeenCalled();
+          expect(callback).toHaveBeenCalledExactlyOnceWith(
+            { code: GrpcStatus.INTERNAL, details: 'Internal server error' },
+            null,
+          );
+          expect(loggerErrorSpy).toHaveBeenCalledWith(hookError);
+        },
+      );
+
+      it('should fail a response stream with an internal error', async () => {
+        server.setOnProcessingStartHook(async () => {
+          throw hookError;
+        });
+        const call = Object.assign(new EventEmitter(), {
+          request: {},
+          writableEnded: false,
+        });
+        const errors: unknown[] = [];
+        call.on('error', err => errors.push(err));
+
+        await server.createServiceMethod(
+          vi.fn(),
+          { responseStream: true },
+          GrpcMethodStreamingType.NO_STREAMING,
+        )(call, vi.fn());
+
+        expect(errors).toEqual([
+          { code: GrpcStatus.INTERNAL, details: 'Internal server error' },
+        ]);
+      });
+
+      it('should only log the error of an end hook once the call is answered', async () => {
+        server.setOnProcessingEndHook(() => {
+          throw hookError;
+        });
+        const callback = vi.fn();
+        const call = Object.assign(new EventEmitter(), { request: {} });
+
+        await server.createServiceMethod(
+          async () => 'response',
+          { requestStream: false, responseStream: false },
+          GrpcMethodStreamingType.NO_STREAMING,
+        )(call, callback);
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null, 'response');
+      });
+    });
     describe('when method is a response stream', () => {
       it('should call "createStreamServiceMethod"', () => {
         const cln = vi.fn();

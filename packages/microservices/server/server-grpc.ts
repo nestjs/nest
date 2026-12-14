@@ -388,6 +388,17 @@ export class ServerGrpc extends Server<never, never> {
     protoNativeHandler: any,
     streamType: GrpcMethodStreamingType,
   ): Function {
+    return this.answerRejectedCall(
+      this.selectServiceMethod(methodHandler, protoNativeHandler, streamType),
+      !!protoNativeHandler.responseStream,
+    );
+  }
+
+  private selectServiceMethod(
+    methodHandler: Function,
+    protoNativeHandler: any,
+    streamType: GrpcMethodStreamingType,
+  ): Function {
     // If proto handler has request stream as "true" then we expect it to have
     // streaming from the side of requester
     if (protoNativeHandler.requestStream) {
@@ -409,6 +420,42 @@ export class ServerGrpc extends Server<never, never> {
     return protoNativeHandler.responseStream
       ? this.createStreamServiceMethod(methodHandler)
       : this.createUnaryServiceMethod(methodHandler);
+  }
+
+  /**
+   * grpc-js ignores the promise a service method returns, so its rejection
+   * (a processing hook that throws, before the handler runs or after the
+   * call is answered) would go unhandled and end the process. It is logged
+   * instead, and a call that has no answer yet fails with an internal error.
+   */
+  private answerRejectedCall(
+    serviceMethod: Function,
+    isResponseStream: boolean,
+  ): Function {
+    return async (
+      call: GrpcCall & { writableEnded?: boolean },
+      callback?: Function,
+    ) => {
+      let isAnswered = false;
+      const answer = isResponseStream
+        ? callback
+        : (...args: unknown[]) => {
+            isAnswered = true;
+            return callback!(...args);
+          };
+      try {
+        return await serviceMethod(call, answer);
+      } catch (err) {
+        const internalError = this.toInternalError(err);
+        if (isResponseStream) {
+          if (!call.writableEnded && !call.cancelled) {
+            emitResponseError(call, internalError);
+          }
+        } else if (!isAnswered) {
+          callback!(internalError, null);
+        }
+      }
+    };
   }
 
   /**
