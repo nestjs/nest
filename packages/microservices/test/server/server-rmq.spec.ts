@@ -1318,6 +1318,71 @@ describe('ServerRMQ', () => {
         bindQueue: vi.fn(),
       };
     });
+    describe('when amqplib throws on a publish', () => {
+      // amqplib throws on options it cannot encode before it writes anything
+      // or keeps the confirm callback; "sendToQueue" goes through "publish"
+      const encodingError = new RangeError('out of range');
+      let written: unknown[];
+
+      beforeEach(() => {
+        written = [];
+        Object.assign(channel, {
+          publish(...args: unknown[]) {
+            const options = args[3] as Record<string, any>;
+            if (options.headers?.tooLong) {
+              throw encodingError;
+            }
+            written.push(args);
+            return true;
+          },
+          sendToQueue(
+            queue: string,
+            content: Buffer,
+            options: unknown,
+            confirm?: Function,
+          ) {
+            return this.publish('', queue, content, options, confirm);
+          },
+        });
+      });
+
+      it('should fail the publish through its confirm callback', async () => {
+        await server.setupChannel(channel, () => null);
+        const confirm = vi.fn();
+
+        expect(
+          channel.sendToQueue(
+            'reply',
+            Buffer.from('{}'),
+            { headers: { tooLong: true } },
+            confirm,
+          ),
+        ).toBe(true);
+        expect(confirm).toHaveBeenCalledExactlyOnceWith(encodingError);
+        expect(written).toEqual([]);
+      });
+
+      it('should still throw for a publish without a confirm callback', async () => {
+        await server.setupChannel(channel, () => null);
+
+        expect(() =>
+          channel.publish('exchange', 'key', Buffer.from('{}'), {
+            headers: { tooLong: true },
+          }),
+        ).toThrow(encodingError);
+      });
+
+      it('should publish what amqplib encodes as before, once per channel', async () => {
+        await server.setupChannel(channel, () => null);
+        await server.setupChannel(channel, () => null);
+        const confirm = vi.fn();
+
+        channel.sendToQueue('reply', Buffer.from('{}'), {}, confirm);
+
+        expect(written).toHaveLength(1);
+        expect(confirm).not.toHaveBeenCalled();
+      });
+    });
     it('should fail the setup instead of calling back when "consume" rejects', async () => {
       const consumeError = new Error('NOT_FOUND');
       channel.consume = vi.fn().mockRejectedValue(consumeError);

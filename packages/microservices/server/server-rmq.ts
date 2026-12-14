@@ -42,7 +42,12 @@ import {
 } from '../interfaces/packet.interface.js';
 import { RmqRecordSerializer } from '../serializers/rmq-record.serializer.js';
 import { Server } from './server.js';
-import { isNil, isString, isUndefined } from '@nestjs/common/internal';
+import {
+  isFunction,
+  isNil,
+  isString,
+  isUndefined,
+} from '@nestjs/common/internal';
 
 // To enable type safety for RMQ. This cant be uncommented by default
 // because it would require the user to install the amqplib package even if they dont use RabbitMQ
@@ -85,6 +90,7 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     callback: RmqEvents[keyof RmqEvents];
   }> = [];
   private readonly recordingChannels = new WeakSet<Channel>();
+  private readonly publishSettlingChannels = new WeakSet<Channel>();
   private readonly settledMessages = new WeakSet<Message>();
 
   constructor(protected readonly options: Required<RmqOptions>['options']) {
@@ -321,6 +327,7 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     if (this.isClosing) {
       return;
     }
+    this.settlePublishErrors(channel);
     const noAssert =
       this.getOptionsProp(this.options, 'noAssert') ??
       this.queueOptions.noAssert ??
@@ -622,6 +629,40 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     } catch (err) {
       // The channel has closed, and the broker delivers the message again
       this.logger.error(err);
+    }
+  }
+
+  /**
+   * Makes a publish that amqplib throws on fail through its confirm callback,
+   * once per channel. A reply is published with the options of the RmqRecord
+   * the handler returned, which can hold data amqplib cannot encode (taken
+   * from the request, for one). amqplib throws before it writes anything or
+   * keeps the callback, while the channel wrapper already holds the reply as
+   * unconfirmed and only reports the throw as an "error" event: the publish
+   * would never settle, and the reply and its request would stay in memory.
+   */
+  private settlePublishErrors(channel: Channel) {
+    if (this.publishSettlingChannels.has(channel)) {
+      return;
+    }
+    this.publishSettlingChannels.add(channel);
+    for (const method of ['publish', 'sendToQueue']) {
+      const send = channel[method];
+      if (!isFunction(send)) {
+        continue;
+      }
+      channel[method] = function (...args: unknown[]) {
+        const confirm = args[args.length - 1];
+        try {
+          return send.apply(this, args);
+        } catch (err) {
+          if (!isFunction(confirm)) {
+            throw err;
+          }
+          confirm(err);
+          return true;
+        }
+      };
     }
   }
 
