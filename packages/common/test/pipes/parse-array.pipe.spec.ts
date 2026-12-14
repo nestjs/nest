@@ -486,6 +486,63 @@ describe('ParseArrayPipe', () => {
           ).rejects.toBe(error);
         });
 
+        it('should rethrow a value that is not an Error thrown by a transformation', async () => {
+          const thrown = { code: 'ECONNREFUSED', address: '10.0.0.5' };
+          class ArrItemWithTransform {
+            @Transform(({ value }) => {
+              if (value === 'unknown') {
+                throw thrown;
+              }
+              return value;
+            })
+            @IsString()
+            name: string;
+          }
+          const exceptionFactory = vi.fn(
+            (errors: any) => new BadRequestException(errors),
+          );
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithTransform,
+            stopAtFirstError: false,
+            exceptionFactory,
+          });
+
+          await expect(
+            pipe.transform(
+              [{ name: 1 }, { name: 'unknown' }] as any[],
+              {} as ArgumentMetadata,
+            ),
+          ).rejects.toBe(thrown);
+          expect(exceptionFactory).toHaveBeenCalledTimes(1);
+        });
+
+        it('should rethrow a string rejected by an async constraint', async () => {
+          @ValidatorConstraint({ name: 'isKnownName', async: true })
+          class IsKnownName implements ValidatorConstraintInterface {
+            async validate(value: string) {
+              if (value === 'unknown') {
+                throw 'lookup failed';
+              }
+              return true;
+            }
+          }
+          class ArrItemWithConstraint {
+            @Validate(IsKnownName)
+            name: string;
+          }
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithConstraint,
+            stopAtFirstError: false,
+          });
+
+          await expect(
+            pipe.transform(
+              [{ name: 'known' }, { name: 'unknown' }] as any[],
+              {} as ArgumentMetadata,
+            ),
+          ).rejects.toBe('lookup failed');
+        });
+
         it('should rethrow the rejection of an async constraint', async () => {
           const error = new Error('lookup failed');
           @ValidatorConstraint({ name: 'isKnown', async: true })
