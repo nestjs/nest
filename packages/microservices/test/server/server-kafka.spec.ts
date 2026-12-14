@@ -612,11 +612,57 @@ describe('ServerKafka', () => {
         await expect(server.getMessageHandler()(null!)).rejects.toBe(error);
       });
 
-      it('should reject with what is not an error as it is', async () => {
-        const error = { status: 'error', message: 'Internal server error' };
+      // kafkajs reads "retriable" and "name" from the rejection and turns it
+      // into a string, which throws for some of these
+      it.each([
+        [
+          'what the built-in exception filter throws',
+          { status: 'error', message: 'Internal server error' },
+          'Internal server error',
+        ],
+        [
+          'an object without a prototype',
+          Object.assign(Object.create(null), { tenant: 'a' }),
+          "[Object: null prototype] { tenant: 'a' }",
+        ],
+        [
+          'an object with a "toString" that is not a function',
+          { toString: 1, retriable: false },
+          '{ toString: 1, retriable: false }',
+        ],
+        ['undefined', undefined, 'undefined'],
+      ])(
+        'should reject with an error when "handleMessage" rejects with %s',
+        async (_, error, message) => {
+          vi.spyOn(server, 'handleMessage').mockRejectedValue(error);
+
+          const rejection = await server
+            .getMessageHandler()(null!)
+            .catch(err => err);
+
+          expect(rejection).toBeInstanceOf(Error);
+          expect(rejection.message).toBe(message);
+          expect(rejection.cause).toBe(error);
+          expect(String(rejection)).toBe(`Error: ${message}`);
+        },
+      );
+
+      it('should reject with an error kafkajs retries in place of one marked as not retriable', async () => {
+        const error = Object.assign(new Error('rebalancing'), {
+          retriable: false,
+          type: 'REBALANCE_IN_PROGRESS',
+        });
         vi.spyOn(server, 'handleMessage').mockRejectedValue(error);
 
-        await expect(server.getMessageHandler()(null!)).rejects.toBe(error);
+        const rejection = await server
+          .getMessageHandler()(null!)
+          .catch(err => err);
+
+        expect(rejection).not.toBe(error);
+        expect(rejection.retriable).toBeUndefined();
+        expect(rejection.type).toBe('REBALANCE_IN_PROGRESS');
+        expect(rejection.message).toBe('rebalancing');
+        expect(rejection.cause).toBe(error);
       });
 
       // kafkajs does not retry these, and leaves the consumer stopped

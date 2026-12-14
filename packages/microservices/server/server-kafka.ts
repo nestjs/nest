@@ -1,4 +1,5 @@
 import { isUtf8 } from 'buffer';
+import { inspect } from 'util';
 import {
   defaultIfEmpty,
   finalize,
@@ -386,20 +387,41 @@ export class ServerKafka extends Server<never, KafkaStatus> {
    * message failed with `err`.
    *
    * kafkajs delivers a message again when its handler rejects, and restarts
-   * the consumer once the retries are exhausted, except for the errors it
-   * takes for a bug in its own code: one message failing with one of those
-   * would leave the consumer stopped, for every topic. An exception filter
-   * that throws (as one written for HTTP does when given an RPC context) or
-   * that passes on the handler's own error rejects with such an error, so it
-   * reaches kafkajs as a plain error with the same message and stack, and the
-   * original error as its cause.
+   * the consumer once the retries are exhausted. It takes the rejection for
+   * an error, though: it reads its `name` and `retriable` to decide whether
+   * to retry, and turns it into a string where a throw is not caught. It does
+   * not retry, nor restart the consumer, for the errors it takes for a bug in
+   * its own code, or for an error marked as not retriable: one message
+   * failing with one of those would leave the consumer stopped, for every
+   * topic. An exception filter that throws (as one written for HTTP does when
+   * given an RPC context) or that passes on the handler's own error rejects
+   * with such an error, and the built-in filter rejects with what an
+   * `RpcException` holds, which need not be an error at all. So such a
+   * rejection reaches kafkajs as a plain error with the same message (and
+   * stack), and the original as its cause.
    */
   private toRetriableError(err: any): unknown {
-    if (!KAFKA_UNRECOVERABLE_ERRORS.includes(err?.name)) {
+    if (!(err instanceof Error)) {
+      return new Error(
+        isString(err?.message)
+          ? err.message
+          : inspect(err, { compact: true, breakLength: Infinity }),
+        { cause: err },
+      );
+    }
+    const { retriable, type } = err as Error & Record<string, unknown>;
+    if (retriable !== false && !KAFKA_UNRECOVERABLE_ERRORS.includes(err.name)) {
       return err;
     }
-    const retriableError = new Error(err.message, { cause: err });
+    const retriableError: Error & { type?: string } = new Error(err.message, {
+      cause: err,
+    });
     retriableError.stack = err.stack;
+    // Kept, as kafkajs tells by it that an error of its own (a `heartbeat()`
+    // during a rebalance) asks to rejoin the group at once
+    if (isString(type)) {
+      retriableError.type = type;
+    }
     return retriableError;
   }
 
