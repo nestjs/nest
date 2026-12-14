@@ -413,6 +413,24 @@ describe('ServerNats', () => {
         () => getPublisherSpy as any,
       );
     });
+    describe('when the reply subject is not valid UTF-8', () => {
+      it('should log an error and not run the handler', async () => {
+        const handler = vi.fn();
+        untypedServer.messageHandlers = objectToMap({ [channel]: handler });
+        const loggerErrorSpy = vi
+          .spyOn(untypedServer.logger, 'error')
+          .mockImplementation(() => {});
+        // What nats.js decodes from bytes that are not UTF-8
+        const request = { ...createRequest(channel), reply: '_INBOX.\uFFFD' };
+
+        await server.handleMessage(channel, request);
+        await flush();
+
+        expect(loggerErrorSpy).toHaveBeenCalledOnce();
+        expect(handler).not.toHaveBeenCalled();
+        expect(getPublisherSpy).not.toHaveBeenCalled();
+      });
+    });
     describe('when the message is a reply of a Nest server', () => {
       // The requester names the subject a reply is published on, which can
       // be the subject of a handler

@@ -220,6 +220,15 @@ export class ServerNats<
       return this.handleEvent(channel, message, natsCtx);
     }
     this.assertValidPacketId((message as IncomingRequest).id);
+    if (replyTo?.includes('\uFFFD')) {
+      // nats.js decodes the reply subject leniently, so invalid UTF-8 arrives
+      // as replacement characters. Encoded again, the subject is not the one
+      // the requester waits on, and three times longer, which can exceed what
+      // the NATS server accepts and make it close the connection.
+      return this.logger.error(
+        `The reply subject of the request is not valid UTF-8, so it cannot be answered and has been dropped. Subscription: ${channel}`,
+      );
+    }
     const publish = this.getPublisher(
       natsMsg,
       (message as IncomingRequest).id,
