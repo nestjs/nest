@@ -431,14 +431,11 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     correlationId: string,
     context: KafkaContext,
   ): (data: any) => Promise<RecordMetadata[]> {
+    // The context is not passed on: it holds the decoded request, which the
+    // publisher would keep in memory until the last reply is sent, while
+    // kafkajs already hands the next message of the batch to its handler
     return (data: any) =>
-      this.sendMessage(
-        data,
-        replyTopic,
-        replyPartition,
-        correlationId,
-        context,
-      );
+      this.sendMessage(data, replyTopic, replyPartition, correlationId);
   }
 
   /**
@@ -647,7 +644,7 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     replyTopic: string,
     replyPartition: string | undefined | null,
     correlationId: string,
-    context: KafkaContext,
+    context?: KafkaContext,
   ): Promise<RecordMetadata[]> {
     const outgoingMessage = await this.serializer.serialize(message.response);
     // The headers of a reply can come from the request (as with a handler

@@ -735,12 +735,13 @@ describe('ServerKafka', () => {
       };
       publisher(data);
 
-      expect(sendMessageStub).toHaveBeenCalledWith(
+      // The context holds the decoded request, which a pending reply must
+      // not keep in memory
+      expect(sendMessageStub).toHaveBeenCalledExactlyOnceWith(
         data,
         replyTopic,
         replyPartition,
         correlationId,
-        context,
       );
     });
   });
