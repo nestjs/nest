@@ -400,7 +400,15 @@ export function isMiddlewareRouteExcluded(
   // ("reports/:id.pdf") with a RegExp whose "." matches none, and serves
   // "/reports/1%0A.pdf" with another route. No route path holds one, so the
   // middleware runs for such a path
-  if (LINE_TERMINATOR.test(pathname)) {
+  // A router may collapse an empty segment ("ignoreDuplicateSlashes" of
+  // Fastify) and serve "/files//download" with "files/download", which
+  // "files/*path/download" excludes, so the middleware runs for such a path,
+  // as for the exclusions of the cross-origin protection (the trailing
+  // slashes are checked below)
+  if (
+    LINE_TERMINATOR.test(pathname) ||
+    stripEndSlashes(pathname).includes('//')
+  ) {
     return false;
   }
   // The router may serve a path that it lower-cases into a longer one with

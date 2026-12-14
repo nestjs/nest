@@ -382,6 +382,9 @@ describe('middleware utils', () => {
         '/cats/3%E2%80%A8/avatar',
         '/cats/3%e2%80%a9/avatar',
         '/cats/3\u2028/avatar',
+        '/cats//3/avatar',
+        '//prefix/admin',
+        '/prefix//admin',
       ])('should return false for %j', url => {
         vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
         expect(isMiddlewareRouteExcluded({}, excludedRoutes, adapter)).toBe(
