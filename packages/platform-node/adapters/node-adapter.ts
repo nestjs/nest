@@ -455,7 +455,9 @@ export class NodeAdapter extends AbstractHttpAdapter<
   }
 
   public appendHeader(response: NodeResponse, name: string, value: string) {
-    return response.appendHeader(name, value);
+    // Into a new list, as Express does: Node's own appendHeader() pushes onto
+    // the array a setHeader() was given, which the app may reuse
+    return response.append(name, value);
   }
 
   public normalizePath(path: string): string {

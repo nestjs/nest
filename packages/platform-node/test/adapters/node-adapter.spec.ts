@@ -1739,6 +1739,19 @@ describe('NodeAdapter', () => {
       expect(got).toEqual(['1', '2']);
     });
 
+    it('should not change the array a header was set to', async () => {
+      const defaults = ['theme=dark'];
+
+      const { got } = await run(response => {
+        response.setHeader('Set-Cookie', defaults);
+        adapter.appendHeader(response, 'Set-Cookie', 'session=1');
+        return adapter.getHeader(response, 'Set-Cookie');
+      });
+
+      expect(got).toEqual(['theme=dark', 'session=1']);
+      expect(defaults).toEqual(['theme=dark']);
+    });
+
     it('should send every appended Set-Cookie value', async () => {
       const { res } = await run(response => {
         adapter.appendHeader(response, 'Set-Cookie', 'a=1');
