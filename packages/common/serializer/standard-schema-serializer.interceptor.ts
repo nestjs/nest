@@ -34,6 +34,12 @@ interface WaitingValue<T> {
  * values at once (e.g. `from()` an array) took time quadratic in their
  * number, without the event loop running in between. Here they wait in a
  * linked list.
+ *
+ * As in the operators of rxjs, an error thrown while a notification is
+ * delivered (e.g. by the `finalize()` of an outer interceptor, which runs
+ * when the stream ends) goes to `subscriber.error()`, a no-op once the
+ * stream has ended: thrown from a promise callback or from the observer of
+ * the source, it would end the process.
  */
 function concatMapAsync<T, R>(
   project: (value: T) => Promise<R>,
@@ -45,6 +51,14 @@ function concatMapAsync<T, R>(
       let isProjecting = false;
       let isSourceComplete = false;
 
+      const deliver = (notify: () => void) => {
+        try {
+          notify();
+        } catch (err) {
+          subscriber.error(err);
+        }
+      };
+
       const projectNext = () => {
         if (subscriber.closed) {
           return;
@@ -52,7 +66,7 @@ function concatMapAsync<T, R>(
         if (!head) {
           isProjecting = false;
           if (isSourceComplete) {
-            subscriber.complete();
+            deliver(() => subscriber.complete());
           }
           return;
         }
@@ -60,11 +74,12 @@ function concatMapAsync<T, R>(
         head = head.next;
         isProjecting = true;
         project(value).then(
-          result => {
-            subscriber.next(result);
-            projectNext();
-          },
-          err => subscriber.error(err),
+          result =>
+            deliver(() => {
+              subscriber.next(result);
+              projectNext();
+            }),
+          err => deliver(() => subscriber.error(err)),
         );
       };
 
@@ -77,11 +92,11 @@ function concatMapAsync<T, R>(
               projectNext();
             }
           },
-          error: err => subscriber.error(err),
+          error: err => deliver(() => subscriber.error(err)),
           complete: () => {
             isSourceComplete = true;
             if (!isProjecting) {
-              projectNext();
+              deliver(projectNext);
             }
           },
         }),

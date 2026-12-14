@@ -1,5 +1,13 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import { from, lastValueFrom, of, Subject, toArray } from 'rxjs';
+import {
+  config,
+  finalize,
+  from,
+  lastValueFrom,
+  of,
+  Subject,
+  toArray,
+} from 'rxjs';
 import { Readable } from 'stream';
 import { StreamableFile } from '../../file-stream/index.js';
 import { CallHandler, ExecutionContext } from '../../interfaces/index.js';
@@ -524,6 +532,77 @@ describe('StandardSchemaSerializerInterceptor', () => {
 
       expect(source.observed).toBe(false);
       expect(validate).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('when a teardown of the stream throws', () => {
+    // e.g. the finalize() of an interceptor that wraps this one, which runs
+    // when the stream ends
+    const valid = createSchema(value => ({ value }));
+    const invalid = createSchema(() => ({ issues: [{ message: 'Invalid' }] }));
+    const tick = () => new Promise(resolve => setTimeout(resolve));
+    const unhandled = vi.fn();
+
+    beforeEach(() => {
+      process.on('unhandledRejection', unhandled);
+      config.onUnhandledError = unhandled;
+    });
+
+    afterEach(() => {
+      process.off('unhandledRejection', unhandled);
+      config.onUnhandledError = null;
+      unhandled.mockReset();
+    });
+
+    it.each<
+      [string, StandardSchemaV1, (source: Subject<object>) => Promise<void>]
+    >([
+      [
+        'the last value has been serialized',
+        valid,
+        async source => {
+          source.next({ id: 1 });
+          source.complete();
+        },
+      ],
+      [
+        'the source completes after its values were serialized',
+        valid,
+        async source => {
+          source.next({ id: 1 });
+          await tick();
+          source.complete();
+        },
+      ],
+      [
+        'a value fails to serialize',
+        invalid,
+        async source => source.next({ id: 1 }),
+      ],
+    ])('should throw nothing when %s', async (_, schema, emit) => {
+      interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+        schema,
+      });
+      const source = new Subject<object>();
+      (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+        source,
+      );
+      const ended = vi.fn();
+      interceptor
+        .intercept(mockExecutionContext, mockCallHandler)
+        .pipe(
+          finalize(() => {
+            throw new Error('Teardown failed');
+          }),
+        )
+        .subscribe({ error: ended, complete: ended });
+
+      await emit(source);
+      await tick();
+      await tick();
+
+      expect(ended).toHaveBeenCalledTimes(1);
+      expect(unhandled).not.toHaveBeenCalled();
     });
   });
 
