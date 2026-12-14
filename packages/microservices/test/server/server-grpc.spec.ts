@@ -481,6 +481,32 @@ describe('ServerGrpc', () => {
       expect(fn).toBeTypeOf('function');
     });
 
+    it('should log what the teardown of the stream throws when the call is cancelled', async () => {
+      const loggerErrorSpy = vi
+        .spyOn(untypedServer.logger, 'error')
+        .mockImplementation(() => {});
+      const call = Object.assign(new EventEmitter(), {
+        request: {},
+        cancelled: false,
+        write: vi.fn(() => true),
+        end: vi.fn(),
+      });
+      const done = server.createStreamServiceMethod(
+        () =>
+          new Observable(() => () => {
+            throw new Error('teardown failed');
+          }),
+      )(call, vi.fn());
+      await new Promise(resolve => setImmediate(resolve));
+
+      // grpc-js emits it from process.nextTick, where nothing would catch it
+      expect(() => call.emit('cancelled')).not.toThrow();
+      await done;
+
+      expect(loggerErrorSpy).toHaveBeenCalledOnce();
+      expect(call.end).toHaveBeenCalledOnce();
+    });
+
     describe('on call', () => {
       it('should call native method', async () => {
         const call = {

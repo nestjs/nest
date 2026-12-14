@@ -558,10 +558,21 @@ export class ServerGrpc extends Server<never, never> {
 
       // Used to manage finalization
       const subscription = new Subscription();
+      // Unsubscribing runs the teardown of the handler's stream (and the
+      // finalize() of an interceptor), and rxjs rethrows what that throws.
+      // This runs from listeners of the call, such as its "cancelled" event,
+      // where nothing would catch it, so it is logged instead.
+      const unsubscribe = () => {
+        try {
+          subscription.unsubscribe();
+        } catch (err) {
+          this.logger.error(err);
+        }
+      };
 
       // If the call is cancelled, unsubscribe from the source
       const cancelHandler = () => {
-        subscription.unsubscribe();
+        unsubscribe();
         // Calls that are cancelled by the client should be successfully resolved here
         resolve();
       };
@@ -605,7 +616,7 @@ export class ServerGrpc extends Server<never, never> {
         nextIndex = 0;
         batchValuesWaiting = 0;
         emitResponseError(call, this.createTooManyPendingResponsesError());
-        subscription.unsubscribe();
+        unsubscribe();
         resolve();
       };
 
@@ -653,7 +664,7 @@ export class ServerGrpc extends Server<never, never> {
         }
         if (responseError) {
           emitResponseError(call, responseError);
-          subscription.unsubscribe();
+          unsubscribe();
           return resolve();
         }
         if (!writing) {
@@ -679,11 +690,11 @@ export class ServerGrpc extends Server<never, never> {
         }
 
         if (shouldResolveAfterDraining) {
-          subscription.unsubscribe();
+          unsubscribe();
           resolve();
         } else if (shouldErrorAfterDraining) {
           emitResponseError(call, error);
-          subscription.unsubscribe();
+          unsubscribe();
           resolve();
         }
       };
@@ -774,7 +785,7 @@ export class ServerGrpc extends Server<never, never> {
               // We're not waiting for a drain event, so we can just
               // reject and teardown.
               emitResponseError(call, err);
-              subscription.unsubscribe();
+              unsubscribe();
               resolve();
             } else {
               // We're waiting for a drain event, record the
@@ -787,7 +798,7 @@ export class ServerGrpc extends Server<never, never> {
             if (valuesWaitingToBeDrained.length === 0) {
               // We're not waiting for a drain event, so we can just
               // resolve and teardown.
-              subscription.unsubscribe();
+              unsubscribe();
               resolve();
             } else {
               shouldResolveAfterDraining = true;
