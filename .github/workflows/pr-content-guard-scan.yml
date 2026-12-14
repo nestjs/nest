@@ -14,6 +14,10 @@ name: PR content guard (scan)
 # read through the REST API as data only. Nothing produced by the triggering
 # run is trusted either: no artifact from it is downloaded, and the pull request
 # is resolved from `workflow_run.head_sha`, which GitHub sets, not the fork.
+#
+# The trigger half (`pr-content-guard.yml`) comes from the pull request, which
+# can therefore remove it, so `pr-content-guard-sweep.yml` also calls this
+# file on a schedule for every open pull request left without a result.
 # Keep it that way: no checkout of the head ref, no artifact downloads, no
 # package installs, and no `${{ }}` expressions in `run:` scripts.
 
@@ -21,19 +25,26 @@ on:
   workflow_run:
     workflows: ['PR content guard']
     types: [completed]
+  # Called by `pr-content-guard-sweep.yml` for the pull requests that the
+  # trigger above did not reach.
+  workflow_call:
+    inputs:
+      head_sha:
+        description: Head commit of the pull request to scan
+        required: true
+        type: string
 
 permissions: {}
-
-concurrency:
-  group: pr-content-guard-scan-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
 
 jobs:
   guard:
     name: Scan changed files
-    if: github.event.workflow_run.event == 'pull_request'
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: pr-content-guard-scan-${{ inputs.head_sha || github.event.workflow_run.head_sha }}
+      cancel-in-progress: true
     permissions:
       contents: read
       pull-requests: write # sticky comment when something is found
@@ -41,7 +52,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_SHA: ${{ inputs.head_sha || github.event.workflow_run.head_sha }}
     steps:
       - name: Resolve the pull request
         id: resolve
