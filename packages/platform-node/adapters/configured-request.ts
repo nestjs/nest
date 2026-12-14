@@ -16,7 +16,9 @@ function compileTrust(
   trustProxy: Exclude<NodeTrustProxy, false>,
 ): TrustFunction {
   if (typeof trustProxy === 'function') {
-    return trustProxy;
+    // A socket that has closed (or a Unix domain socket) has no address, which
+    // is not a proxy then, as with the other forms
+    return (address, hop) => address !== undefined && trustProxy(address, hop);
   }
   if (trustProxy === true) {
     return () => true;

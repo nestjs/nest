@@ -1,5 +1,5 @@
 import * as http from 'http';
-import type { AddressInfo } from 'net';
+import { Socket, type AddressInfo } from 'net';
 import { createRequestClass } from '../../adapters/configured-request.js';
 import { NodeRequest, NodeResponse } from '../../adapters/node-request.js';
 import type { NodeAdapterOptions } from '../../interfaces/node-adapter-options.interface.js';
@@ -182,6 +182,28 @@ describe('createRequestClass', () => {
       expect(setting).toBe(trustProxy);
       expect(compiled).toBeTypeOf('function');
       expect(other).toBeUndefined();
+    });
+
+    it('should not call a trust function without an address, such as once the socket has closed', () => {
+      const trustProxy = vi.fn((address: string) => address.startsWith('10.'));
+      const RequestClass = createRequestClass({ trustProxy });
+      // A socket that is not connected (any more) has no remote address
+      const req = new RequestClass(new Socket());
+      req.headers = {
+        host: 'internal:3000',
+        'x-forwarded-for': '203.0.113.7',
+        'x-forwarded-proto': 'https',
+        'x-forwarded-host': 'example.com',
+      };
+
+      expect(describeRequest(req)).toEqual({
+        ip: undefined,
+        ips: [],
+        protocol: 'http',
+        secure: false,
+        hostname: 'internal',
+      });
+      expect(trustProxy).not.toHaveBeenCalled();
     });
 
     it('should throw for an address that is not an IP address', () => {
