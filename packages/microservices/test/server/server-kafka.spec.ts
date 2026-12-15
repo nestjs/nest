@@ -425,6 +425,23 @@ describe('ServerKafka', () => {
         ),
       ).to.be.true;
     });
+    it('should not hold the context while a reply is pending', () => {
+      // It holds the decoded request
+      publisher({ id: 'uuid' });
+
+      expect(sendMessageStub.firstCall.args[4]).to.be.undefined;
+    });
+    it('should pass the context on when there is a processing end hook', () => {
+      server.setOnProcessingEndHook(() => {});
+      void server.getPublisher(
+        replyTopic,
+        replyPartition,
+        correlationId,
+        context,
+      )({ id: 'uuid' });
+
+      expect(sendMessageStub.firstCall.args[4]).to.equal(context);
+    });
   });
 
   describe('handleMessage', () => {
