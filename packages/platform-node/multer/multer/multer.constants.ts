@@ -11,6 +11,7 @@ export const multerExceptions = {
   LIMIT_FIELD_NESTING: 'Field name nesting too deep',
   LIMIT_FIELD_ARRAY_INDEX: 'Field name array index too large',
   INVALID_FIELD_NAME: 'Invalid field name',
+  INVALID_FILE_NAME: 'Invalid file name',
   // STREAM_DESTROYED is left out on purpose: it is raised by the storage
   // engine after the file stream was destroyed, not by the request, so it
   // stays a 500.

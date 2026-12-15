@@ -147,7 +147,11 @@ describe('applyDefaultLimits', () => {
 
   it('should set the field name limits when no limits are set', () => {
     const options = applyDefaultLimits({ dest: '/uploads' });
-    expect(options).toEqual({ dest: '/uploads', limits: defaults });
+    expect(options).toEqual({
+      dest: '/uploads',
+      fileFilter: expect.any(Function),
+      limits: defaults,
+    });
   });
 
   it('should keep the other limits and the field name limits that are set', () => {
@@ -389,6 +393,40 @@ describe('applyDefaultLimits', () => {
       storage._removeFile({}, file, callback);
       expect(engine.count).toBe(0);
       expect(callback).toHaveBeenCalledTimes(2);
+    });
+
+    it('should fail a file whose name holds a NUL with a 400, before the filter and the engine', async () => {
+      const boundary = 'nestjs';
+      const body =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="f"; filename*=utf-8''a.%00txt\r\n` +
+        `Content-Type: text/plain\r\n\r\n` +
+        `x\r\n` +
+        `--${boundary}--\r\n`;
+      const req = Object.assign(Readable.from([Buffer.from(body)]), {
+        headers: {
+          'content-type': `multipart/form-data; boundary=${boundary}`,
+          'content-length': String(Buffer.byteLength(body)),
+        },
+      });
+      const fileFilter = vi.fn((_req, _file, cb) => cb(null, true));
+      const filename = vi.fn();
+      const options = applyDefaultLimits({
+        fileFilter,
+        storage: multer.diskStorage({ destination: tmpdir(), filename }),
+      });
+      await expect(
+        new Promise<void>((resolve, reject) =>
+          multer(options).single('f')(req as any, {} as any, (err?: any) =>
+            err ? reject(err) : resolve(),
+          ),
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        message: 'Invalid file name',
+      });
+      expect(fileFilter).not.toHaveBeenCalled();
+      expect(filename).not.toHaveBeenCalled();
     });
 
     it('should fail the request when disk storage cannot create the file, with multer', async () => {
