@@ -491,10 +491,31 @@ export class WsAdapter extends AbstractWsAdapter {
       }
     };
     const clientScope = new AsyncResource('WsAdapter.client');
+    // What an exception filter sends to the client is not a reply of the
+    // adapter's, so no write callback says when it has gone out. A ping sent
+    // after it does: it is written once everything queued before it is.
+    let isProbingSendBuffer = false;
+    const probeSendBuffer = () => {
+      if (
+        isProbingSendBuffer ||
+        pendingReplies > 0 ||
+        client.readyState !== READY_STATE.OPEN_STATE ||
+        !isFunction(client.ping) ||
+        !(client.bufferedAmount > SEND_BUFFER_HIGH_WATER_MARK)
+      ) {
+        return;
+      }
+      isProbingSendBuffer = true;
+      client.ping(undefined, undefined, () => {
+        isProbingSendBuffer = false;
+        updatePaused();
+      });
+      updatePaused();
+    };
     const updatePaused = () => {
       const shouldPause =
         isBacklogged ||
-        (pendingReplies > 0 &&
+        ((pendingReplies > 0 || isProbingSendBuffer) &&
           client.bufferedAmount > SEND_BUFFER_HIGH_WATER_MARK);
       if (shouldPause === isPaused) {
         return;
@@ -551,9 +572,10 @@ export class WsAdapter extends AbstractWsAdapter {
                 this.logger.error(err);
                 return EMPTY;
               }),
-              finalize(() =>
-                this.decrementClientWork(client, this.clientActiveHandlers),
-              ),
+              finalize(() => {
+                this.decrementClientWork(client, this.clientActiveHandlers);
+                probeSendBuffer();
+              }),
             );
           }),
         this.maxConcurrentMessages,

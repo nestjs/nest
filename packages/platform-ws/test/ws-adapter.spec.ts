@@ -280,6 +280,30 @@ describe('WsAdapter', () => {
         expect(resumedIn).toEqual(['client']);
       });
 
+      it('should stop reading from a client while what its filters sent piles up', () => {
+        const client = pausableClient();
+        let pingCallback: (() => void) | undefined;
+        client.ping = vi.fn(
+          (_data, _mask, callback) => (pingCallback = callback),
+        );
+        // e.g. an exception filter, which sends to the client itself
+        bindHandler(new WsAdapter(), client, () => {
+          client.send('error', undefined);
+          return undefined;
+        });
+
+        client.bufferedAmount = 2 * 1024 * 1024;
+        client.emit('message', frame({ event: 'event' }));
+        client.emit('message', frame({ event: 'event' }));
+        expect(client.pause).toHaveBeenCalledTimes(1);
+        expect(client.ping).toHaveBeenCalledTimes(1);
+
+        // what was queued before the ping is out
+        client.bufferedAmount = 0;
+        pingCallback!();
+        expect(client.resume).toHaveBeenCalledTimes(1);
+      });
+
       it('should stop reading from a client while its messages wait for their turn', () => {
         const client = pausableClient();
         const replies: Subject<string>[] = [];
