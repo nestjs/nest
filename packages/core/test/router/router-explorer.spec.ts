@@ -249,6 +249,19 @@ describe('RouterExplorer', () => {
           ExecutionContextHost,
         );
       });
+
+      it('should resolve to the response, as the router proxy does', async () => {
+        const handler = routerBuilder.createRequestScopedHandler(
+          wrapper,
+          RequestMethod.ALL,
+          module,
+          moduleKey,
+          methodKey,
+        );
+        const res = {};
+
+        expect(await handler(null!, res, null!)).to.equal(res);
+      });
     });
   });
 
