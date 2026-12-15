@@ -51,6 +51,9 @@ export interface TcpClientOptions {
      * in one go, which blocks the event loop meanwhile, and the parsed value
      * can take many times the memory of its text (about 40 bytes per
      * character for an array of small objects), so raise it with care.
+     * A packet longer than this limit is also refused before it is sent, and
+     * only the request, reply or event it carries fails, so raise it on both
+     * ends of the connection.
      */
     maxBufferSize?: number;
     /**

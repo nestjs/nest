@@ -38,6 +38,22 @@ describe('JsonSocket', () => {
     socketStub.on('message', (msg: unknown) => received.push(msg));
   });
 
+  describe('sendMessage', () => {
+    it('refuses a packet longer than maxBufferSize without writing anything', () => {
+      const socket = makeSocketStub();
+      const jsonSocket = new JsonSocket(socket, { maxBufferSize: 20 });
+
+      expect(() => jsonSocket.sendMessage({ text: 'x'.repeat(20) })).toThrow(
+        MaxPacketLengthExceededException,
+      );
+      expect(socket.write).not.toHaveBeenCalled();
+      expect(socket.destroy).not.toHaveBeenCalled();
+
+      jsonSocket.sendMessage({ text: 'x' });
+      expect(socket.write).toHaveBeenCalledOnce();
+    });
+  });
+
   describe('handleData – basic framing', () => {
     it('emits a single message from one complete chunk', () => {
       (jsonSocket as any).handleData(frame({ hello: 'world' }));

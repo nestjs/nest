@@ -666,9 +666,19 @@ export class JsonSocket extends TcpSocket {
     this.emitMessage(message);
   }
 
+  /**
+   * A packet longer than "maxBufferSize" is refused before anything is
+   * written. A peer with the same limit would drop the whole connection on
+   * reading its header, failing every other request in flight on it, while
+   * here only this message fails. Both ends need a raised limit for larger
+   * packets.
+   */
   private formatMessageData(message: any) {
     const messageData = JSON.stringify(message);
     const length = messageData.length;
+    if (length > this.maxBufferSize) {
+      throw new MaxPacketLengthExceededException(length);
+    }
     const data = length + this.delimiter + messageData;
     return data;
   }
