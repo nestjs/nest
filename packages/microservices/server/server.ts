@@ -355,7 +355,7 @@ export abstract class Server<
       // Parsing a longer one would cost many times its size, only for its
       // route to say that it exceeds the limits of a route
       validPattern =
-        pattern.length <= MAX_JSON_PATTERN_LENGTH
+        typeof pattern === 'string' && pattern.length <= MAX_JSON_PATTERN_LENGTH
           ? JSON.parse(pattern)
           : pattern;
     } catch (error) {

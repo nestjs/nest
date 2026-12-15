@@ -47,6 +47,14 @@ export interface JsonSocketOptions {
 export class JsonSocket extends TcpSocket {
   private contentLength: number | null = null;
   private buffer = '';
+  /**
+   * What was read while "buffer" held packets that could not be handled yet
+   * (see "isStalled"). It comes right after "buffer" in the stream. Appended
+   * to "buffer", each read would make the engine copy every waiting packet
+   * the next time one is taken off, so it is appended only once "buffer"
+   * holds no complete packet any more.
+   */
+  private heldData = '';
 
   private readonly stringDecoder = new StringDecoder();
   private readonly delimiter = '#';
@@ -152,7 +160,15 @@ export class JsonSocket extends TcpSocket {
     const data = Buffer.isBuffer(dataRaw)
       ? this.stringDecoder.write(dataRaw)
       : dataRaw;
-    this.buffer += data;
+    // What follows held data is held as well, so that the order is kept
+    if (
+      this.heldData.length > 0 ||
+      (this.isStalled && this.buffer.length > 0)
+    ) {
+      this.heldData += data;
+    } else {
+      this.buffer += data;
+    }
     this.readsSinceFlattened++;
 
     try {
@@ -180,16 +196,41 @@ export class JsonSocket extends TcpSocket {
   private flattenBufferIfFragmented() {
     if (
       this.readsSinceFlattened < MIN_READS_BEFORE_FLATTENING ||
-      this.readsSinceFlattened * APPENDED_READ_OVERHEAD < this.buffer.length
+      this.readsSinceFlattened * APPENDED_READ_OVERHEAD < this.bufferedLength
     ) {
       return;
     }
     this.readsSinceFlattened = 0;
-    if (this.buffer.length > 0) {
-      // Unlike UTF-8, UTF-16 also keeps a surrogate whose other half has not
-      // been read yet
-      this.buffer = Buffer.from(this.buffer, 'utf16le').toString('utf16le');
+    this.buffer = this.flatten(this.buffer);
+    this.heldData = this.flatten(this.heldData);
+  }
+
+  private flatten(text: string) {
+    // Unlike UTF-8, UTF-16 also keeps a surrogate whose other half has not
+    // been read yet
+    return text.length > 0
+      ? Buffer.from(text, 'utf16le').toString('utf16le')
+      : text;
+  }
+
+  /**
+   * How many characters wait, including those read while stalled.
+   */
+  private get bufferedLength() {
+    return this.buffer.length + this.heldData.length;
+  }
+
+  /**
+   * Appends what was read while stalled to a buffer that no longer holds a
+   * complete packet. Returns whether there was anything to append.
+   */
+  private appendHeldData() {
+    if (this.heldData.length === 0) {
+      return false;
     }
+    this.buffer += this.heldData;
+    this.heldData = '';
+    return true;
   }
 
   /**
@@ -200,6 +241,7 @@ export class JsonSocket extends TcpSocket {
   private discardAfterFramingError() {
     this.hasFramingError = true;
     this.buffer = '';
+    this.heldData = '';
     this.contentLength = null;
     this.messageReceiveDeadline = null;
   }
@@ -248,6 +290,9 @@ export class JsonSocket extends TcpSocket {
          * if not, the end of the buffer string might be in the middle of a content length string
          */
         if (i === -1) {
+          if (this.appendHeldData()) {
+            continue;
+          }
           // Data that cannot be a content length would otherwise be kept and
           // scanned again on every read until a delimiter arrives
           if (this.buffer.length > MAX_CONTENT_LENGTH_SIZE) {
@@ -294,7 +339,11 @@ export class JsonSocket extends TcpSocket {
           this.buffer = rest; // restore remaining data for next iteration
           continue;
         } else {
-          // Incomplete message — wait for more data
+          // Incomplete message — wait for more data, unless some was read
+          // while stalled
+          if (this.appendHeldData()) {
+            continue;
+          }
           break;
         }
       } else {
@@ -400,7 +449,7 @@ export class JsonSocket extends TcpSocket {
    */
   private updateReading() {
     const isWaitingTooLong =
-      this.isHoldingMessages && this.buffer.length > this.maxBufferSize;
+      this.isHoldingMessages && this.bufferedLength > this.maxBufferSize;
     if (isWaitingTooLong) {
       this.armHoldTimer();
     } else {
@@ -530,7 +579,7 @@ export class JsonSocket extends TcpSocket {
     this.clearIncompleteMessageTimer();
 
     const hasIncompleteMessage =
-      this.buffer.length > 0 || this.contentLength !== null;
+      this.bufferedLength > 0 || this.contentLength !== null;
     if (!hasIncompleteMessage) {
       this.messageReceiveDeadline = null;
       return;
@@ -598,8 +647,9 @@ export class JsonSocket extends TcpSocket {
   }
 
   private discardIncompleteMessage() {
-    const bufferedLength = this.buffer.length;
+    const bufferedLength = this.bufferedLength;
     this.buffer = '';
+    this.heldData = '';
     this.contentLength = null;
     this.messageReceiveDeadline = null;
     this.incompleteMessageTimer = null;
