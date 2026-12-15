@@ -532,6 +532,13 @@ export class WsAdapter extends AbstractWsAdapter {
       mergeMapBounded(
         data =>
           defer(() => {
+            // A message that had to wait was only checked when it arrived.
+            // Since then a handler of an earlier one may have closed the
+            // client, and "close" is not emitted before the closing handshake
+            // ends, which a paused client with waiting messages holds up.
+            if (client.readyState !== READY_STATE.OPEN_STATE) {
+              return EMPTY;
+            }
             this.incrementClientWork(client, this.clientActiveHandlers);
             return this.bindMessageHandler(data, handlersMap, transform).pipe(
               filter(result => !isNil(result)),

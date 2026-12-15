@@ -727,6 +727,44 @@ describe('WsAdapter', () => {
       expect(callback).toHaveBeenCalledWith(1, 'push');
       expect(client.send).toHaveBeenCalledTimes(1);
     });
+
+    it('should not handle the waiting messages of a client that a handler has closed', async () => {
+      const client = openClient();
+      client.pause = vi.fn();
+      client.resume = vi.fn();
+      client.close = vi.fn(() => (client.readyState = 2)); // CLOSING_STATE
+      const handled: number[] = [];
+      const adapter = new WsAdapter(undefined, { maxConcurrentMessages: 1 });
+
+      adapter.bindMessageHandlers(
+        client,
+        [
+          {
+            message: 'guess',
+            methodName: 'guess',
+            callback: async (data: number) => {
+              await Promise.resolve();
+              handled.push(data);
+              if (handled.length === 3) {
+                client.close();
+              }
+            },
+            isAckHandledManually: false,
+          },
+        ],
+        (data: any) => from(data),
+      );
+
+      // a single read: every message is emitted before a handler settles
+      for (let i = 0; i < 10; i++) {
+        client.emit('message', frame({ event: 'guess', data: i }));
+      }
+      await new Promise(resolve => setTimeout(resolve, 5));
+
+      expect(handled).toEqual([0, 1, 2]);
+      // or the client's answer to the close frame would never be read
+      expect(client.resume).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('dispose', () => {
