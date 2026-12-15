@@ -564,9 +564,9 @@ describe('InterceptorsConsumer', () => {
           .subscribe({ error: () => {} });
         sub.unsubscribe();
         resolveNext(new Response(new ReadableStream({ cancel })));
-        await new Promise(resolve => setImmediate(resolve));
 
-        expect(cancel).toHaveBeenCalledTimes(1);
+        // Nothing has read it, so it is started before it is cancelled
+        await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
       });
     });
   });
