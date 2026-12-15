@@ -749,6 +749,8 @@ export async function processMultipart(
     }
     closeArrayGaps(body);
   } catch (err) {
+    // `req.body` stays on the request, e.g. for an exception filter.
+    closeArrayGaps(body);
     await removeFiles(storage, req, stored);
     await drainRequest(req.raw);
     throw transformException(err);
@@ -868,6 +870,7 @@ export async function processStream(
     }
     closeArrayGaps(body);
   } catch (err) {
+    closeArrayGaps(body);
     await drainRequest(req.raw);
     throw transformException(err);
   } finally {

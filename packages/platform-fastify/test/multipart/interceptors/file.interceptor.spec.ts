@@ -94,6 +94,19 @@ describe('FileInterceptor', () => {
       );
     });
 
+    it('should leave the arrays of req.body as arrays when the form is rejected', async () => {
+      const target = new (FileInterceptor('avatar'))();
+      const req = createFakeRequest([
+        field('tags[3]', 'a'),
+        file('avatar'),
+        file('avatar'),
+      ]);
+      await expect(
+        target.intercept(createContext(req), handler),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(req.body.tags).toEqual(['a']);
+    });
+
     it('should reject a truncated file with a 413', async () => {
       const target = new (FileInterceptor('avatar'))();
       const req = createFakeRequest([{ ...file('avatar'), truncated: true }]);

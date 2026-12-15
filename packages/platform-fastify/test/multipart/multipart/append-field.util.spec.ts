@@ -9,6 +9,7 @@ describe('appendField', () => {
     for (const [key, value] of entries) {
       appendField(store, key, value);
     }
+    closeArrayGaps(store);
     return JSON.parse(JSON.stringify(store));
   };
 
@@ -95,6 +96,43 @@ describe('appendField', () => {
 });
 
 describe('closeArrayGaps', () => {
+  it('should keep the items of an indexed array without a slot per index until then', () => {
+    const store = Object.create(null);
+    appendField(store, 'a[999]', 'x');
+    appendField(store, 'b[0][c][999]', 'y');
+    expect(Array.isArray(store.a)).toBe(false);
+    closeArrayGaps(store);
+    expect(store.a).toEqual(['x']);
+    expect(store.b).toEqual([{ c: ['y'] }]);
+  });
+
+  it('should append to indexed items after their last index', () => {
+    const store = Object.create(null);
+    appendField(store, 'a[5]', 'x');
+    appendField(store, 'a[]', 'y');
+    appendField(store, 'a[2]', 'z');
+    appendField(store, 'a', 'w');
+    closeArrayGaps(store);
+    expect(store.a).toEqual(['z', 'x', 'y', 'w']);
+  });
+
+  it('should serialize indexed items as the array they become', () => {
+    const store = Object.create(null);
+    appendField(store, 'a[3]', 'x');
+    appendField(store, 'a[1][b][2]', 'y');
+    expect(JSON.parse(JSON.stringify(store))).toEqual({
+      a: [{ b: ['y'] }, 'x'],
+    });
+  });
+
+  it('should index an array that was appended to', () => {
+    const store = Object.create(null);
+    appendField(store, 'a[]', 'x');
+    appendField(store, 'a[3]', 'y');
+    closeArrayGaps(store);
+    expect(store.a).toEqual(['x', 'y']);
+  });
+
   it('should close the gaps of nested arrays and keep the order of the values', () => {
     const store = Object.create(null);
     appendField(store, 'outer[2][list][5]', 'z');
