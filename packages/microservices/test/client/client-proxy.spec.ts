@@ -1,8 +1,9 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { expect } from 'chai';
 import { Observable } from 'rxjs';
 import * as sinon from 'sinon';
 import { ClientProxy } from '../../client/client-proxy';
-import { ReadPacket } from '../../interfaces';
+import { ReadPacket, WritePacket } from '../../interfaces';
 
 class TestClientProxy extends ClientProxy {
   protected async dispatchEvent<T = any>(
@@ -129,6 +130,44 @@ describe('ClientProxy', function () {
     it('should return Observable with error', () => {
       const err$ = client.send(null, null);
       expect(err$).to.be.instanceOf(Observable);
+    });
+    describe('when the reply arrives in another async context', () => {
+      const storage = new AsyncLocalStorage<string>();
+      let reply: (packet: WritePacket) => void;
+      let stores: (string | undefined)[];
+
+      const sendAs = async (store: string) => {
+        const record = () => stores.push(storage.getStore());
+        storage.run(store, () =>
+          client
+            .send('pattern', 'data')
+            .subscribe({ next: record, error: record, complete: record }),
+        );
+        // "publish" runs once the client has connected
+        await new Promise(resolve => setImmediate(resolve));
+      };
+
+      beforeEach(() => {
+        stores = [];
+        client.publish = (_packet, callback) => {
+          reply = callback;
+          return () => {};
+        };
+      });
+
+      it('should pass the response to the subscriber in its own context', async () => {
+        await sendAs('subscriber');
+        storage.run('connection', () =>
+          reply({ response: 'response', isDisposed: true }),
+        );
+        expect(stores).to.deep.equal(['subscriber', 'subscriber']);
+      });
+
+      it('should pass the error to the subscriber in its own context', async () => {
+        await sendAs('subscriber');
+        storage.run('connection', () => reply({ err: 'error' }));
+        expect(stores).to.deep.equal(['subscriber']);
+      });
     });
   });
 

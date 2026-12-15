@@ -31,6 +31,7 @@ import { ProducerDeserializer } from '../interfaces/deserializer.interface';
 import { ProducerSerializer } from '../interfaces/serializer.interface';
 import { IdentitySerializer } from '../serializers/identity.serializer';
 import { transformPatternToRoute } from '../utils';
+import { observeInSubscriberContext } from '../utils/observe-in-subscriber-context.utils';
 
 /**
  * @publicApi
@@ -98,6 +99,7 @@ export abstract class ClientProxy<
             return this.publish({ pattern, data }, callback);
           }),
       ),
+      observeInSubscriberContext,
     );
   }
 

@@ -9,6 +9,7 @@ import { InvalidProtoDefinitionException } from '../errors/invalid-proto-definit
 import { ChannelOptions } from '../external/grpc-options.interface';
 import { getGrpcPackageDefinition } from '../helpers';
 import { ClientGrpc, GrpcOptions } from '../interfaces';
+import { observeInSubscriberContext } from '../utils/observe-in-subscriber-context.utils';
 import { ClientProxy } from './client-proxy';
 
 const GRPC_CANCELLED = 'Cancelled';
@@ -223,7 +224,7 @@ export class ClientGrpcProxy
           call.cancel();
         };
       });
-      return stream;
+      return observeInSubscriberContext(stream);
     };
   }
 
@@ -275,7 +276,7 @@ export class ClientGrpcProxy
               call.cancel();
             }
           };
-        });
+        }).pipe(observeInSubscriberContext);
       }
       return new Observable(observer => {
         const call = client[methodName](...args, (error: any, data: any) => {
@@ -291,7 +292,7 @@ export class ClientGrpcProxy
             call.cancel();
           }
         };
-      });
+      }).pipe(observeInSubscriberContext);
     };
   }
 
