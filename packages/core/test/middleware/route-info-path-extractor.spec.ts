@@ -203,6 +203,18 @@ describe('RouteInfoPathExtractor', () => {
         ).toEqual(['/api/bar', '/api/v1/bar']);
       });
 
+      it(`should also add it to a route that only starts with a wildcard or an optional group`, () => {
+        withDefaultVersion('1');
+        for (const path of ['/{:slug}', '/{:lang}/news', '/*tenant/status']) {
+          expect(
+            routeInfoPathExtractor.extractPathsFrom({
+              path,
+              method: RequestMethod.GET,
+            }),
+          ).toEqual([path, '/v1' + path]);
+        }
+      });
+
       it(`should also add it to an excluded route without a version`, () => {
         withDefaultVersion('1');
         expect(
@@ -639,6 +651,34 @@ describe('RouteInfoPathExtractor', () => {
           method: -1 as RequestMethod,
         }),
       ).toEqual([{ path: '/webhooks/', method: -1 }]);
+    });
+
+    it(`should return a route that only starts with a wildcard or an optional group under the global prefix`, () => {
+      for (const path of [
+        '/*/status',
+        '/*tenant/status',
+        '/{*tenant}/status',
+        '/{:tenant}/status',
+        '/*file.json',
+      ]) {
+        expect(
+          routeInfoPathExtractor.extractExclusionsFrom({
+            path,
+            method: -1 as RequestMethod,
+          }),
+        ).toEqual([{ path: '/api' + path, method: -1 }]);
+      }
+    });
+
+    it(`should return a wildcard without a version as it is`, () => {
+      for (const path of ['*', '/*', '/(.*)', '/*path', '/{*path}/']) {
+        expect(
+          routeInfoPathExtractor.extractExclusionsFrom({
+            path,
+            method: -1 as RequestMethod,
+          }),
+        ).toEqual([{ path: path === '*' ? '/*' : path, method: -1 }]);
+      }
     });
 
     it(`should only return the route itself when it is excluded or a wildcard`, () => {

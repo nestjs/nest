@@ -549,6 +549,24 @@ describe('MiddlewareBuilder', () => {
       ]);
     });
 
+    it('should add the global prefix to a route that only starts with a wildcard', () => {
+      const appConfig = new ApplicationConfig();
+      appConfig.setGlobalPrefix('api');
+      builder = new MiddlewareBuilder(
+        new RoutesMapper(new NestContainer(), appConfig),
+        new NoopHttpAdapter({}),
+        new RouteInfoPathExtractor(appConfig),
+      );
+      const proxy: any = builder.apply().exclude('*tenant/status', '{*path}');
+
+      // Left without the prefix, "*tenant" would swallow it and the exclusion
+      // would match "/api/status" as well
+      expect(proxy.getExcludedRoutes()).toEqual([
+        { path: '/api/*tenant/status', method: -1 },
+        { path: '/{*path}', method: -1 },
+      ]);
+    });
+
     it('should also exclude the route of the default version for a route without a version', () => {
       const appConfig = new ApplicationConfig();
       appConfig.enableVersioning({

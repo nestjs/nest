@@ -21,10 +21,12 @@ export interface MiddlewareConfigProxy {
    * alone is excluded for every version as well; list the versions instead
    * to narrow it.
    *
-   * A path that starts with a parameter or a wildcard (`:lang/login`,
-   * `*path/status`) is matched against the whole path a request is served
-   * at, global prefix and version segment included, so it may also cover
-   * routes under them; start the path with static text, or give a version.
+   * A path that starts with a parameter (`:lang/login`) is matched against
+   * the whole path a request is served at, global prefix and version
+   * segment included, so it may also cover routes under them; start the
+   * path with static text, or give a version. A path that is only a
+   * wildcard (`*path`, `{*path}`) is matched without the global prefix and
+   * version, other paths are matched under them.
    *
    * Routes are matched against the request URL as received (`originalUrl`):
    * a rewrite of the URL before routing (`req.url` set by a middleware, or

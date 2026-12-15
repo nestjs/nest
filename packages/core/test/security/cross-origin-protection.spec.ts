@@ -521,6 +521,17 @@ describe('CrossOriginProtection', () => {
       expect(isExcluded(protection, '/api/items')).toBe(false);
     });
 
+    it('adds the global prefix to a route that only starts with a wildcard', () => {
+      const protection = createProtection(['*tenant/status'], config =>
+        config.setGlobalPrefix('api'),
+      );
+      expect(isExcluded(protection, '/api/acme/status')).toBe(true);
+      expect(isExcluded(protection, '/api/acme/billing/status')).toBe(true);
+      // The prefix is not a value the wildcard may take
+      expect(isExcluded(protection, '/api/status')).toBe(false);
+      expect(isExcluded(protection, '/acme/status')).toBe(false);
+    });
+
     it('does not add the global prefix to routes excluded from it', () => {
       const protection = createProtection(['health'], config => {
         config.setGlobalPrefix('api');
