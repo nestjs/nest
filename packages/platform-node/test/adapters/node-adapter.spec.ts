@@ -2570,6 +2570,65 @@ describe('NodeAdapter', () => {
       expect(res.text).toBe('Hello from a file');
     });
 
+    it('should end only the response when setHeaders throws', async () => {
+      const logError = vi
+        .spyOn(adapter['logger'], 'error')
+        .mockImplementation(() => {});
+      const headerError = new Error('Invalid character in header content');
+      adapter.useStaticAssets(publicDir, {
+        setHeaders: () => {
+          throw headerError;
+        },
+      });
+      adapter.get('/', (_req: NodeRequest, res: NodeResponse) =>
+        adapter.reply(res, 'ok'),
+      );
+      const port = await startServer();
+
+      await expect(request(port, { path: '/hello.txt' })).rejects.toThrow();
+      expect(logError).toHaveBeenCalledWith(headerError);
+      expect((await request(port)).text).toBe('ok');
+    });
+
+    it('should log a rejection of an async setHeaders', async () => {
+      const logError = vi
+        .spyOn(adapter['logger'], 'error')
+        .mockImplementation(() => {});
+      const headerError = new Error('Lookup failed');
+      adapter.useStaticAssets(publicDir, {
+        setHeaders: async () => {
+          throw headerError;
+        },
+      });
+      const port = await startServer();
+
+      const res = await request(port, { path: '/hello.txt' });
+
+      expect(res.text).toBe('Hello from a file');
+      await vi.waitFor(() =>
+        expect(logError).toHaveBeenCalledWith(headerError),
+      );
+    });
+
+    it('should call setHeaders with the arguments and receiver send gives it', async () => {
+      const setHeaders = vi.fn((res: any) => {
+        res.setHeader('X-Report', 'yes');
+      });
+      adapter.useStaticAssets(publicDir, { prefix: '/static', setHeaders });
+      const port = await startServer();
+
+      const res = await request(port, { path: '/static/hello.txt' });
+
+      expect(res.headers['x-report']).toBe('yes');
+      expect(setHeaders).toHaveBeenCalledWith(
+        expect.anything(),
+        join(publicDir, 'hello.txt'),
+        expect.objectContaining({ size: 17 }),
+      );
+      // send's SendStream
+      expect(setHeaders.mock.contexts[0]).toBeInstanceOf(EventEmitter);
+    });
+
     describe('with middleware mounted on a subdirectory', () => {
       beforeAll(() => {
         mkdirSync(join(publicDir, 'payroll'));
