@@ -494,17 +494,19 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
             this.mergePacketOptions(options, metadata),
             (err?: Error) => {
               if (err && isCounted) {
-                undoBookkeeping();
+                cleanup();
                 callback({ err });
               }
             },
           );
         } catch (err) {
           // The broker can acknowledge the subscription later, so this runs
-          // outside the outer catch and has to undo its own work. Only the
-          // bookkeeping though, as in #17822: the next request on this
-          // pattern reuses the subscription.
-          undoBookkeeping();
+          // outside the outer catch and has to undo its own work. The
+          // subscription is part of that work, as long as no other request
+          // still counts on it: a pattern may be made of request data, in
+          // which case nothing would ever reuse the topic, while mqtt.js
+          // would subscribe to it again on every reconnect.
+          cleanup();
           callback({ err });
         }
       };
@@ -529,7 +531,10 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
             return;
           }
           if (err) {
-            undoBookkeeping();
+            // A subscription that is lost with the connection, rather than
+            // refused, stays on the list mqtt.js subscribes to again on each
+            // reconnect, so the topic has to be given up here too
+            cleanup();
             return callback({ err });
           }
           publishPacket();

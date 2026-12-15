@@ -432,17 +432,19 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
             JSON.stringify(serializedPacket),
             err => {
               if (err && isCounted) {
-                undoBookkeeping();
+                cleanup();
                 callback({ err });
               }
             },
           );
         } catch (err) {
           // The broker can acknowledge the subscription later, so this runs
-          // outside the outer catch and has to undo its own work. Only the
-          // bookkeeping though, as in #17822: the next request on this
-          // pattern subscribes again.
-          undoBookkeeping();
+          // outside the outer catch and has to undo its own work. As in
+          // ClientMqtt, the subscription is part of that work, as long as no
+          // other request still counts on it: a pattern may be made of
+          // request data, in which case nothing would ever use the channel
+          // again.
+          cleanup();
           callback({ err });
         }
       };

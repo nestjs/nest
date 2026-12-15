@@ -122,6 +122,18 @@ describe('ClientMqtt', () => {
           false,
         );
       });
+      it('should give the subscription up, as mqtt.js keeps the topic of one lost with the connection', () => {
+        subscribeSpy.mockImplementation((name, fn) =>
+          fn(new Error('Connection closed')),
+        );
+
+        const teardown = client['publish'](msg, vi.fn());
+        teardown();
+
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(
+          `${pattern}/reply`,
+        );
+      });
     });
     describe('when a topic would hold a wildcard or a control character', () => {
       // A pattern built from request data, such as `devices/${id}/status`
@@ -515,11 +527,38 @@ describe('ClientMqtt', () => {
         });
       });
 
-      it('should leave the response channel subscribed', () => {
-        // A concurrent request on this pattern may still be waiting for its
-        // own subscribe reply, so the subscription is left to self-heal.
+      it('should unsubscribe from the response channel', () => {
+        // With a pattern made of request data, there may never be another
+        // request that reuses the subscription
         client['publish'](msg, vi.fn());
 
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(responseChannel);
+      });
+
+      it('should unsubscribe as well when the serializer throws', () => {
+        publishSpy.mockReset();
+        const error = new RangeError('Maximum call stack size exceeded');
+        vi.spyOn(client['serializer'], 'serialize').mockImplementation(() => {
+          throw error;
+        });
+        const callback = vi.fn();
+
+        client['publish'](msg, callback);
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith({ err: error });
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(client['subscriptionsCount'].size).toBe(0);
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(responseChannel);
+      });
+
+      it('should keep the response channel subscribed for a request that waits for the subscription', () => {
+        // The first request publishes only once the broker has answered
+        subscribeSpy.mockImplementation(() => {});
+        client['publish'](msg, vi.fn());
+
+        client['publish'](msg, vi.fn());
+
+        expect(client['subscriptionsCount'].get(responseChannel)).toBe(1);
         expect(unsubscribeSpy).not.toHaveBeenCalled();
       });
 
@@ -530,7 +569,7 @@ describe('ClientMqtt', () => {
 
         expect(client['routingMap'].size).toBe(0);
         expect(client['subscriptionsCount'].has(responseChannel)).toBe(false);
-        expect(unsubscribeSpy).not.toHaveBeenCalled();
+        expect(unsubscribeSpy).toHaveBeenCalledOnce();
       });
 
       it('should keep the count of the requests already using the channel', () => {
@@ -568,6 +607,7 @@ describe('ClientMqtt', () => {
         expect(callback).toHaveBeenCalledWith({ err: publishError });
         expect(client['routingMap'].size).toBe(0);
         expect(client['subscriptionsCount'].has(responseChannel)).toBe(false);
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(responseChannel);
       });
 
       it('should not fail a request again once it is torn down', async () => {
