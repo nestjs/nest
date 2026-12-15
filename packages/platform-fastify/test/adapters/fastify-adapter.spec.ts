@@ -217,6 +217,35 @@ describe('FastifyAdapter', () => {
       }
     });
 
+    describe('with a path that starts with an optional group', () => {
+      for (const [path, url] of [
+        ['{/:locale}/account', '/account'],
+        ['{/:locale}/account', '/en/account'],
+        ['{/en}/account', '/account'],
+        ['{/en}/account', '/en/account'],
+        ['{/*path}', '/'],
+        ['{/*path}', '/account'],
+      ]) {
+        it(`should run the middleware of "${path}" for "${url}"`, async () => {
+          const adapter = new FastifyAdapter();
+          const middleware = sinon.spy((_req, _res, next: Function) => next());
+          const register = await adapter.createMiddlewareFactory(
+            RequestMethod.GET,
+          );
+          register(path, middleware);
+          adapter.get('/', () => 'route');
+          adapter.get('/account', () => 'route');
+          adapter.get('/:locale/account', () => 'route');
+
+          const res = await adapter.inject({ method: 'GET', url });
+
+          expect(res.body).to.equal('route');
+          expect(middleware.calledOnce).to.be.true;
+          await adapter.close();
+        });
+      }
+    });
+
     // The router decodes the reserved characters of a segment before it
     // matches the text that follows a parameter there, and stores "%" as "%25"
     describe('with a reserved character in the text of the path', () => {

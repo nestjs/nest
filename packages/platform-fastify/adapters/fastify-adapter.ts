@@ -1231,7 +1231,14 @@ export class FastifyAdapter<
     return {
       matches: createMatcher(re, sensitiveRe),
       matchesWithEmptyParams,
-      isMatchedByMiddie: caseSensitive && !hasDecodedText && !sensitiveRe,
+      // @fastify/middie (>= 9.3.6) adds a "/" in front of a path that does
+      // not start with one, which a path starting with an optional group
+      // ("{/:locale}/account") does not need
+      isMatchedByMiddie:
+        caseSensitive &&
+        !hasDecodedText &&
+        !sensitiveRe &&
+        !path.startsWith('{'),
     };
   }
 
