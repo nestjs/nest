@@ -8,7 +8,7 @@ import {
 } from '../interfaces/features/pipe-transform.interface';
 import { HttpErrorByCode } from '../utils/http-error-by-code.util';
 import { withoutArrayGaps } from '../utils/close-array-gaps.util';
-import { isNil, isString, isUndefined } from '../utils/shared.utils';
+import { isNil, isObject, isString, isUndefined } from '../utils/shared.utils';
 import {
   OMITTED_ERRORS_MESSAGE,
   resolveMaxErrorMessagesLength,
@@ -229,6 +229,13 @@ export class ParseArrayPipe implements PipeTransform {
       }
       return Number(originalValue);
     } else if (this.options.items === String) {
+      // An array or an object is not read as a string: converting it joins
+      // everything nested in it, at every level of nesting.
+      if (isObject(originalValue)) {
+        throw this.exceptionFactory(
+          `${isUndefined(index) ? '' : `[${index}] `}item must be a string`,
+        );
+      }
       if (!isString(originalValue)) {
         return `${originalValue}`;
       }
