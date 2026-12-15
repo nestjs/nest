@@ -533,10 +533,11 @@ export class NodeAdapter extends AbstractHttpAdapter<
   }
 
   public useStaticAssets(path: string, options?: ServeStaticOptions) {
+    const serve = serveFiles(serveStatic(path, options));
     if (options?.prefix) {
-      return this.use(options.prefix, serveStatic(path, options));
+      return this.use(options.prefix, serve);
     }
-    return this.use(serveStatic(path, options));
+    return this.use(serve);
   }
 
   public setViewEngine(options: NodeViewOptions | string) {
@@ -1125,4 +1126,52 @@ function getEarlyStreamError(stream: Readable): Error | undefined {
     });
   }
   return undefined;
+}
+
+/**
+ * Serves files for the routing path of the request only (see
+ * `getRoutingPath()`), the path middleware mounted on a subdirectory is
+ * matched against. A path that names a file only once serve-static has
+ * normalized it (an empty or dot segment, an encoded "/", a backslash) is
+ * passed on, so that it is not served past the middleware of the directory
+ * it is in.
+ */
+function serveFiles(serve: ReturnType<typeof serveStatic>) {
+  return (req: NodeRequest, res: NodeResponse, next: (err?: any) => void) => {
+    const url = req.url!;
+    let path: string;
+    try {
+      path = getRoutingPath(url);
+    } catch {
+      return next();
+    }
+    if (!isCanonicalFilePath(path)) {
+      return next();
+    }
+    const query = url.indexOf('?');
+    req.url = query === -1 ? path : path + url.slice(query);
+    serve(req, res, (err?: any) => {
+      req.url = url;
+      next(err);
+    });
+  };
+}
+
+function isCanonicalFilePath(path: string): boolean {
+  if (path.indexOf('\\') !== -1 || /%2f/i.test(path)) {
+    return false;
+  }
+  const segments = path.split('/');
+  // The first is before the leading "/", the last may be empty (a directory)
+  for (let i = 1; i < segments.length; i++) {
+    const segment = segments[i];
+    if (
+      (segment === '' && i < segments.length - 1) ||
+      segment === '.' ||
+      segment === '..'
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

@@ -2477,6 +2477,48 @@ describe('NodeAdapter', () => {
       expect(res.text).toBe('Hello from a file');
     });
 
+    describe('with middleware mounted on a subdirectory', () => {
+      beforeAll(() => {
+        mkdirSync(join(publicDir, 'payroll'));
+        writeFileSync(join(publicDir, 'payroll', 'a.csv'), 'salaries');
+      });
+
+      const deny = (req: NodeRequest, res: NodeResponse) => {
+        res.statusCode = 401;
+        res.end();
+      };
+
+      it.each([
+        '/static/payroll/a.csv',
+        '/static/%70ayroll/a.csv',
+        '/static//payroll/a.csv',
+        '/static/payroll%2Fa.csv',
+        '/static/./payroll/a.csv',
+        '/static/x/../payroll/a.csv',
+        '/static/payroll%5Ca.csv',
+      ])('should not serve %s past that middleware', async path => {
+        adapter.use('/static/payroll', deny);
+        adapter.useStaticAssets(publicDir, { prefix: '/static' });
+        const port = await startServer();
+
+        const res = await request(port, { path });
+
+        expect(res.status).not.toBe(200);
+        expect(res.text).not.toContain('salaries');
+      });
+
+      it('should still serve the other files, with their query string', async () => {
+        adapter.use('/static/payroll', deny);
+        adapter.useStaticAssets(publicDir, { prefix: '/static' });
+        const port = await startServer();
+
+        const res = await request(port, { path: '/static/%68ello.txt?v=1' });
+
+        expect(res.status).toBe(200);
+        expect(res.text).toBe('Hello from a file');
+      });
+    });
+
     it.each([
       '/static/../secret.txt',
       '/static/%2e%2e/secret.txt',
