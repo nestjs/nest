@@ -345,6 +345,11 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
           err: Error | null,
           msg: NatsMsg,
         ) => Promise<never>,
+        // The server answers a publish it refuses (no permission for the
+        // subject) with an error and no reply. nats.js hands that error to
+        // the subscription whose "requestSubject" (copied over from these
+        // options, as its own request() sets it) is the refused subject.
+        requestSubject: channel,
       });
 
       cleanup = () => {

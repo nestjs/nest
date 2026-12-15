@@ -1,3 +1,8 @@
+import {
+  ProtocolHandler,
+  SubscriptionImpl,
+  Subscriptions,
+} from '@nats-io/nats-core/internal';
 import { headers as createHeaders } from '@nats-io/transport-node';
 import { firstValueFrom } from 'rxjs';
 import { ClientNats } from '../../client/client-nats.js';
@@ -60,6 +65,33 @@ describe('ClientNats', () => {
     it('should publish stringified message to pattern name', () => {
       client['publish'](msg, () => {});
       expect(publishSpy.mock.calls[0][0]).toEqual(pattern);
+    });
+    it('should fail the request when the server refuses to publish it', async () => {
+      // nats.js routes the server's error to a subscription by the options
+      // it was created with, and (from nats-core 3.5.0) hands it over through
+      // the connection's guardedCallback()
+      const subscriptions = new Subscriptions();
+      const protocol = {
+        options: {},
+        guardedCallback: (sub: any, err: Error | null, msg: any) =>
+          sub.callback(err, msg),
+      };
+      subscribeSpy.mockImplementation((inbox, options) =>
+        subscriptions.add(
+          new SubscriptionImpl(protocol as any, inbox, options),
+        ),
+      );
+      const callback = vi.fn();
+
+      client['publish']({ pattern: 'orders.create', data: 'data' }, callback);
+      const error = ProtocolHandler.toError(
+        'Permissions Violation for Publish to "orders.create"',
+      );
+      subscriptions.handleError(error as any);
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(callback).toHaveBeenCalledExactlyOnceWith({ err: error });
+      expect(subscriptions.size()).toBe(0);
     });
     it('should add random bits to the reply inbox', () => {
       // createInbox() names the inbox after a counter that grows by a constant
