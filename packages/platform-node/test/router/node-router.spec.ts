@@ -751,6 +751,26 @@ describe('NodeRouter', () => {
       expect(names).toEqual(['report', '2026/10']);
     });
 
+    it('should get the wildcard of a path ending with "/" as the route it guards does', () => {
+      const seen: unknown[] = [];
+      router.useExact(
+        'GET',
+        '/documents/*path',
+        (req: any, _res: unknown, next: Next) => {
+          seen.push(req.params.path);
+          next();
+        },
+      );
+      router.get('/documents/*path', (req: any) => seen.push(req.params.path));
+
+      dispatch('GET', '/documents/finance/salaries.csv/');
+
+      expect(seen).toEqual([
+        ['finance', 'salaries.csv', ''],
+        ['finance', 'salaries.csv', ''],
+      ]);
+    });
+
     it('should not let a route with an empty parameter skip its middleware', () => {
       const guard = vi.fn();
       const route = vi.fn();

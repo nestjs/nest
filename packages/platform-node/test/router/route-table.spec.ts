@@ -339,11 +339,18 @@ describe('RouteTable', () => {
       }
     });
 
-    it('should not include a trailing slash in a wildcard', () => {
+    it('should include a trailing slash in a wildcard, as path-to-regexp does', () => {
       table.add('GET', '/files/*path', handler());
+      table.add('GET', '/tags/v-*rest', handler());
 
       expect(table.lookup('GET', '/files/a/b/')?.params).toEqual({
-        path: ['a', 'b'],
+        path: ['a', 'b', ''],
+      });
+      expect(table.lookup('GET', '/files//')?.params).toEqual({
+        path: ['', ''],
+      });
+      expect(table.lookup('GET', '/tags/v-1/')?.params).toEqual({
+        rest: ['1', ''],
       });
     });
 
@@ -736,15 +743,15 @@ describe('RouteTable', () => {
       ]);
     });
 
-    it('should still omit a trailing slash from a shared optional wildcard', () => {
+    it('should include a trailing slash in a shared optional wildcard', () => {
       table.add('GET', '/files/:name/*rest', handler());
       table.add('GET', '/files/:name{/*remaining}', handler());
 
       expect(
         table.lookup('GET', '/files/report/en/json/')?.paramsByHandler,
       ).toEqual([
-        { name: 'report', rest: ['en', 'json'] },
-        { name: 'report', remaining: ['en', 'json'] },
+        { name: 'report', rest: ['en', 'json', ''] },
+        { name: 'report', remaining: ['en', 'json', ''] },
       ]);
     });
 

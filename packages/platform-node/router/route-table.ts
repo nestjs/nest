@@ -766,7 +766,10 @@ export class RouteTable {
             : EMPTY_SEGMENT,
         );
       }
-      wildcard = path.slice(start, end).split('/').map(decodeSegment);
+      // Up to the very end of the path, a final "/" included: path-to-regexp
+      // captures it too ("/files/a/" is ["a", ""] for "/files/*path"), and
+      // the route has to read the value its middleware was matched with
+      wildcard = path.slice(start).split('/').map(decodeSegment);
     }
     // Share one object unless handlers need different names or captures.
     let params = new ParamsObject();
