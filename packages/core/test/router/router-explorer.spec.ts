@@ -693,6 +693,28 @@ describe('RouterExplorer', () => {
       expect(handler).not.toHaveBeenCalled();
     });
 
+    it.each([undefined, null, 0, {}])(
+      'should throw for a host list entry that is neither a string nor a regular expression (%s)',
+      entry => {
+        expect(() =>
+          (routerBuilder as any).applyHostFilter(
+            ['example.com', entry],
+            handler,
+          ),
+        ).toThrow(TypeError);
+      },
+    );
+
+    it('should accept a regular expression', () => {
+      const filter = (routerBuilder as any).applyHostFilter(
+        [/^api\./],
+        handler,
+      );
+      filter({ hostname: 'api.example.com' }, 'res');
+
+      expect(handler).toHaveBeenCalledOnce();
+    });
+
     describe('when the host has an optional group', () => {
       it.each([
         ['www.acme.example.com', { tenant: 'acme' }],

@@ -380,6 +380,13 @@ export class RouterExplorer {
           throw e;
         }
       }
+      if (!(host instanceof RegExp)) {
+        // Matching against any other value (e.g., an unset environment
+        // variable) would accept every host
+        throw new TypeError(
+          `Unsupported host "${String(host)}": a controller host must be a string or a regular expression.`,
+        );
+      }
       return { regexp: host, keys: [] };
     });
 
