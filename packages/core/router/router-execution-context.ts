@@ -169,6 +169,7 @@ export class RouterExecutionContext {
       httpStatusCode,
       responseHeaders,
       hasCustomHeaders,
+      hasCustomContentType,
     } = this.getMetadata(
       instance,
       callback,
@@ -295,22 +296,32 @@ export class RouterExecutionContext {
       // when the client goes away, wrap one in a value it cannot be sent as,
       // or replace one with something else.
       const handlerStreams: HandlerStream[] = [];
-      const resultOrDeferred = this.interceptorsConsumer.intercept(
-        interceptors,
-        [req, res, next],
-        instance,
-        callback,
-        handler(args, req, res, next, handlerObservable$, handlerStreams),
-        contextType,
-      );
-      const result = isSseHandler ? resultOrDeferred : await resultOrDeferred;
-      await (fnHandleResponse as HandlerResponseBasicFn)(
-        result,
-        res,
-        req,
-        handlerObservable$,
-        handlerStreams,
-      );
+      try {
+        const resultOrDeferred = this.interceptorsConsumer.intercept(
+          interceptors,
+          [req, res, next],
+          instance,
+          callback,
+          handler(args, req, res, next, handlerObservable$, handlerStreams),
+          contextType,
+        );
+        const result = isSseHandler ? resultOrDeferred : await resultOrDeferred;
+        await (fnHandleResponse as HandlerResponseBasicFn)(
+          result,
+          res,
+          req,
+          handlerObservable$,
+          handlerStreams,
+        );
+      } catch (err) {
+        // The type of the route's body does not describe the error the
+        // exception filters send instead (e.g. an object under "text/csv",
+        // which Fastify refuses to serialize), as Fastify's own error handler
+        // knows: it removes the type as well
+        hasCustomContentType &&
+          this.responseController.removeContentHeaders(res);
+        throw err;
+      }
     };
   }
 
@@ -379,6 +390,9 @@ export class RouterExecutionContext {
 
     const responseHeaders = this.reflectResponseHeaders(callback);
     const hasCustomHeaders = !isEmptyArray(responseHeaders);
+    const hasCustomContentType = responseHeaders.some(
+      ({ name }) => name.toLowerCase() === 'content-type',
+    );
     const handlerMetadata: HandlerMetadata = {
       argsLength,
       fnHandleResponse,
@@ -387,6 +401,7 @@ export class RouterExecutionContext {
       getParamsMetadata,
       httpStatusCode,
       hasCustomHeaders,
+      hasCustomContentType,
       responseHeaders,
     };
     this.handlerMetadataStorage.set(instance, methodName, handlerMetadata);

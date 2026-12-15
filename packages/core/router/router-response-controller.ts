@@ -42,7 +42,7 @@ import {
   toReadable,
   toResponseChunk,
 } from './streaming-body.js';
-import { isNil, isObject, isString } from '@nestjs/common/internal';
+import { isFunction, isNil, isObject, isString } from '@nestjs/common/internal';
 
 /**
  * Characters of events that may wait for an SSE client that is not
@@ -458,6 +458,24 @@ export class RouterResponseController {
         typeof value === 'function' ? value() : value,
       ),
     );
+  }
+
+  /**
+   * Removes the type and length a route declared for its body from a response
+   * whose headers have not been sent, ahead of the exception filters.
+   */
+  public removeContentHeaders<TResponse = unknown>(response: TResponse) {
+    const res = response as {
+      removeHeader?: (name: string) => unknown;
+    };
+    if (
+      !isFunction(res?.removeHeader) ||
+      this.applicationRef.isHeadersSent(response)
+    ) {
+      return;
+    }
+    res.removeHeader('content-type');
+    res.removeHeader('content-length');
   }
 
   public setStatus<TResponse = unknown>(
