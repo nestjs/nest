@@ -8,6 +8,7 @@ import {
   type RouteMatch,
   type RouteTableOptions,
   RouteTable,
+  type ShadowedRoute,
 } from './route-table.js';
 import {
   getCommonPrefix,
@@ -238,6 +239,14 @@ export class NodeRouter {
    * @internal
    */
   declare public requestPrototype: NodeRequest | undefined;
+  /**
+   * Called when a route cannot be reached for some paths another route also
+   * matches (see `RouteTableOptions.onShadowedRoute`): the `NodeAdapter`
+   * logs a warning.
+   *
+   * @internal
+   */
+  declare public onShadowedRoute: ((route: ShadowedRoute) => void) | undefined;
 
   constructor(finalHandler: FinalHandler, options: NodeRouterOptions = {}) {
     const { maxParamLength } = options;
@@ -258,7 +267,10 @@ export class NodeRouter {
     router.stack = [];
     router.skips = undefined;
     router.finalHandler = finalHandler;
-    router.routeTableOptions = { maxParamLength };
+    router.routeTableOptions = {
+      maxParamLength,
+      onShadowedRoute: route => router.onShadowedRoute?.(route),
+    };
     return router;
   }
 

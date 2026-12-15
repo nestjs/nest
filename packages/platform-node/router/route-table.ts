@@ -155,6 +155,8 @@ interface RegisteredRoute {
   path: string;
   /** Compiled on first use. */
   matcher?: Matcher;
+  /** Its group-free variants as segments, see `reportIfShadowed()`. */
+  segments?: Segment[][];
   /** What every path the route matches starts with. */
   prefix: string;
   handler: RouteHandler;
@@ -205,6 +207,29 @@ export interface RouteTableOptions {
    * not limited. Defaults to {@link MAX_PARAM_LENGTH}.
    */
   maxParamLength?: number;
+  /**
+   * Called when a route with a parameter next to text in a segment
+   * (":name@:host"), which the table matches after the others, cannot be
+   * reached for some paths another, less specific route of the table also
+   * matches (":id/settings"): those paths go to that route.
+   *
+   * @internal
+   */
+  onShadowedRoute?: (route: ShadowedRoute) => void;
+}
+
+/**
+ * A route that `RouteTable` cannot reach for some paths, see
+ * {@link RouteTableOptions.onShadowedRoute}.
+ *
+ * @internal
+ */
+export interface ShadowedRoute {
+  /** Upper-case method, or `null` for every method. */
+  method: string | null;
+  path: string;
+  /** The route that serves those paths instead. */
+  by: { method: string | null; path: string };
 }
 
 /**
@@ -228,6 +253,108 @@ const EMPTY_PARAM = {} as FoundRoute;
 const EMPTY_SEGMENT = {} as FoundRoute;
 
 function noop() {}
+
+// A segment of a group-free route: its tokens, or a wildcard taking the rest
+// of the path
+type Segment = Token[] | typeof REST;
+const REST = 'rest';
+
+// How specific a segment is: text, then a parameter next to text, then a
+// parameter, then a wildcard (as find-my-way ranks them)
+function segmentRank(segment: Segment): number {
+  if (segment === REST) {
+    return 0;
+  }
+  const hasParam = segment.some(token => token.type === 'param');
+  const hasText = segment.some(token => token.type === 'text');
+  return !hasParam ? 3 : hasText || segment.length > 1 ? 2 : 1;
+}
+
+// Splits a group-free route into its segments ("/a/:x@:y" gives [], [a] and
+// [x, @, y]); `undefined` for a wildcard that is not the last token
+function toSegments(tokens: Token[]): Segment[] | undefined {
+  const segments: Segment[] = [];
+  let current: Token[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === 'text') {
+      token.value.split('/').forEach((part, index) => {
+        if (index > 0) {
+          segments.push(current);
+          current = [];
+        }
+        if (part !== '') {
+          current.push({ type: 'text', value: part });
+        }
+      });
+    } else if (token.type === 'param') {
+      current.push(token);
+    } else if (
+      token.type === 'wildcard' &&
+      i === tokens.length - 1 &&
+      current.length === 0
+    ) {
+      segments.push(REST);
+      return segments;
+    } else {
+      return undefined;
+    }
+  }
+  segments.push(current);
+  return segments;
+}
+
+// A path segment `segment` matches: its text, with "x" for each parameter
+function sampleSegment(segment: Token[]): string {
+  return segment
+    .map(token => (token.type === 'text' ? token.value : 'x'))
+    .join('');
+}
+
+/**
+ * A path that both `precise`, a route without a wildcard, and `other` may
+ * match, when `other` is less specific than `precise` in some segment (a
+ * parameter where `precise` has text): taken from `other` where it only has
+ * text, from `precise` elsewhere. `undefined` when there is none.
+ */
+function getSharedPath(
+  precise: Segment[],
+  other: Segment[],
+): string | undefined {
+  const rest = other[other.length - 1] === REST;
+  const fixed = rest ? other.length - 1 : other.length;
+  if (rest ? precise.length <= fixed : precise.length !== fixed) {
+    return undefined;
+  }
+  let lessSpecific = false;
+  const parts: string[] = [];
+  for (let i = 0; i < precise.length; i++) {
+    const own = precise[i] as Token[];
+    const theirs = i < fixed ? other[i] : REST;
+    if (segmentRank(theirs) < segmentRank(own)) {
+      lessSpecific = true;
+    }
+    parts.push(
+      theirs !== REST && segmentRank(theirs) === 3
+        ? sampleSegment(theirs)
+        : sampleSegment(own),
+    );
+  }
+  return lessSpecific ? parts.join('/') : undefined;
+}
+
+function getSegments(route: RegisteredRoute): Segment[][] {
+  if (route.segments === undefined) {
+    const { tokens } = parse(route.path);
+    route.segments =
+      countGroups(tokens) > MAX_EXPANDED_GROUPS
+        ? []
+        : expandGroups(tokens)
+            .map(toSegments)
+            .filter(segments => segments !== undefined);
+  }
+  return route.segments;
+}
 
 function tokensHaveWildcard(tokens: Token[]): boolean {
   return tokens.some(
@@ -447,9 +574,15 @@ export class RouteTable {
   private hasPreciseFallbacks = false;
   /** Whether the record `find()` last matched ends with a bare parameter. */
   private foundBareParam = false;
+  /** The routes of `fallbackRoutes` that are `precise`. */
+  private readonly preciseRoutes: RegisteredRoute[] = [];
+  /** The pairs of routes `onShadowedRoute` was called for. */
+  private readonly reportedShadows = new Set<string>();
+  private readonly onShadowedRoute: RouteTableOptions['onShadowedRoute'];
 
   constructor(options: RouteTableOptions = {}) {
     this.maxParamLength = options.maxParamLength ?? MAX_PARAM_LENGTH;
+    this.onShadowedRoute = options.onShadowedRoute;
     const routerOptions = {
       ignoreTrailingSlash: true,
       maxParamLength: this.maxParamLength,
@@ -464,6 +597,13 @@ export class RouteTable {
    * @param method Upper-case HTTP method, or `null` for every method.
    */
   public add(method: string | null, path: string, handler: RouteHandler) {
+    this.register(method, path, handler);
+    if (this.onShadowedRoute !== undefined && this.preciseRoutes.length > 0) {
+      this.reportShadowedRoutes(this.routes[this.routes.length - 1]);
+    }
+  }
+
+  private register(method: string | null, path: string, handler: RouteHandler) {
     const seq = this.seq++;
     const route: RegisteredRoute = {
       method,
@@ -495,6 +635,9 @@ export class RouteTable {
         precise,
       });
       this.hasPreciseFallbacks ||= precise;
+      if (precise) {
+        this.preciseRoutes.push(route);
+      }
       return;
     }
     // The variants ending with "/" ("/admin/" of "/admin/{*path}") stay out
@@ -587,6 +730,70 @@ export class RouteTable {
           return;
         }
       }
+    }
+  }
+
+  /**
+   * Reports the routes of `preciseRoutes` that `route`, just added, keeps
+   * from some of their paths, or the one route that keeps `route` from them.
+   */
+  private reportShadowedRoutes(route: RegisteredRoute) {
+    if (this.preciseRoutes.includes(route)) {
+      for (const other of this.routes) {
+        if (!this.preciseRoutes.includes(other)) {
+          this.reportIfShadowed(route, other);
+        }
+      }
+      return;
+    }
+    for (const precise of this.preciseRoutes) {
+      this.reportIfShadowed(precise, route);
+    }
+  }
+
+  private reportIfShadowed(precise: RegisteredRoute, other: RegisteredRoute) {
+    if (
+      precise.method !== null &&
+      other.method !== null &&
+      precise.method !== other.method
+    ) {
+      return;
+    }
+    // Nest registers a route once per version or host it serves
+    const key = `${precise.method} ${precise.path}\n${other.method} ${other.path}`;
+    if (this.reportedShadows.has(key)) {
+      return;
+    }
+    const method = precise.method ?? other.method ?? 'GET';
+    try {
+      for (const own of getSegments(precise)) {
+        for (const theirs of getSegments(other)) {
+          const path = getSharedPath(own, theirs);
+          if (
+            path === undefined ||
+            !(precise.matcher ??= compileMatcher(precise.path))(path) ||
+            !(other.matcher ??= compileMatcher(other.path))(path)
+          ) {
+            continue;
+          }
+          const found = this.lookup(method, path);
+          if (
+            found !== null &&
+            found.seqs.includes(other.seq) &&
+            !found.seqs.includes(precise.seq)
+          ) {
+            this.reportedShadows.add(key);
+            this.onShadowedRoute!({
+              method: precise.method,
+              path: precise.path,
+              by: { method: other.method, path: other.path },
+            });
+            return;
+          }
+        }
+      }
+    } catch {
+      // Only a diagnostic: a path it cannot build or match is not reported
     }
   }
 

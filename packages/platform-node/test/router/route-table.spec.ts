@@ -647,6 +647,109 @@ describe('RouteTable', () => {
       expect(table.lookup('GET', '/a/5/raw')?.handlers).toEqual([raw]);
     });
 
+    describe('onShadowedRoute', () => {
+      let onShadowedRoute: ReturnType<typeof vi.fn>;
+
+      beforeEach(() => {
+        onShadowedRoute = vi.fn();
+        table = new RouteTable({ onShadowedRoute });
+      });
+
+      it.each([
+        ['registered after', false],
+        ['registered before', true],
+      ])(
+        'should report such a route another one keeps from some of its paths (%s)',
+        (_, preciseFirst) => {
+          if (preciseFirst) {
+            table.add('GET', '/a/:name@:host/:tab', handler());
+          }
+          table.add('GET', '/a/:id/settings', handler());
+          if (!preciseFirst) {
+            table.add('GET', '/a/:name@:host/:tab', handler());
+          }
+
+          expect(onShadowedRoute).toHaveBeenCalledExactlyOnceWith({
+            method: 'GET',
+            path: '/a/:name@:host/:tab',
+            by: { method: 'GET', path: '/a/:id/settings' },
+          });
+        },
+      );
+
+      it('should report it for a route of every method', () => {
+        table.add(null, '/f/:id/raw', handler());
+        table.add('GET', '/f/:from~:to/raw', handler());
+
+        expect(onShadowedRoute).toHaveBeenCalledExactlyOnceWith({
+          method: 'GET',
+          path: '/f/:from~:to/raw',
+          by: { method: null, path: '/f/:id/raw' },
+        });
+      });
+
+      it.each([
+        ['a route it is preferred to', '/a/:id'],
+        ['a route ending with a wildcard it is preferred to', '/a/*path'],
+        ['a wildcard over several segments', '/*path'],
+        ['a more specific route', '/a/team@home'],
+        ['a route that matches none of its paths', '/a/:id/settings/x'],
+        ['a route of another method', ['POST', '/a/:id']],
+      ])('should not report it for %s', (_, other) => {
+        const [method, path] = Array.isArray(other) ? other : ['GET', other];
+        table.add('GET', '/a/:name@:host', handler());
+        table.add(method, path, handler());
+
+        expect(onShadowedRoute).not.toHaveBeenCalled();
+      });
+
+      it('should report it once for routes registered once per version', () => {
+        table.add('GET', '/a/:name@:host/:tab', handler());
+        table.add('GET', '/a/:name@:host/:tab', handler());
+        table.add('GET', '/a/:id/settings', handler());
+        table.add('GET', '/a/:id/settings', handler());
+
+        expect(onShadowedRoute).toHaveBeenCalledOnce();
+      });
+
+      it('should report it after a catch-all registered before it, which serves its paths', () => {
+        table.add('GET', '{*any}', handler());
+        table.add('GET', '/a/:name@:host', handler());
+
+        expect(onShadowedRoute).toHaveBeenCalledExactlyOnceWith({
+          method: 'GET',
+          path: '/a/:name@:host',
+          by: { method: 'GET', path: '{*any}' },
+        });
+        expect(table.lookup('GET', '/a/team@x')?.seqs).toEqual([0]);
+      });
+
+      it('should not report it before a catch-all registered after it', () => {
+        table.add('GET', '/a/:name@:host', handler());
+        table.add('GET', '{*any}', handler());
+
+        expect(onShadowedRoute).not.toHaveBeenCalled();
+        expect(table.lookup('GET', '/a/team@x')?.seqs).toEqual([0]);
+      });
+
+      it('should not throw for a path with an invalid escape', () => {
+        table.add('GET', '/a/:id', handler());
+        table.add('GET', '/a/%zz@:host/:tab', handler());
+
+        expect(() =>
+          table.add('GET', '/a/:id/settings', handler()),
+        ).not.toThrow();
+      });
+
+      it('should not look for such routes in a table without one', () => {
+        table.add('GET', '/a/:id', handler());
+        table.add('GET', '/a/:id/settings', handler());
+        table.add('GET', '/a/*path', handler());
+
+        expect(onShadowedRoute).not.toHaveBeenCalled();
+      });
+    });
+
     it('should match a route path without a leading "/" as Express does', () => {
       // How @nestjs/serve-static registers the fallback of a single-page app
       table.add('GET', '{*any}', handler());

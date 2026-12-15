@@ -143,6 +143,23 @@ describe('NodeAdapter', () => {
       expect((await request(port, { path: '/users/me' })).text).toBe('me');
       expect((await request(port, { path: '/users/1' })).text).toBe('by id');
     });
+
+    it('should warn about a route another one keeps from some of its paths', () => {
+      const warn = vi
+        .spyOn((adapter as any).logger, 'warn')
+        .mockImplementation(() => {});
+      const noop = () => {};
+
+      adapter.get('/accounts/:name@:host', noop);
+      adapter.get('/accounts/:id', noop);
+      expect(warn).not.toHaveBeenCalled();
+
+      adapter.get('/accounts/:name@:host/:tab', noop);
+      adapter.get('/accounts/:id/settings', noop);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        'Route "GET /accounts/:name@:host/:tab" may not be reached for the paths that "GET /accounts/:id/settings" also matches, which go to the latter. Give one of the two routes a path the other cannot match.',
+      );
+    });
   });
 
   describe('getRouteMatchingOptions', () => {

@@ -192,6 +192,10 @@ export class NodeAdapter extends AbstractHttpAdapter<
       // For the requests of another server the router handles
       router.requestPrototype = this.requestClass.prototype;
     }
+    router.onShadowedRoute = ({ method, path, by }) =>
+      this.logger.warn(
+        `Route "${method ?? 'ALL'} ${path}" may not be reached for the paths that "${by.method ?? 'ALL'} ${by.path}" also matches, which go to the latter. Give one of the two routes a path the other cannot match.`,
+      );
     this.setInstance(router);
   }
 
