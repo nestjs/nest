@@ -1835,6 +1835,12 @@ export class FastifyAdapter<
     return false;
   }
 
+  public hasRouteConstraints(handler: Function): boolean {
+    return !isUndefined(
+      Reflect.getMetadata(FASTIFY_ROUTE_CONSTRAINTS_METADATA, handler),
+    );
+  }
+
   // The return type is spelled out (rather than "RouteMatchingOptions") so
   // that the declarations still compile against an older "@nestjs/common"
   public getRouteMatchingOptions(): {

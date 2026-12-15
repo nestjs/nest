@@ -1222,6 +1222,20 @@ describe('FastifyAdapter', () => {
     });
   });
 
+  describe('hasRouteConstraints', () => {
+    it('should tell whether a handler carries route constraints', () => {
+      const constrained = () => {};
+      Reflect.defineMetadata(
+        FASTIFY_ROUTE_CONSTRAINTS_METADATA,
+        { host: 'admin.example.com' },
+        constrained,
+      );
+
+      expect(fastifyAdapter.hasRouteConstraints(constrained)).toBe(true);
+      expect(fastifyAdapter.hasRouteConstraints(() => {})).toBe(false);
+    });
+  });
+
   describe('getRouteMatchingOptions', () => {
     it.each([
       {

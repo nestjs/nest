@@ -738,6 +738,17 @@ export interface HttpServer<
    */
   isRouteOrderSensitive?(): boolean;
   /**
+   * Tells the core whether a route handler carries constraints of the
+   * underlying router (e.g., Fastify's `@RouteConstraints()`), which let two
+   * routes share a method and path. The core does not compare such
+   * constraints: when the route conflict policy finds duplicate routes and
+   * either of them has constraints, the core registers both and leaves the
+   * pair to the router. Defaults to `false` when not implemented.
+   *
+   * @param handler The controller method the route was declared on.
+   */
+  hasRouteConstraints?(handler: Function): boolean;
+  /**
    * Tells the core how the underlying router matches request paths, so that
    * the routes excluded with `MiddlewareConsumer.exclude()` are matched the
    * same way: a request only skips the middleware when the router serves it
