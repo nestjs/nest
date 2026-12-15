@@ -48,6 +48,8 @@ interface RouteRecord {
   wildcardOffset: number;
   /** See `FindMyWayVariant.hasMixedSegment`. */
   hasMixedSegment: boolean;
+  /** See `FindMyWayVariant.endsWithBareParam`. */
+  endsWithBareParam: boolean;
   /** Every route of a HEAD record, see `RouteTable.addToRecord()`. */
   entries?: RecordEntry[];
   /**
@@ -98,6 +100,11 @@ interface FindMyWayVariant {
   hasMixedSegment: boolean;
   /** Ends with "/", see `toFindMyWayPath()`. */
   trailingSlash: boolean;
+  /**
+   * Whether the route ends with a parameter or wildcard that is a whole
+   * segment ("/users/:id", "/files/*path"), see `RouteTable.lookup()`.
+   */
+  endsWithBareParam: boolean;
 }
 
 function hasDistinctNames(paramNames: string[][]): boolean {
@@ -130,6 +137,11 @@ interface FallbackRoute {
   seq: number;
   /** Also in find-my-way, but for its variants ending with "/". */
   partial?: boolean;
+  /**
+   * A route find-my-way cannot express, without a wildcard
+   * (":name@:host"), see `RouteTable.lookup()`.
+   */
+  precise?: boolean;
   /**
    * For a partial route, matches its variants ending with "/" alone ("/files/"
    * of "/files/{*path}"), see `RouteTable.lookup()`.
@@ -216,6 +228,14 @@ const EMPTY_PARAM = {} as FoundRoute;
 const EMPTY_SEGMENT = {} as FoundRoute;
 
 function noop() {}
+
+function tokensHaveWildcard(tokens: Token[]): boolean {
+  return tokens.some(
+    token =>
+      token.type === 'wildcard' ||
+      (token.type === 'group' && tokensHaveWildcard(token.tokens)),
+  );
+}
 
 /**
  * What `find()` returns for a wildcard that `path` leaves empty. In a path
@@ -322,6 +342,7 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
   let segmentText = 0;
   let segmentHasParam = false;
   let hasMixedSegment = false;
+  let endsWithBareParam = false;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     switch (token.type) {
@@ -356,6 +377,8 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
         if (segmentText > 0 || segmentHasParam) {
           hasMixedSegment = true;
         }
+        endsWithBareParam =
+          i === tokens.length - 1 && segmentText === 0 && !segmentHasParam;
         path += `:${positionalName(paramNames.length)}`;
         paramNames.push(token.name);
         segmentHasParam = true;
@@ -368,6 +391,7 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
           return undefined;
         }
         wildcardSlashes = path.split('/').length - 1;
+        endsWithBareParam = segmentText === 0;
         path += '*';
         paramNames.push(token.name);
         hasWildcard = true;
@@ -395,6 +419,7 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
     wildcardOffset: hasWildcard ? segmentText : 0,
     hasMixedSegment,
     trailingSlash,
+    endsWithBareParam,
   };
 }
 
@@ -419,6 +444,9 @@ export class RouteTable {
   private routeSkips: number[] | undefined;
   private seq = 0;
   private hasPartialRoutes = false;
+  private hasPreciseFallbacks = false;
+  /** Whether the record `find()` last matched ends with a bare parameter. */
+  private foundBareParam = false;
 
   constructor(options: RouteTableOptions = {}) {
     this.maxParamLength = options.maxParamLength ?? MAX_PARAM_LENGTH;
@@ -456,12 +484,17 @@ export class RouteTable {
       variants.some(variant => variant === undefined) ||
       variants.every(variant => variant!.trailingSlash)
     ) {
+      const precise =
+        variants.some(variant => variant === undefined) &&
+        !tokensHaveWildcard(tokens);
       this.fallbackRoutes.push({
         method,
         matcher: compileMatcher(path),
         handler,
         seq,
+        precise,
       });
+      this.hasPreciseFallbacks ||= precise;
       return;
     }
     // The variants ending with "/" ("/admin/" of "/admin/{*path}") stay out
@@ -573,6 +606,7 @@ export class RouteTable {
       wildcardSlashes,
       wildcardOffset,
       hasMixedSegment,
+      endsWithBareParam,
     } = variant;
     const key = `${treeMethod} ${routePath}`;
     let record = this.records.get(key);
@@ -587,6 +621,7 @@ export class RouteTable {
         wildcardSlashes,
         wildcardOffset,
         hasMixedSegment,
+        endsWithBareParam,
         pathMatchers: [],
         hasPathMatchers: false,
       };
@@ -682,6 +717,15 @@ export class RouteTable {
       found = null;
     }
     if (found !== null) {
+      // A route find-my-way cannot express (":name@:host") is more specific
+      // than a parameter or wildcard that takes its whole segment (":id",
+      // "*path"), which find-my-way would pick for the same path
+      if (this.hasPreciseFallbacks && this.foundBareParam) {
+        const precise = this.lookupFallback(method, path, undefined, true);
+        if (precise !== null && precise !== PARAM_TOO_LONG) {
+          return precise;
+        }
+      }
       // find-my-way serves "/admin/" with a route for "/admin" (or a
       // catch-all), while it may be for the variant ending with "/" of a route
       // registered before ("/admin/{*path}"), as Express would match it. Any
@@ -772,6 +816,7 @@ export class RouteTable {
       wildcard = path.slice(start).split('/').map(decodeSegment);
     }
     // Share one object unless handlers need different names or captures.
+    this.foundBareParam = record.endsWithBareParam;
     let params = new ParamsObject();
     const paramsByHandler = record.hasDistinctParams ? [params] : undefined;
     // find-my-way matched "/admin/x/" with the variant of "/admin/{*path}"
@@ -878,9 +923,14 @@ export class RouteTable {
     path: string,
     // Only the partial routes registered before this one
     beforeSeq?: number,
+    // Only the routes find-my-way cannot express, without a wildcard
+    preciseOnly = false,
   ): RouteMatch | null {
     let exceeded = false;
     for (const route of this.fallbackRoutes) {
+      if (preciseOnly && !route.precise) {
+        continue;
+      }
       if (beforeSeq !== undefined) {
         if (route.seq >= beforeSeq) {
           break;

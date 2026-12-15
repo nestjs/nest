@@ -606,6 +606,47 @@ describe('RouteTable', () => {
   });
 
   describe('paths find-my-way cannot express', () => {
+    it.each([
+      ['registered after', false],
+      ['registered before', true],
+    ])(
+      'should prefer such a route to a parameter or wildcard taking its whole segment (%s)',
+      (_, preciseFirst) => {
+        const precise = handler();
+        const id = handler();
+        const rest = handler();
+        if (preciseFirst) {
+          table.add('GET', '/a/:name@:host', precise);
+        }
+        table.add('GET', '/a/:id', id);
+        table.add('GET', '/b/*path', rest);
+        table.add('GET', '/b/:from~:to', precise);
+        if (!preciseFirst) {
+          table.add('GET', '/a/:name@:host', precise);
+        }
+
+        expect(table.lookup('GET', '/a/team@x')).toMatchObject({
+          handlers: [precise],
+          params: { name: 'team', host: 'x' },
+        });
+        expect(table.lookup('GET', '/a/5')?.handlers).toEqual([id]);
+        expect(table.lookup('GET', '/b/1~2')?.handlers).toEqual([precise]);
+        expect(table.lookup('GET', '/b/1/2')?.handlers).toEqual([rest]);
+      },
+    );
+
+    it('should not prefer such a route with a wildcard to the routes of the tree', () => {
+      const id = handler();
+      const raw = handler();
+      table.add('GET', '{*any}', handler());
+      table.add('GET', '/a/*path/raw', handler());
+      table.add('GET', '/users/:id', id);
+      table.add('GET', '/a/:id/raw', raw);
+
+      expect(table.lookup('GET', '/users/5')?.handlers).toEqual([id]);
+      expect(table.lookup('GET', '/a/5/raw')?.handlers).toEqual([raw]);
+    });
+
     it('should match a route path without a leading "/" as Express does', () => {
       // How @nestjs/serve-static registers the fallback of a single-page app
       table.add('GET', '{*any}', handler());
