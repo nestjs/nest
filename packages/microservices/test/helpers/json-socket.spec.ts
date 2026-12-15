@@ -631,7 +631,8 @@ describe('JsonSocket', () => {
       vi.useFakeTimers();
       try {
         const socket = makeSocketStub();
-        const jsonSocket = new JsonSocket(socket);
+        // Only "drainTimeout" bounds how long they wait
+        const jsonSocket = new JsonSocket(socket, { drainTimeout: 0 });
         jsonSocket.pauseMessages();
         socket.emit('data', Buffer.from(frame({ n: 1 })));
 
@@ -699,6 +700,45 @@ describe('JsonSocket', () => {
         expect(errors).toEqual([
           new PendingMessagesTimeoutException(packet.length, 1000).message,
         ]);
+      });
+
+      it('drops a peer whose messages wait below maxBufferSize while none of the pending ones settles for drainTimeout', () => {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, { drainTimeout: 1000 });
+        jsonSocket.pauseMessages();
+        (jsonSocket as any).handleData(packet);
+        expect(socket.pause).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(999);
+        expect(socket.destroy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(socket.destroy).toHaveBeenCalledOnce();
+      });
+
+      it('keeps a held peer that has nothing waiting', () => {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, { drainTimeout: 1000 });
+        jsonSocket.pauseMessages();
+
+        vi.advanceTimersByTime(10_000);
+        expect(socket.destroy).not.toHaveBeenCalled();
+      });
+
+      it('restarts the timer whenever a message is resumed', () => {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, { drainTimeout: 1000 });
+        socket.on('message', () => jsonSocket.pauseMessages());
+        jsonSocket.pauseMessages();
+        (jsonSocket as any).handleData(packet + packet + packet);
+
+        for (let i = 0; i < 2; i++) {
+          vi.advanceTimersByTime(900);
+          jsonSocket.resumeMessages();
+        }
+        vi.advanceTimersByTime(999);
+        expect(socket.destroy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(socket.destroy).toHaveBeenCalledOnce();
       });
 
       it('keeps a peer whose messages are resumed in time', () => {

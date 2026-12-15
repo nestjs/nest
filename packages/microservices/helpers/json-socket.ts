@@ -375,9 +375,11 @@ export class JsonSocket extends TcpSocket {
   /**
    * Emits no further messages until "resumeMessages" is called. The data
    * read meanwhile is kept, and reading is suspended only once more than
-   * "maxBufferSize" characters are waiting. If none of the pending messages
-   * settles for "drainTimeout" after that, the peer is dropped: with reading
-   * suspended, it would not be noticed if it left.
+   * "maxBufferSize" characters are waiting. If data waits and none of the
+   * pending messages settles for "drainTimeout", the peer is dropped: with
+   * reading suspended, it would not be noticed if it left, and a client
+   * whose pending streams never end (the protocol cannot cancel them) would
+   * otherwise wait on that connection forever.
    */
   public override pauseMessages() {
     if (this.isHoldingMessages) {
@@ -448,14 +450,15 @@ export class JsonSocket extends TcpSocket {
    * than "maxBufferSize" characters wait for messages to be resumed.
    */
   private updateReading() {
-    const isWaitingTooLong =
-      this.isHoldingMessages && this.bufferedLength > this.maxBufferSize;
-    if (isWaitingTooLong) {
+    // Each message resumed restarts the timer (see "resumeMessages")
+    if (this.isHoldingMessages && this.bufferedLength > 0) {
       this.armHoldTimer();
     } else {
       this.clearHoldTimer();
     }
 
+    const isWaitingTooLong =
+      this.isHoldingMessages && this.bufferedLength > this.maxBufferSize;
     const shouldPause = this.isBackpressured || isWaitingTooLong;
     if (shouldPause === this.isReadingPaused || this.socket.destroyed) {
       return;

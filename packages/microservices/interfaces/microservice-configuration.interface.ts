@@ -187,7 +187,7 @@ export interface TcpOptions {
      * reading can no longer hold its responses, up to "maxSendBufferSize",
      * in memory indefinitely. Set to 0 to disable.
      *
-     * It also bounds how long reading may stay suspended because of
+     * It also bounds how long messages may wait because of
      * "maxConcurrentMessages" with no pending message settling.
      */
     drainTimeout?: number;
@@ -196,9 +196,15 @@ export interface TcpOptions {
      * (default: 1000). A message counts from the moment it is read until its
      * handler, and the stream the handler returned, have settled. Later
      * messages wait, and once more than "maxBufferSize" characters are
-     * waiting, reading from the peer is suspended. If none of its pending
-     * messages settles for "drainTimeout" after that, the connection is
-     * dropped. Set to 0 to disable.
+     * waiting, reading from the peer is suspended. If messages wait and none
+     * of its pending messages settles for "drainTimeout", the connection is
+     * dropped, which also ends the streams still pending on it. Set to 0 to
+     * disable.
+     *
+     * A client that unsubscribes does not end the stream on the server, so a
+     * stream that never completes on its own (e.g. "interval()") keeps its
+     * slot until the connection closes. A client shared by many callers of
+     * such a pattern needs a higher limit or a connection of its own.
      */
     maxConcurrentMessages?: number;
     /**
