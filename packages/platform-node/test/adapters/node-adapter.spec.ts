@@ -2442,6 +2442,82 @@ describe('NodeAdapter', () => {
       expect(untrusted.text).toBe('ok');
       expect(untrusted.headers['access-control-allow-origin']).toBeUndefined();
     });
+
+    describe('with async callbacks', () => {
+      const lookupError = new Error('Tenant lookup failed');
+      const rejecting = async () => {
+        throw lookupError;
+      };
+      const get = () =>
+        request(port, {
+          path: '/cats',
+          headers: { origin: 'https://shop.example' },
+        });
+
+      // Registered after the CORS middleware, as Nest does
+      const serve = () => {
+        routeTo('/cats');
+        adapter.setErrorHandler(
+          (err: Error, _req: NodeRequest, res: NodeResponse, _next: Next) =>
+            adapter.reply(res, err.message, 500),
+        );
+      };
+
+      it.each([
+        ['an origin function', { origin: rejecting }],
+        ['an options delegate', rejecting],
+        [
+          'the origin function of delegated options',
+          (_req: unknown, callback: Function) =>
+            callback(null, { origin: rejecting }),
+        ],
+      ])('should fail the request when %s rejects', async (_, options) => {
+        adapter.enableCors(options as any);
+        serve();
+
+        const res = await get();
+
+        expect(res.status).toBe(500);
+        expect(res.text).toBe('Tenant lookup failed');
+      });
+
+      it('should apply the origin an async origin function passes on', async () => {
+        adapter.enableCors({
+          origin: async (origin, callback) => {
+            await Promise.resolve();
+            callback(null, origin);
+          },
+        });
+        serve();
+
+        const res = await get();
+
+        expect(res.text).toBe('ok');
+        expect(res.headers['access-control-allow-origin']).toBe(
+          'https://shop.example',
+        );
+      });
+
+      it('should log a rejection after the origin was passed on', async () => {
+        const logError = vi
+          .spyOn(adapter['logger'], 'error')
+          .mockImplementation(() => {});
+        adapter.enableCors({
+          origin: async (origin, callback) => {
+            callback(null, origin);
+            throw lookupError;
+          },
+        });
+        serve();
+
+        const res = await get();
+
+        expect(res.text).toBe('ok');
+        await vi.waitFor(() =>
+          expect(logError).toHaveBeenCalledWith(lookupError),
+        );
+      });
+    });
   });
 
   describe('useStaticAssets', () => {
