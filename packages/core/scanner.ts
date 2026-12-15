@@ -59,6 +59,7 @@ import {
   type ExistingProvider,
   type FactoryProvider,
   type InjectionToken,
+  Logger,
   type NestInterceptor,
   type PipeTransform,
   Scope,
@@ -89,6 +90,9 @@ const ENHANCER_KIND_BY_TOKEN: Record<string, EnhancerKind> = {
 };
 
 export class DependenciesScanner {
+  private readonly logger = new Logger(DependenciesScanner.name, {
+    timestamp: true,
+  });
   private readonly applicationProvidersApplyMap: ApplicationProviderWrapper[] =
     [];
 
@@ -612,6 +616,13 @@ export class DependenciesScanner {
   }
 
   public insertController(controller: Type<Controller>, token: string) {
+    if (getClassScope(controller) === Scope.TRANSIENT) {
+      // Nothing injects a controller, so a transient one is never constructed:
+      // its handlers would run on an unconstructed instance
+      this.logger.warn(
+        `The controller "${controller.name}" is declared with "Scope.TRANSIENT", which controllers do not support. Use "Scope.DEFAULT" or "Scope.REQUEST" instead.`,
+      );
+    }
     this.container.addController(controller, token);
   }
 
