@@ -40,6 +40,7 @@ export interface HandlerMetadata {
   httpStatusCode: number;
   responseHeaders: any[];
   hasCustomHeaders: boolean;
+  hasCustomContentType?: boolean;
   getParamsMetadata: (
     moduleKey: string,
     contextId?: ContextId,

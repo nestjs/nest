@@ -944,6 +944,41 @@ describe('InstanceWrapper', () => {
     });
   });
 
+  describe('detachFromDependencies', () => {
+    it('should remove the transient instances of transient dependencies that depend on each other', () => {
+      const consumer = new InstanceWrapper({ name: 'Consumer' });
+      const first = new InstanceWrapper({
+        name: 'First',
+        scope: Scope.TRANSIENT,
+      });
+      const second = new InstanceWrapper({
+        name: 'Second',
+        scope: Scope.TRANSIENT,
+      });
+      consumer.addCtorMetadata(0, first);
+      first.addCtorMetadata(0, second);
+      second.addCtorMetadata(0, first);
+
+      const createValue = () => ({
+        instance: {},
+        isResolved: true,
+        isConstructorCalled: true,
+      });
+      first.setInstanceByInquirerId(STATIC_CONTEXT, consumer.id, createValue());
+      second.setInstanceByInquirerId(
+        STATIC_CONTEXT,
+        `${consumer.id}:${first.id}`,
+        createValue(),
+      );
+      const kept = createValue();
+      second.setInstanceByInquirerId(STATIC_CONTEXT, 'other', kept);
+
+      expect(() => consumer.detachFromDependencies()).not.toThrow();
+      expect(first.getStaticTransientInstances()).toEqual([]);
+      expect(second.getStaticTransientInstances()).toEqual([kept]);
+    });
+  });
+
   describe('removeInstanceByContextId', () => {
     describe('without inquirer', () => {
       it('should remove instance for given context', () => {
@@ -1336,6 +1371,50 @@ describe('InstanceWrapper', () => {
         expect(instance).toBeNull();
         expect(isResolved).toBe(false);
         expect(isPending).toBeFalsy();
+      });
+
+      it('should drop the previous scope when the given factory has none', () => {
+        const wrapper = new InstanceWrapper({
+          scope: Scope.REQUEST,
+          durable: true,
+        });
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+
+        wrapper.mergeWith({ provide: 'token', useFactory: () => 'value' });
+
+        expect(wrapper.scope).toBe(Scope.DEFAULT);
+        expect(wrapper.durable).toBeUndefined();
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+      });
+
+      it('should take the scope and durability of the given factory', () => {
+        const wrapper = new InstanceWrapper();
+        expect(wrapper.isDependencyTreeStatic()).toBe(true);
+
+        wrapper.mergeWith({
+          provide: 'token',
+          useFactory: () => 'value',
+          scope: Scope.REQUEST,
+          durable: true,
+        });
+
+        expect(wrapper.scope).toBe(Scope.REQUEST);
+        expect(wrapper.durable).toBe(true);
+        expect(wrapper.isDependencyTreeStatic()).toBe(false);
+        expect(wrapper.isDependencyTreeDurable()).toBe(true);
+      });
+
+      it('should support transient instances after taking a transient scope', () => {
+        const wrapper = new InstanceWrapper();
+        wrapper.mergeWith({
+          provide: 'token',
+          useFactory: () => 'value',
+          scope: Scope.TRANSIENT,
+        });
+
+        expect(() =>
+          wrapper.getInstanceByContextId(STATIC_CONTEXT, 'inquirer'),
+        ).not.toThrow();
       });
 
       describe('and it has injected dependencies', () => {

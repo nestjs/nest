@@ -11,9 +11,7 @@ export const VERSION_NEUTRAL = Symbol('VERSION_NEUTRAL');
  * @publicApi
  */
 export type VersionValue =
-  | string
-  | typeof VERSION_NEUTRAL
-  | Array<string | typeof VERSION_NEUTRAL>;
+  string | typeof VERSION_NEUTRAL | Array<string | typeof VERSION_NEUTRAL>;
 
 /**
  * @publicApi

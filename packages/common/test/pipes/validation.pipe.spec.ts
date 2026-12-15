@@ -824,38 +824,28 @@ describe('ValidationPipe', () => {
           ).rejects.toBeDefined();
         });
       });
-      describe('when values are converted implicitly', () => {
-        class CredentialsDto {
-          @IsString()
-          public email: string;
-        }
-        const credentialsMetadata: ArgumentMetadata = {
-          type: 'body',
-          metatype: CredentialsDto,
-          data: '',
-        };
+      describe('when only transformOptions is set', () => {
+        class QueryDto {
+          @Transform(({ value }) => value === 'true')
+          @IsBoolean()
+          active: boolean;
 
-        it('should return the value that was validated', async () => {
+          @Transform(({ value }) => value.split(','))
+          @IsArray()
+          tags: string[];
+        }
+
+        it('should return the incoming value without running @Transform() again', async () => {
           target = new ValidationPipe({
             transformOptions: { enableImplicitConversion: true },
           });
-          const result = await target.transform(
-            { email: { $ne: null } },
-            credentialsMetadata,
-          );
-          expect(result).not.toBeInstanceOf(CredentialsDto);
-          expect(result).toEqual({ email: '[object Object]' });
-        });
-        it('should return the value that was validated with a custom exception factory', async () => {
-          target = new ValidationPipe({
-            transformOptions: { enableImplicitConversion: true },
-            exceptionFactory: () => new Error('custom'),
+          const value = { active: 'true', tags: 'a,b' };
+          const result = await target.transform(value, {
+            type: 'query',
+            metatype: QueryDto,
+            data: '',
           });
-          const result = await target.transform(
-            { email: { $ne: null } },
-            credentialsMetadata,
-          );
-          expect(result).toEqual({ email: '[object Object]' });
+          expect(result).toBe(value);
         });
       });
     });
@@ -902,6 +892,40 @@ describe('ValidationPipe', () => {
         await expect(
           target.transform({ tags }, tagsMetadata),
         ).rejects.toBeDefined();
+      });
+
+      describe('when class-transformer builds the array from an object', () => {
+        class ImplicitTagsDto {
+          @ArrayMinSize(2)
+          @IsString({ each: true })
+          tags: string[];
+        }
+        const implicitTagsMetadata: ArgumentMetadata = {
+          type: 'body',
+          metatype: ImplicitTagsDto,
+          data: '',
+        };
+
+        it('should validate the array without its gaps', async () => {
+          target = new ValidationPipe({
+            transformOptions: { enableImplicitConversion: true },
+          });
+          await expect(
+            target.transform({ tags: { 4: 'a' } }, implicitTagsMetadata),
+          ).rejects.toBeDefined();
+        });
+
+        it('should return the array without its gaps', async () => {
+          target = new ValidationPipe({
+            transform: true,
+            transformOptions: { enableImplicitConversion: true },
+          });
+          const result = await target.transform(
+            { tags: { 1: 'a', 1000: 'b' } },
+            implicitTagsMetadata,
+          );
+          expect(result.tags).toEqual(['a', 'b']);
+        });
       });
 
       it('should let a subclass override closeArrayGaps', async () => {

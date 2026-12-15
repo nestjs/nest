@@ -53,10 +53,13 @@ export class RoutePathFactory {
         : [versionOrVersions as string | typeof VERSION_NEUTRAL];
       versionedPaths = versions.map(version => ({
         // Version Neutral - Do not include version in URL
+        // Add the slash only when missing, as `RouteInfoPathExtractor` does
+        // for the path middleware is mounted on: a prefix (or a version) with
+        // a slash of its own must give "/v1" on both sides, not "//v1" here
         path:
           version === VERSION_NEUTRAL
             ? ''
-            : `/${versionPrefix}${String(version)}`,
+            : addLeadingSlash(`${versionPrefix}${String(version)}`),
         version,
       }));
     }
@@ -243,7 +246,7 @@ export class RoutePathFactory {
       if (typeof version !== 'string') {
         continue;
       }
-      const prefix = `/${versionPrefix}${version}`;
+      const prefix = addLeadingSlash(`${versionPrefix}${version}`);
       if (path === prefix || path.startsWith(`${prefix}/`)) {
         return prefix;
       }

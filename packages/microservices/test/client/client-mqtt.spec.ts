@@ -122,14 +122,34 @@ describe('ClientMqtt', () => {
           false,
         );
       });
+      it('should give the subscription up, as mqtt.js keeps the topic of one lost with the connection', () => {
+        subscribeSpy.mockImplementation((name, fn) =>
+          fn(new Error('Connection closed')),
+        );
+
+        const teardown = client['publish'](msg, vi.fn());
+        teardown();
+
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(
+          `${pattern}/reply`,
+        );
+      });
     });
-    describe('when a topic would hold a wildcard or the null character', () => {
+    describe('when a topic would hold a wildcard or a control character', () => {
       // A pattern built from request data, such as `devices/${id}/status`
       it.each([
         'devices/+/status',
         'devices/#',
         'devices/a+b',
         'devices/\u0000',
+        'devices/\u0001/status',
+        'devices/a\tb',
+        'devices/a\nb',
+        'devices/\u007f',
+        'devices/\u0085',
+        'devices/\ufdd0',
+        'devices/\uffff',
+        'devices/\u{10ffff}',
       ])(
         'should fail the request on %j without subscribing or publishing',
         pattern => {
@@ -339,6 +359,78 @@ describe('ClientMqtt', () => {
       });
     });
 
+    describe('MQTT 5 properties longer than 65535 bytes', () => {
+      const tooLong = 'a'.repeat(65536);
+
+      it.each([
+        ['contentType', { contentType: tooLong }],
+        ['responseTopic', { responseTopic: tooLong }],
+        ['correlationData', { correlationData: Buffer.alloc(65536) }],
+        ['a user property name', { userProperties: { [tooLong]: 'value' } }],
+        ['a user property value', { userProperties: { name: tooLong } }],
+        [
+          'a listed user property value',
+          { userProperties: { name: ['a', tooLong] } },
+        ],
+      ])(
+        'should fail the request over %s without publishing',
+        (_, properties) => {
+          untypedClient.options.protocolVersion = 5;
+          msg.data = new MqttRecord('data', { qos: 1, properties });
+          const callback = vi.fn();
+
+          client['publish'](msg, callback);
+
+          expect(callback).toHaveBeenCalledExactlyOnceWith({
+            err: expect.objectContaining({
+              message: expect.stringContaining('longer than 65535 bytes'),
+            }),
+          });
+          expect(publishSpy).not.toHaveBeenCalled();
+          expect(client['routingMap'].size).toBe(0);
+        },
+      );
+
+      it('should fail an event over one without publishing it', async () => {
+        untypedClient.options.protocolVersion = 5;
+
+        await expect(
+          client['dispatchEvent']({
+            pattern,
+            data: new MqttRecord('data', {
+              properties: { contentType: tooLong },
+            }),
+          }),
+        ).rejects.toThrow('longer than 65535 bytes');
+        expect(publishSpy).not.toHaveBeenCalled();
+      });
+
+      it('should publish properties of 65535 bytes', () => {
+        untypedClient.options.protocolVersion = 5;
+        const longest = 'a'.repeat(65535);
+        msg.data = new MqttRecord('data', {
+          properties: {
+            contentType: longest,
+            userProperties: { [longest]: longest },
+          },
+        });
+
+        client['publish'](msg, vi.fn());
+
+        expect(publishSpy).toHaveBeenCalledOnce();
+      });
+
+      it('should leave them to MQTT 3, which does not send them', () => {
+        msg.data = new MqttRecord('data', {
+          properties: { contentType: tooLong },
+        });
+
+        client['publish'](msg, vi.fn());
+
+        expect(publishSpy).toHaveBeenCalledOnce();
+      });
+    });
+
     describe('packet metadata', () => {
       it('should send it as MQTT 5 user properties, and not in the payload', () => {
         untypedClient.options.protocolVersion = 5;
@@ -435,11 +527,38 @@ describe('ClientMqtt', () => {
         });
       });
 
-      it('should leave the response channel subscribed', () => {
-        // A concurrent request on this pattern may still be waiting for its
-        // own subscribe reply, so the subscription is left to self-heal.
+      it('should unsubscribe from the response channel', () => {
+        // With a pattern made of request data, there may never be another
+        // request that reuses the subscription
         client['publish'](msg, vi.fn());
 
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(responseChannel);
+      });
+
+      it('should unsubscribe as well when the serializer throws', () => {
+        publishSpy.mockReset();
+        const error = new RangeError('Maximum call stack size exceeded');
+        vi.spyOn(client['serializer'], 'serialize').mockImplementation(() => {
+          throw error;
+        });
+        const callback = vi.fn();
+
+        client['publish'](msg, callback);
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith({ err: error });
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(client['subscriptionsCount'].size).toBe(0);
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(responseChannel);
+      });
+
+      it('should keep the response channel subscribed for a request that waits for the subscription', () => {
+        // The first request publishes only once the broker has answered
+        subscribeSpy.mockImplementation(() => {});
+        client['publish'](msg, vi.fn());
+
+        client['publish'](msg, vi.fn());
+
+        expect(client['subscriptionsCount'].get(responseChannel)).toBe(1);
         expect(unsubscribeSpy).not.toHaveBeenCalled();
       });
 
@@ -450,7 +569,7 @@ describe('ClientMqtt', () => {
 
         expect(client['routingMap'].size).toBe(0);
         expect(client['subscriptionsCount'].has(responseChannel)).toBe(false);
-        expect(unsubscribeSpy).not.toHaveBeenCalled();
+        expect(unsubscribeSpy).toHaveBeenCalledOnce();
       });
 
       it('should keep the count of the requests already using the channel', () => {
@@ -488,6 +607,7 @@ describe('ClientMqtt', () => {
         expect(callback).toHaveBeenCalledWith({ err: publishError });
         expect(client['routingMap'].size).toBe(0);
         expect(client['subscriptionsCount'].has(responseChannel)).toBe(false);
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(responseChannel);
       });
 
       it('should not fail a request again once it is torn down', async () => {
@@ -542,6 +662,33 @@ describe('ClientMqtt', () => {
       response: 'test',
       id: '1',
     };
+    describe('when the reply is larger than "maxMessageSize"', () => {
+      it('should drop it without decoding it', async () => {
+        const limitedClient = new ClientMqtt({ maxMessageSize: 16 });
+        const errorSpy = vi
+          .spyOn(limitedClient['logger'], 'error')
+          .mockImplementation(() => {});
+        const deserializeSpy = vi.spyOn(
+          limitedClient['deserializer'],
+          'deserialize',
+        );
+        const routed = vi.fn();
+        limitedClient['routingMap'].set(responseMessage.id, routed);
+
+        await limitedClient.createResponseCallback()(
+          'channel',
+          Buffer.from(JSON.stringify(responseMessage)),
+        );
+        expect(routed).not.toHaveBeenCalled();
+        expect(deserializeSpy).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalled();
+      });
+      it('should use the default limit when the option is not a number', () => {
+        expect(new ClientMqtt({ maxMessageSize: NaN })['maxMessageSize']).toBe(
+          16 * 1024 * 1024,
+        );
+      });
+    });
 
     describe('not completed', () => {
       beforeEach(async () => {
@@ -1262,15 +1409,17 @@ describe('ClientMqtt', () => {
         expect(err).toBeInstanceOf(Error),
       );
     });
-    it.each(['devices/+/status', 'devices/#', 'devices/\u0000'])(
-      'should not publish an event on %j',
-      pattern => {
-        expect(() =>
-          client['dispatchEvent']({ pattern, data: 'data' }),
-        ).toThrow(InvalidMqttTopicNameException);
-        expect(publishStub).not.toHaveBeenCalled();
-      },
-    );
+    it.each([
+      'devices/+/status',
+      'devices/#',
+      'devices/\u0000',
+      'devices/\u0001',
+    ])('should not publish an event on %j', pattern => {
+      expect(() => client['dispatchEvent']({ pattern, data: 'data' })).toThrow(
+        InvalidMqttTopicNameException,
+      );
+      expect(publishStub).not.toHaveBeenCalled();
+    });
     it('should not publish an event whose topic exceeds the maximum topic length', () => {
       const pattern = 'a'.repeat(MQTT_MAX_TOPIC_LENGTH + 1);
 

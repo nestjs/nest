@@ -517,12 +517,15 @@ export class WebSocketsController {
     const isTreeDurable = isStatic
       ? this.areGlobalScopedEnhancersDurable()
       : instanceWrapper.isDependencyTreeDurable();
-    const targetCallback = instance[methodName];
     const connectionHookCalls = this.getConnectionHookCalls(instanceWrapper);
 
     return async (...args: unknown[]) => {
       const [client] = args;
       let contextId: ContextId | undefined;
+      // A scoped gateway's wrapper holds an object whose constructor never ran:
+      // a hook declared as a class property (`handleConnection = () => {}`) is
+      // missing from it and only exists on the instance of this connection
+      let targetCallback = instance[methodName];
       let isResolved = false;
       let markConnectionHookAsCalled: (() => void) | undefined;
 
@@ -565,6 +568,7 @@ export class WebSocketsController {
         }
         const scopedMethod = contextInstance[methodName] as
           ((...methodArgs: unknown[]) => unknown) | undefined;
+        targetCallback ??= scopedMethod;
         const result = scopedMethod?.apply(contextInstance, args);
         // Not waited for, as a default-scoped gateway does not wait for its
         // connection hook to finish before it handles the disconnect either
@@ -590,6 +594,11 @@ export class WebSocketsController {
             );
           } catch {
             this.logResolutionError(instance, methodName, err);
+            if (methodName === 'handleConnection') {
+              // Neither the hook nor a filter ran for this client, so it is
+              // closed rather than left connected without either check
+              this.config.getIoAdapter()?.closeClient?.(client);
+            }
             return;
           }
         }

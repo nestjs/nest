@@ -208,6 +208,10 @@ export class ValidationPipe implements PipeTransform {
       value,
       this.transformOptions,
     );
+    // class-transformer turns an object into an array where the class
+    // declares one (e.g. with "enableImplicitConversion"), with its keys as
+    // indexes, so the entity may hold sparse arrays the value did not.
+    this.closeArrayGaps(entity);
 
     const originalEntity = entity;
     const isCtorNotEqual = entity.constructor !== metatype;
@@ -292,12 +296,8 @@ export class ValidationPipe implements PipeTransform {
 
     // we check if the number of keys of the "validatorOptions" is higher than 1 (instead of 0)
     // because the "forbidUnknownValues" now fallbacks to "false" (in case it wasn't explicitly specified)
-    // With "transformOptions" (e.g. "enableImplicitConversion"), the rules
-    // ran on a value that class-transformer converted, so that value is
-    // returned instead of the one that came in.
     const shouldTransformToPlain =
-      Object.keys(this.validatorOptions).length > 1 ||
-      !isUndefined(this.transformOptions);
+      Object.keys(this.validatorOptions).length > 1;
     return shouldTransformToPlain
       ? classTransformer.classToPlain(entity, this.transformOptions)
       : value;

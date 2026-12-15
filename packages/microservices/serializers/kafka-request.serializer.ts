@@ -78,7 +78,18 @@ export class KafkaRequestSerializer implements Serializer<
         MAX_HEADER_VALUES,
       );
     }
-    const request: KafkaRequest = { ...record, headers: { ...headers } };
+    const request: KafkaRequest & { partition?: unknown; timestamp?: unknown } =
+      { ...record, headers: { ...headers } };
+    // kafkajs takes the partition and the timestamp as numbers and turns an
+    // array into text every time it uses one, which for a deeply nested array
+    // keeps the event loop busy. Neither is ever an array, so one is left out,
+    // as headers of the wrong type are.
+    if (Array.isArray(request.partition)) {
+      delete request.partition;
+    }
+    if (Array.isArray(request.timestamp)) {
+      delete request.timestamp;
+    }
 
     request.value = this.encode(request.value);
     if (!isNil(request.key)) {
@@ -95,6 +106,8 @@ export class KafkaRequestSerializer implements Serializer<
       if (
         isPlainObject(value) ||
         Array.isArray(value) ||
+        // No "toString" to call, as for a body Fastify parses from a form
+        !isFunction(value.toString) ||
         value.toString == Object.prototype.toString // Prevent default [object Object] behavior
       ) {
         return stringifyAllowingBigInt(value);

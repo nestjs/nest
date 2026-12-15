@@ -1,4 +1,5 @@
 import type { Type } from '@nestjs/common';
+import { AsyncResource } from 'async_hooks';
 import * as net from 'net';
 import { Server as NetSocket, Socket } from 'net';
 import { isObservable, Observable, of, ReplaySubject } from 'rxjs';
@@ -82,6 +83,11 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
    * How many messages of each socket are being handled.
    */
   protected readonly pendingMessages = new WeakMap<TcpSocket, number>();
+  /**
+   * Sockets paused at "maxConcurrentMessages" whose resume has not been
+   * scheduled yet (see "scheduleResume").
+   */
+  protected readonly heldSockets = new WeakSet<TcpSocket>();
   /**
    * What settles the message of a context, until a processing end hook
    * runner takes it over (see "createProcessingEndHookRunner").
@@ -195,9 +201,21 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
       this.boundSockets.delete(readSocket),
     );
     this.trackDisconnect(readSocket);
-    readSocket.on('message', (msg: ReadPacket & PacketId) =>
-      this.handleMessage(readSocket, msg).catch(err => this.handleError(err)),
-    );
+    // A message held back by "maxConcurrentMessages", or behind a reply the
+    // peer is slow to read, is emitted once an earlier message settles or
+    // that reply drains, so within the async context of another message,
+    // possibly of another user of a shared connection. Each message gets a
+    // scope of its own instead, derived from the connection's, so that the
+    // only AsyncLocalStorage stores it inherits are those of the connection.
+    const connectionScope = new AsyncResource('ServerTCP.connection');
+    readSocket.on('message', (msg: ReadPacket & PacketId) => {
+      const messageScope = connectionScope.runInAsyncScope(
+        () => new AsyncResource('ServerTCP.message'),
+      );
+      messageScope.runInAsyncScope(() =>
+        this.handleMessage(readSocket, msg).catch(err => this.handleError(err)),
+      );
+    });
     readSocket.on(TcpEventsMap.ERROR, err => {
       const invalidError = new InvalidTcpDataReceptionException(err);
       this.handleError(invalidError as any);
@@ -301,6 +319,7 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
     if (pending >= this.maxConcurrentMessages) {
       // A socket class written for an older version may lack it
       socket.pauseMessages?.();
+      this.heldSockets.add(socket);
     }
 
     let isPending = true;
@@ -317,7 +336,7 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
         stillPending < this.maxConcurrentMessages &&
         !this.isManuallyTerminated
       ) {
-        socket.resumeMessages?.();
+        this.scheduleResume(socket);
       }
       // A graceful close ends each connection once its own messages are done
       if (
@@ -330,6 +349,30 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
         setImmediate(() => this.endSocketIfIdle(socket));
       }
     };
+  }
+
+  /**
+   * Hands a held socket its next messages on the next turn of the event loop
+   * rather than where one of its messages settles. A message whose handler
+   * does not wait for I/O settles in the very microtask run that started it,
+   * so resuming from there would let each held message start the next one,
+   * and the whole backlog of one peer would be handled ahead of every other
+   * connection, every timer and the replies queued meanwhile (see
+   * "Server#send"). This way no turn starts more than "maxConcurrentMessages"
+   * of them.
+   */
+  protected scheduleResume(socket: TcpSocket) {
+    // Not held, or already scheduled
+    if (!this.heldSockets.delete(socket)) {
+      return;
+    }
+    setImmediate(() => {
+      // The socket emitted nothing meanwhile, so its count can only have
+      // dropped, but the server may have been closed
+      if (!this.isManuallyTerminated) {
+        socket.resumeMessages?.();
+      }
+    });
   }
 
   /**

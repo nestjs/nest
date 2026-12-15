@@ -7,7 +7,17 @@ export function getInstancesGroupedByHierarchyLevel(
     | Array<[InjectionToken, InstanceWrapper]>
   >
 ): Map<number, unknown[]> {
-  const groupedByHierarchyLevel = new Map<number, unknown[]>();
+  // One instance can be exposed under several tokens (a factory that returns
+  // another provider, or one value given to several providers), and its
+  // hooks are called once, as for an alias (`useExisting`): at the lowest
+  // level it is found at
+  const levelByInstance = new Map<unknown, number>();
+  const addInstance = (instance: unknown, level: number) => {
+    const knownLevel = levelByInstance.get(instance);
+    if (knownLevel === undefined || level < knownLevel) {
+      levelByInstance.set(instance, level);
+    }
+  };
 
   for (const collection of collections) {
     for (const [_, wrapper] of collection) {
@@ -16,24 +26,26 @@ export function getInstancesGroupedByHierarchyLevel(
       }
 
       const level = wrapper.hierarchyLevel;
-      if (!groupedByHierarchyLevel.has(level)) {
-        groupedByHierarchyLevel.set(level, []);
-      }
-
-      const byHierarchyLevelGroup = groupedByHierarchyLevel.get(level);
       if (wrapper.isTransient) {
-        const staticTransientInstances = wrapper
+        wrapper
           .getStaticTransientInstances()
           .filter(i => !!i)
-          .map(i => i.instance);
-        byHierarchyLevelGroup!.push(...staticTransientInstances);
+          .forEach(i => addInstance(i.instance, level));
         continue;
       }
 
       if (wrapper.instance) {
-        byHierarchyLevelGroup!.push(wrapper.instance);
+        addInstance(wrapper.instance, level);
       }
     }
+  }
+
+  const groupedByHierarchyLevel = new Map<number, unknown[]>();
+  for (const [instance, level] of levelByInstance) {
+    if (!groupedByHierarchyLevel.has(level)) {
+      groupedByHierarchyLevel.set(level, []);
+    }
+    groupedByHierarchyLevel.get(level)!.push(instance);
   }
 
   return groupedByHierarchyLevel;

@@ -221,6 +221,26 @@ describe('IoAdapter', () => {
         expect(logWarn).toHaveBeenCalledTimes(1);
       });
 
+      it('should disconnect the client when the message cannot be checked', () => {
+        const socket = connectedSocket();
+        vi.spyOn(adapter['logger'], 'warn').mockImplementation(() => undefined);
+        const logError = vi
+          .spyOn(adapter['logger'], 'error')
+          .mockImplementation(() => undefined);
+        const callback = bindHandler(socket);
+        // Stands in for a message with more objects than a Set holds
+        const unwalkable = {
+          get parts() {
+            throw new RangeError('Set maximum size exceeded');
+          },
+        };
+
+        expect(() => socket.emit('upload', unwalkable)).not.toThrow();
+        expect(callback).not.toHaveBeenCalled();
+        expect(socket.disconnect).toHaveBeenCalledWith(true);
+        expect(logError).toHaveBeenCalledWith(expect.any(RangeError));
+      });
+
       it('should handle a message with distinct binary values', () => {
         const socket = connectedSocket();
         const callback = bindHandler(socket);
@@ -458,22 +478,28 @@ describe('IoAdapter', () => {
       return port;
     };
     // The answer to the first request of a client
-    const handshake = (port: number, transport: 'polling' | 'websocket') =>
+    const handshake = (
+      port: number,
+      transport: 'polling' | 'websocket',
+      headers: Record<string, string> = {},
+      path = `/socket.io/?EIO=4&transport=${transport}`,
+    ) =>
       new Promise<{ status?: number; body: string }>((resolve, reject) => {
         const request = get({
           host: '127.0.0.1',
           port,
-          path: `/socket.io/?EIO=4&transport=${transport}`,
+          path,
           agent: false,
           headers:
             transport === 'websocket'
               ? {
+                  ...headers,
                   Connection: 'Upgrade',
                   Upgrade: 'websocket',
                   'Sec-WebSocket-Version': '13',
                   'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
                 }
-              : {},
+              : headers,
         });
         request.once('upgrade', (response, socket) => {
           resolve({ status: response.statusCode, body: '' });
@@ -541,6 +567,60 @@ describe('IoAdapter', () => {
     };
 
     describe.each(Object.entries(layouts))('%s', (_, listen) => {
+      describe('when the "origin" function of "cors" fails', () => {
+        const error = new Error('Invalid URL');
+        const shapes = {
+          throws: () => {
+            throw error;
+          },
+          rejects: () => Promise.reject(error),
+        };
+
+        it.each(Object.entries(shapes))(
+          'should refuse a client when it %s',
+          async (__, origin) => {
+            const port = await listen({ cors: { origin } as any });
+            const headers = { Origin: 'null' };
+
+            expect((await handshake(port, 'polling', headers)).status).toBe(
+              400,
+            );
+            expect((await handshake(port, 'websocket', headers)).status).toBe(
+              400,
+            );
+            expect(logError).toHaveBeenCalledWith(error);
+          },
+        );
+
+        it('should still serve the client files', async () => {
+          const port = await listen({ cors: { origin: shapes.throws } as any });
+
+          const response = await handshake(
+            port,
+            'polling',
+            { Origin: 'null' },
+            '/socket.io/socket.io.js',
+          );
+          expect(response.status).toBe(200);
+          expect(logError).toHaveBeenCalledWith(error);
+        });
+
+        it('should pass on what it answers', async () => {
+          const port = await listen({
+            cors: {
+              origin: (_origin: string, callback: Function) =>
+                callback(null, true),
+            } as any,
+          });
+
+          const polling = await handshake(port, 'polling', {
+            Origin: 'https://example.com',
+          });
+          expect(polling.status).toBe(200);
+          expect(logError).not.toHaveBeenCalled();
+        });
+      });
+
       it('should refuse a client when "allowRequest" throws', async () => {
         const error = new Error('no authorization header');
         const port = await listen({
@@ -755,6 +835,44 @@ describe('IoAdapter', () => {
       }
       expect(then).not.toHaveBeenCalled();
       expect(logError).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('gateways on the HTTP server', () => {
+    const attach = (httpServer: object, ...paths: (string | undefined)[]) => {
+      const nestedAdapter = new IoAdapter(httpServer);
+      return paths.map(path =>
+        nestedAdapter.createIOServer(0, path ? ({ path } as any) : undefined),
+      );
+    };
+
+    it('should refuse a path that lies under another one', () => {
+      expect(() => attach(createServer(), '/ws', '/ws/admin')).toThrow(
+        /cannot share the HTTP server/,
+      );
+      expect(() => attach(createServer(), '/ws/admin', '/ws')).toThrow(
+        /cannot share the HTTP server/,
+      );
+    });
+
+    it('should refuse "/socket.io" next to the default path', () => {
+      expect(() =>
+        attach(createServer(), undefined, '/socket.io/events'),
+      ).toThrow(/cannot share the HTTP server/);
+    });
+
+    it('should accept paths that do not nest', () => {
+      const servers = attach(createServer(), '/ws', '/ws-admin', undefined);
+      expect(servers).toHaveLength(3);
+    });
+
+    it('should accept the path again once the server on it is closed', async () => {
+      const httpServer = createServer();
+      const closingAdapter = new IoAdapter(httpServer);
+      const [first] = attach(httpServer, '/ws');
+      await closingAdapter.close(first);
+
+      expect(() => attach(httpServer, '/ws/admin')).not.toThrow();
     });
   });
 

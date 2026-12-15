@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { PATH_METADATA } from '../../../common/constants.js';
 import { Controller } from '../../../common/decorators/core/controller.decorator.js';
 import {
@@ -21,6 +22,7 @@ import { RoutePathMetadata } from '../../router/interfaces/route-path-metadata.i
 import { RoutePathFactory } from '../../router/route-path-factory.js';
 import { RouterExceptionFilters } from '../../router/router-exception-filters.js';
 import { RouterExplorer } from '../../router/router-explorer.js';
+import { RouterProxy } from '../../router/router-proxy.js';
 import { NoopHttpAdapter } from '../utils/noop-adapter.js';
 
 describe('RouterExplorer', () => {
@@ -495,6 +497,69 @@ describe('RouterExplorer', () => {
     });
   });
 
+  describe('createCallbackProxy', () => {
+    // A store a guard enters before its first await
+    it('should keep a store the route enters from the code that called it', async () => {
+      const storage = new AsyncLocalStorage<string>();
+      const seen: Array<string | undefined> = [];
+      (routerBuilder as any).routerProxy = new RouterProxy();
+      vi.spyOn(
+        (routerBuilder as any).executionContextCreator,
+        'create',
+      ).mockReturnValue(async () => {
+        storage.enterWith('alice');
+        await Promise.resolve();
+        seen.push(storage.getStore());
+      });
+
+      const proxy = (routerBuilder as any).createCallbackProxy(
+        {},
+        () => undefined,
+        'handler',
+        'moduleKey',
+        RequestMethod.GET,
+      );
+      await storage.run('outer', async () => {
+        const pending = proxy({}, {}, () => undefined);
+        seen.push(storage.getStore());
+        await pending;
+      });
+
+      expect(seen).toEqual(['outer', 'alice']);
+    });
+
+    it('should run the exception filters in the scope of the route', async () => {
+      const storage = new AsyncLocalStorage<string>();
+      let seenByFilter: string | undefined;
+      (routerBuilder as any).routerProxy = new RouterProxy();
+      vi.spyOn(
+        (routerBuilder as any).executionContextCreator,
+        'create',
+      ).mockReturnValue(async () => {
+        // A guard that enters a store, then refuses
+        storage.enterWith('alice');
+        throw new Error('refused');
+      });
+      vi.spyOn(exceptionsFilter, 'create').mockReturnValue({
+        next: () => {
+          seenByFilter = storage.getStore();
+        },
+      } as any);
+
+      const proxy = (routerBuilder as any).createCallbackProxy(
+        {},
+        () => undefined,
+        'handler',
+        'moduleKey',
+        RequestMethod.GET,
+      );
+      await proxy({}, {}, () => undefined);
+
+      expect(seenByFilter).toBe('alice');
+      expect(storage.getStore()).toBeUndefined();
+    });
+  });
+
   describe('createRequestScopedHandler', () => {
     let nextSpy: ReturnType<typeof vi.fn>;
 
@@ -534,6 +599,19 @@ describe('RouterExplorer', () => {
         expect(nextSpy).toHaveBeenCalled();
         expect(nextSpy.mock.calls[0][0]).toBeInstanceOf(Error);
         expect(nextSpy.mock.calls[0][1]).toBeInstanceOf(ExecutionContextHost);
+      });
+
+      it('should resolve to the response, as the router proxy does', async () => {
+        const handler = routerBuilder.createRequestScopedHandler(
+          wrapper,
+          RequestMethod.ALL,
+          module,
+          moduleKey,
+          methodKey,
+        );
+        const res = {};
+
+        await expect(handler(null!, res, null!)).resolves.toBe(res);
       });
 
       it('should delegate errors to the filters of the controller that inherits the handler', async () => {
@@ -613,6 +691,28 @@ describe('RouterExplorer', () => {
 
       expect(next).toHaveBeenCalledOnce();
       expect(handler).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, null, 0, {}])(
+      'should throw for a host list entry that is neither a string nor a regular expression (%s)',
+      entry => {
+        expect(() =>
+          (routerBuilder as any).applyHostFilter(
+            ['example.com', entry],
+            handler,
+          ),
+        ).toThrow(TypeError);
+      },
+    );
+
+    it('should accept a regular expression', () => {
+      const filter = (routerBuilder as any).applyHostFilter(
+        [/^api\./],
+        handler,
+      );
+      filter({ hostname: 'api.example.com' }, 'res');
+
+      expect(handler).toHaveBeenCalledOnce();
     });
 
     describe('when the host has an optional group', () => {

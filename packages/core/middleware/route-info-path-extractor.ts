@@ -1,5 +1,5 @@
 import { RequestMethod, VERSION_NEUTRAL, VersioningType } from '@nestjs/common';
-import { pathToRegexp } from 'path-to-regexp';
+import { type Token, parse, pathToRegexp } from 'path-to-regexp';
 import { ApplicationConfig } from '../application-config.js';
 import { ExcludeRouteMetadata } from '../router/interfaces/exclude-route-metadata.interface.js';
 import { LegacyRouteConverter } from '../router/legacy-route-converter.js';
@@ -16,6 +16,8 @@ import {
 
 // Named so that it does not clash with a parameter of an excluded route
 const URI_VERSION_PARAM = 'nestUriVersion';
+
+const SIMPLE_WILDCARDS = ['*', '/*', '/*/', '(.*)', '/(.*)'];
 
 /**
  * A route of a controller, as the router serves it: on which side of the
@@ -72,17 +74,30 @@ export class RouteInfoPathExtractor {
       const wildcardVersionPaths = versionPaths.includes('')
         ? []
         : versionPaths;
+      // The route's own path may really end in "$" ("*branch/totals/US$") and
+      // gets the slash; the exact-match marks built below are left as they are.
+      const routePath = escapeEndOfPath(addLeadingSlash(path));
       const entries =
         wildcardVersionPaths.length > 0
           ? wildcardVersionPaths
               .map(versionPath => [
                 this.prefixPath + versionPath + '$',
-                this.prefixPath + versionPath + addLeadingSlash(path),
+                this.prefixPath + versionPath + routePath,
               ])
               .flat()
           : this.prefixPath
-            ? [this.prefixPath + '$', this.prefixPath + addLeadingSlash(path)]
-            : [addLeadingSlash(path)];
+            ? [this.prefixPath + '$', this.prefixPath + routePath]
+            : [routePath];
+      if (wildcardVersionPaths.length === 0 && !this.isACatchAll(path)) {
+        // Only a catch-all reaches the versioned paths on its own: "/{:slug}"
+        // does not match "/v1/cats", so the routes of the default version
+        // need a mount under each version segment
+        entries.push(
+          ...versionPaths
+            .filter(versionPath => versionPath !== '')
+            .map(versionPath => this.prefixPath + versionPath + routePath),
+        );
+      }
 
       if (!Array.isArray(this.excludedGlobalPrefixRoutes)) {
         return entries;
@@ -137,12 +152,16 @@ export class RouteInfoPathExtractor {
     if (controllerRoutes.length === 0 || this.isAWildcard(path)) {
       return [];
     }
+    // The adapters mount the route without its trailing slashes, and kept
+    // in the expression they would let no path below it match ("admin/")
+    const routePath = stripEndSlashes(addLeadingSlash(path));
+    const isPlainString = (method as number) === -1;
     let routeRegex: RegExp;
     try {
       routeRegex = pathToRegexp(
-        LegacyRouteConverter.tryConvert(addLeadingSlash(path), { logs: false }),
+        LegacyRouteConverter.tryConvert(routePath, { logs: false }),
         // A plain string is mounted on its sub-paths (Express "use()")
-        { sensitive: false, end: (method as number) !== -1 },
+        { sensitive: false, end: !isPlainString },
       ).regexp;
     } catch {
       // The adapter reports a path it cannot mount
@@ -156,6 +175,15 @@ export class RouteInfoPathExtractor {
     const mountedVersionPaths = this.toMountedVersionPaths(
       this.extractVersionPathFrom(version),
     );
+    if (
+      isMountedOutsidePrefix &&
+      isPlainString &&
+      routePath === '' &&
+      mountedVersionPaths.includes('')
+    ) {
+      // The mount on "/" already runs for every path under the prefix
+      return [];
+    }
     return controllerRoutes.flatMap(controllerRoute => {
       if (
         controllerRoute.isExcludedFromPrefix === isMountedOutsidePrefix ||
@@ -274,9 +302,15 @@ export class RouteInfoPathExtractor {
   ): RouteInfo[] {
     const toComparedPath = (value: string) =>
       asServed ? stripEndSlashes(value) || '/' : value;
+    // An exclusion covers the routes taken out of the prefix only where it
+    // matches them, unless it is a catch-all, whereas forRoutes() already
+    // mounts every path that starts with a wildcard on all of those routes
+    const isWildcard = asServed
+      ? this.isACatchAll(path)
+      : this.isAWildcard(path);
     if (
       !Array.isArray(this.excludedGlobalPrefixRoutes) ||
-      this.isAWildcard(path) ||
+      isWildcard ||
       isRouteExcluded(this.excludedGlobalPrefixRoutes, path, method)
     ) {
       return [];
@@ -414,12 +448,14 @@ export class RouteInfoPathExtractor {
    * global prefix, unless the route is excluded from it, and under the
    * version segments of its version. A route without a version covers the
    * versions an unversioned route is served under (see
-   * `getVersionOfUnversionedRoutes()`), as in `forRoutes()`. A path that
-   * starts with a wildcard and has no version is returned as it is, without
-   * the prefix or a version segment.
+   * `getVersionOfUnversionedRoutes()`), as in `forRoutes()`. Only a
+   * catch-all without a version is returned as it is, with neither the
+   * prefix nor a version segment. A wildcard followed by anything else is
+   * no catch-all and keeps the prefix: left without it, the wildcard of
+   * "*tenant/status" would swallow the prefix and match "/api/status".
    */
   public extractPathFrom(route: RouteInfo): string[] {
-    if (this.isAWildcard(route.path) && !route.version) {
+    if (this.isACatchAll(route.path) && !route.version) {
       return [addLeadingSlash(route.path)];
     }
 
@@ -429,9 +465,40 @@ export class RouteInfoPathExtractor {
     });
   }
 
+  /**
+   * Tells whether the path consists of a single wildcard ("*", "/*path",
+   * "/{*path}"), so that it matches the paths under any prefix and version.
+   */
+  private isACatchAll(path: string): boolean {
+    if (SIMPLE_WILDCARDS.includes(path)) {
+      return true;
+    }
+    let tokens: Token[];
+    try {
+      ({ tokens } = parse(stripEndSlash(path)));
+    } catch {
+      // Legacy or Fastify syntax, which "path-to-regexp" does not read
+      return false;
+    }
+    const [slash, segment, ...rest] = tokens;
+    const wildcard =
+      segment?.type === 'group' && segment.tokens.length === 1
+        ? segment.tokens[0]
+        : segment;
+    return (
+      slash?.type === 'text' &&
+      slash.value === '/' &&
+      wildcard?.type === 'wildcard' &&
+      rest.length === 0
+    );
+  }
+
+  /**
+   * Tells whether the path begins with a wildcard or an optional group,
+   * whatever comes after it.
+   */
   private isAWildcard(path: string): boolean {
-    const isSimpleWildcard = ['*', '/*', '/*/', '(.*)', '/(.*)'];
-    if (isSimpleWildcard.includes(path)) {
+    if (SIMPLE_WILDCARDS.includes(path)) {
       return true;
     }
 

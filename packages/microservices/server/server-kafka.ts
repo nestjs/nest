@@ -1,4 +1,5 @@
 import { isUtf8 } from 'buffer';
+import { inspect } from 'util';
 import {
   defaultIfEmpty,
   finalize,
@@ -8,11 +9,16 @@ import {
   Subject,
 } from 'rxjs';
 import { NO_EVENT_HANDLER, NO_MESSAGE_HANDLER } from '../constants.js';
+import { handleExceptionFilterFailure } from '../context/rpc-proxy.js';
 import { KafkaContext } from '../ctx-host/index.js';
 import { KafkaRequestDeserializer } from '../deserializers/kafka-request.deserializer.js';
 import { KafkaHeaders, Transport } from '../enums/index.js';
 import { KafkaStatus } from '../events/index.js';
-import { KafkaRetriableException } from '../exceptions/index.js';
+import {
+  BaseRpcExceptionFilter,
+  KafkaRetriableException,
+  RpcException,
+} from '../exceptions/index.js';
 import {
   BrokersFunction,
   Consumer,
@@ -43,8 +49,8 @@ import { Server } from './server.js';
 import { Logger } from '@nestjs/common';
 import { isNil, isString } from '@nestjs/common/internal';
 
-// Topic names the broker accepts
-const KAFKA_TOPIC_NAME_REGEX = /^[a-zA-Z0-9._-]{1,249}$/;
+// Topic names the broker accepts ("." and ".." are refused)
+const KAFKA_TOPIC_NAME_REGEX = /^(?!\.{1,2}$)[a-zA-Z0-9._-]{1,249}$/;
 // The errors kafkajs tells by their name and never retries: a message handler
 // that rejects with one of them stops the consumer, which is not restarted
 const KAFKA_UNRECOVERABLE_ERRORS = [
@@ -53,6 +59,8 @@ const KAFKA_UNRECOVERABLE_ERRORS = [
   'SyntaxError',
   'TypeError',
 ];
+
+const defaultExceptionFilter = new BaseRpcExceptionFilter();
 
 /**
  * @publicApi
@@ -383,20 +391,41 @@ export class ServerKafka extends Server<never, KafkaStatus> {
    * message failed with `err`.
    *
    * kafkajs delivers a message again when its handler rejects, and restarts
-   * the consumer once the retries are exhausted, except for the errors it
-   * takes for a bug in its own code: one message failing with one of those
-   * would leave the consumer stopped, for every topic. An exception filter
-   * that throws (as one written for HTTP does when given an RPC context) or
-   * that passes on the handler's own error rejects with such an error, so it
-   * reaches kafkajs as a plain error with the same message and stack, and the
-   * original error as its cause.
+   * the consumer once the retries are exhausted. It takes the rejection for
+   * an error, though: it reads its `name` and `retriable` to decide whether
+   * to retry, and turns it into a string where a throw is not caught. It does
+   * not retry, nor restart the consumer, for the errors it takes for a bug in
+   * its own code, or for an error marked as not retriable: one message
+   * failing with one of those would leave the consumer stopped, for every
+   * topic. An exception filter that throws (as one written for HTTP does when
+   * given an RPC context) or that passes on the handler's own error rejects
+   * with such an error, and the built-in filter rejects with what an
+   * `RpcException` holds, which need not be an error at all. So such a
+   * rejection reaches kafkajs as a plain error with the same message (and
+   * stack), and the original as its cause.
    */
   private toRetriableError(err: any): unknown {
-    if (!KAFKA_UNRECOVERABLE_ERRORS.includes(err?.name)) {
+    if (!(err instanceof Error)) {
+      return new Error(
+        isString(err?.message)
+          ? err.message
+          : inspect(err, { compact: true, breakLength: Infinity }),
+        { cause: err },
+      );
+    }
+    const { retriable, type } = err as Error & Record<string, unknown>;
+    if (retriable !== false && !KAFKA_UNRECOVERABLE_ERRORS.includes(err.name)) {
       return err;
     }
-    const retriableError = new Error(err.message, { cause: err });
+    const retriableError: Error & { type?: string } = new Error(err.message, {
+      cause: err,
+    });
     retriableError.stack = err.stack;
+    // Kept, as kafkajs tells by it that an error of its own (a `heartbeat()`
+    // during a rebalance) asks to rejoin the group at once
+    if (isString(type)) {
+      retriableError.type = type;
+    }
     return retriableError;
   }
 
@@ -406,14 +435,11 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     correlationId: string,
     context: KafkaContext,
   ): (data: any) => Promise<RecordMetadata[]> {
+    // The context is not passed on: it holds the decoded request, which the
+    // publisher would keep in memory until the last reply is sent, while
+    // kafkajs already hands the next message of the batch to its handler
     return (data: any) =>
-      this.sendMessage(
-        data,
-        replyTopic,
-        replyPartition,
-        correlationId,
-        context,
-      );
+      this.sendMessage(data, replyTopic, replyPartition, correlationId);
   }
 
   /**
@@ -507,9 +533,14 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     return this.handleRequest(
       kafkaContext,
       async () => {
-        const response$ = this.transformToObservable(
+        // The handler's promise rejects with what an exception filter threw,
+        // which no filter has handled. It is answered as an unknown error, as
+        // on the other transports. Rejecting here instead would make kafkajs
+        // deliver the message again once it has been answered.
+        const result = await Promise.resolve(
           handler(packet.data, kafkaContext),
-        );
+        ).catch(handleExceptionFilterFailure);
+        const response$ = this.transformToObservable(result);
 
         const replyStream$ =
           await this.combineStreamsAndThrowIfRetriable(response$);
@@ -606,6 +637,14 @@ export class ServerKafka extends Server<never, KafkaStatus> {
           if (err instanceof KafkaRetriableException && !isPromiseResolved) {
             isPromiseResolved = true;
             reject(err);
+          } else if (err instanceof KafkaRetriableException) {
+            // A reply has been sent, so the message can no longer be
+            // delivered again. What the exception holds is answered as the
+            // default filter answers an RpcException holding it.
+            const heldError = RpcException.prototype.getError.call(err);
+            return defaultExceptionFilter
+              .catch(new RpcException(heldError), undefined!)
+              .subscribe({ error: filtered => stream$.error(filtered) });
           } else {
             settle();
           }
@@ -626,7 +665,7 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     replyTopic: string,
     replyPartition: string | undefined | null,
     correlationId: string,
-    context: KafkaContext,
+    context?: KafkaContext,
   ): Promise<RecordMetadata[]> {
     const outgoingMessage = await this.serializer.serialize(message.response);
     // The headers of a reply can come from the request (as with a handler

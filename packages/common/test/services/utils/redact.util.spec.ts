@@ -407,6 +407,46 @@ describe('createRedactor', () => {
     });
   });
 
+  describe('symbol keys', () => {
+    it('should redact the values of enumerable symbol keys', () => {
+      // Node.js keeps the outgoing headers of a request under a symbol key
+      const kOutHeaders = Symbol('kOutHeaders');
+      class ClientRequest {
+        method = 'GET';
+        [kOutHeaders] = { authorization: ['Authorization', 'Bearer abc'] };
+      }
+      const meta = Symbol('meta');
+
+      const redacted = redact(['authorization', 'password'], {
+        request: new ClientRequest(),
+        [meta]: { password: 'secret' },
+      }) as { request: ClientRequest; [meta]: object };
+
+      expect(redacted.request).toBeInstanceOf(ClientRequest);
+      expect(redacted.request.method).toBe('GET');
+      expect(redacted.request[kOutHeaders]).toEqual({
+        authorization: '[REDACTED]',
+      });
+      expect(redacted[meta]).toEqual({ password: '[REDACTED]' });
+    });
+
+    it('should not match a symbol key by its description', () => {
+      const value = { [Symbol('password')]: 'kept' };
+
+      expect(redact(['password'], value)).toBe(value);
+    });
+
+    it('should not traverse non-enumerable symbol keys', () => {
+      const value = {};
+      Object.defineProperty(value, Symbol('hidden'), {
+        value: { password: 'secret' },
+        enumerable: false,
+      });
+
+      expect(redact(['password'], value)).toBe(value);
+    });
+  });
+
   describe('circular structures', () => {
     it('should redact them without throwing', () => {
       const value: any = { password: 'a', child: { password: 'b' } };

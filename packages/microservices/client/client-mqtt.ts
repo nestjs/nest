@@ -3,12 +3,14 @@ import { first, map, share, tap } from 'rxjs/operators';
 import {
   ECONNREFUSED,
   ENOTFOUND,
+  MQTT_DEFAULT_MAX_MESSAGE_SIZE,
   MQTT_DEFAULT_URL,
   MQTT_MAX_TOPIC_LENGTH,
   MQTT_WILDCARD_ALL,
   MQTT_WILDCARD_SINGLE,
 } from '../constants.js';
 import { InvalidMqttTopicNameException } from '../errors/invalid-mqtt-topic-name.exception.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import { MaxMqttTopicLengthExceededException } from '../errors/max-mqtt-topic-length-exceeded.exception.js';
 import {
   MqttEvents,
@@ -34,6 +36,7 @@ import {
   loadPackage,
   loadPackageSync,
   isObject,
+  isString,
 } from '@nestjs/common/internal';
 import { createRequire } from 'module';
 
@@ -46,6 +49,43 @@ let mqttPackage: any = null;
 // type MqttClient = import('mqtt').MqttClient;
 type MqttClient = any;
 
+// Control characters (U+0000 included) and noncharacters, which the MQTT
+// specification lets a broker close the connection over
+const MQTT_DISALLOWED_TOPIC_CHARACTERS = /[\p{Cc}\p{Noncharacter_Code_Point}]/u;
+
+/**
+ * Throws for an MQTT 5 string property longer than a two-byte length allows.
+ * mqtt-packet writes such a string without a check and throws halfway
+ * through the packet; at QoS 1 and 2, mqtt.js has stored the packet by then
+ * and sends it again, and throws again, on every reconnect.
+ */
+function assertPropertyLengths(properties: Record<string, any> | undefined) {
+  const assertLength = (name: string, value: unknown) => {
+    const length = isString(value)
+      ? Buffer.byteLength(value)
+      : Buffer.isBuffer(value)
+        ? value.length
+        : 0;
+    if (length > MQTT_MAX_TOPIC_LENGTH) {
+      throw new Error(
+        `The MQTT 5 ${name} must not be longer than ${MQTT_MAX_TOPIC_LENGTH} bytes`,
+      );
+    }
+  };
+  if (!properties) {
+    return;
+  }
+  assertLength('"contentType" property', properties.contentType);
+  assertLength('"responseTopic" property', properties.responseTopic);
+  assertLength('"correlationData" property', properties.correlationData);
+  for (const [name, value] of Object.entries(properties.userProperties ?? {})) {
+    assertLength('user property name', name);
+    for (const item of Array.isArray(value) ? value : [value]) {
+      assertLength('user property value', item);
+    }
+  }
+}
+
 /**
  * @publicApi
  */
@@ -53,6 +93,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   protected readonly logger = new Logger(ClientProxy.name);
   protected readonly subscriptionsCount = new Map<string, number>();
   protected readonly url: string;
+  protected readonly maxMessageSize: number;
   /* eslint-disable @typescript-eslint/no-redundant-type-constituents */
   protected mqttClient: MqttClient | null = null;
   protected connectionPromise: Promise<any> | null = null;
@@ -68,6 +109,13 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   constructor(protected readonly options: Required<MqttOptions>['options']) {
     super();
     this.url = this.getOptionsProp(this.options, 'url') ?? MQTT_DEFAULT_URL;
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? MQTT_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -360,6 +408,14 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
 
   public createResponseCallback(): (channel: string, buffer: Buffer) => any {
     return async (channel: string, buffer: Buffer) => {
+      if (buffer.length > this.maxMessageSize) {
+        // Decoding it could exhaust the heap, which ends the process. The id
+        // is inside the reply, so the request fails when it times out.
+        this.logger.error(
+          `Dropped a response: ${new MaxPacketLengthExceededException(buffer.length).message}`,
+        );
+        return;
+      }
       let packet: any;
       try {
         packet = JSON.parse(buffer.toString());
@@ -456,17 +512,19 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
             this.mergePacketOptions(options, metadata),
             (err?: Error) => {
               if (err && isCounted) {
-                undoBookkeeping();
+                cleanup();
                 callback({ err });
               }
             },
           );
         } catch (err) {
           // The broker can acknowledge the subscription later, so this runs
-          // outside the outer catch and has to undo its own work. Only the
-          // bookkeeping though, as in #17822: the next request on this
-          // pattern reuses the subscription.
-          undoBookkeeping();
+          // outside the outer catch and has to undo its own work. The
+          // subscription is part of that work, as long as no other request
+          // still counts on it: a pattern may be made of request data, in
+          // which case nothing would ever reuse the topic, while mqtt.js
+          // would subscribe to it again on every reconnect.
+          cleanup();
           callback({ err });
         }
       };
@@ -491,7 +549,10 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
             return;
           }
           if (err) {
-            undoBookkeeping();
+            // A subscription that is lost with the connection, rather than
+            // refused, stays on the list mqtt.js subscribes to again on each
+            // reconnect, so the topic has to be given up here too
+            cleanup();
             return callback({ err });
           }
           publishPacket();
@@ -572,16 +633,18 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   }
 
   /**
-   * A topic name cannot hold the wildcards of topic filters, nor U+0000.
-   * mqtt.js only checks the filters it subscribes to, so it would publish
-   * such a topic, and the broker would close the connection that every
-   * request of this client shares. A pattern can be built from request data.
+   * A topic name cannot hold the wildcards of topic filters, nor U+0000, and
+   * a broker may close the connection over a control character or a
+   * noncharacter in it. mqtt.js only checks the filters it subscribes to, so
+   * it would send such a topic, and the broker would close the connection
+   * that every request of this client shares. A pattern can be built from
+   * request data.
    */
   protected assertTopicName(topic: string) {
     if (
       topic.includes(MQTT_WILDCARD_SINGLE) ||
       topic.includes(MQTT_WILDCARD_ALL) ||
-      topic.includes('\u0000')
+      MQTT_DISALLOWED_TOPIC_CHARACTERS.test(topic)
     ) {
       throw new InvalidMqttTopicNameException();
     }
@@ -627,6 +690,10 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
           ...options.properties?.userProperties,
         },
       };
+    }
+    // MQTT 3 has no properties, so mqtt-packet does not write them
+    if (this.options?.protocolVersion === 5) {
+      assertPropertyLengths(options.properties);
     }
     return options;
   }

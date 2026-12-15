@@ -13,18 +13,25 @@ export class WsProxy {
       args = [...args, targetPattern ?? 'unknown'];
       try {
         const result = await targetCallback(...args);
-        return !isObservable(result)
-          ? result
-          : result.pipe(
-              catchError(error => {
-                const pending = this.handleError(
-                  exceptionsHandler,
-                  args,
-                  error,
-                );
-                return pending ? from(pending).pipe(ignoreElements()) : EMPTY;
-              }),
+        if (!isObservable(result)) {
+          return result;
+        }
+        // A stream can stay open long after the message was handled, so its
+        // filters get the client and the pattern but not the message data,
+        // which would otherwise be kept in memory for as long as it runs
+        const streamArgs = args.map((arg, index) =>
+          index === 1 ? undefined : arg,
+        );
+        return result.pipe(
+          catchError(error => {
+            const pending = this.handleError(
+              exceptionsHandler,
+              streamArgs,
+              error,
             );
+            return pending ? from(pending).pipe(ignoreElements()) : EMPTY;
+          }),
+        );
       } catch (error) {
         // The message is being handled until an asynchronous exception filter
         // is done, which is what the adapters count ("maxConcurrentMessages")

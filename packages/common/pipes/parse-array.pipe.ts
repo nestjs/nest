@@ -53,6 +53,11 @@ export interface ParseArrayPipeOptions extends Omit<
    * validated, and a last message says that errors were left out. Set it to
    * `Infinity` to lift the limit.
    *
+   * With a custom `exceptionFactory`, the same limit applies to the validation
+   * errors that the factory's exceptions carry for each item: it is counted
+   * against their property paths and constraint messages, so the rendered
+   * text can be a few times longer than the limit.
+   *
    * @default 1_000_000
    */
   maxErrorMessagesLength?: number;
@@ -167,6 +172,10 @@ export class ParseArrayPipe implements PipeTransform {
         // strict compare to "false" to make sure
         // that this option is disabled by default
         const errors: string[] = [];
+        // An item's exception may carry no message (e.g. from a custom
+        // exception factory that reads only top-level constraints), so a
+        // failed item is recorded apart from the messages.
+        let hasInvalidItem = false;
         // The validation pipe applies "maxErrorMessagesLength" to the
         // messages of one item, and a string splits into up to one item per
         // character, so the messages of all the items count against it here.
@@ -175,26 +184,43 @@ export class ParseArrayPipe implements PipeTransform {
           ? Infinity
           : resolveMaxErrorMessagesLength(this.options.maxErrorMessagesLength);
 
+        // The validation errors that a custom factory's exceptions hold
+        // (e.g. `errors => new BadRequestException(errors)`) are written out
+        // as text below, with the whole property path on each line, so they
+        // share one allowance for the array, whatever the factory.
+        const validationErrorsBudget = {
+          remaining: resolveMaxErrorMessagesLength(
+            this.options.maxErrorMessagesLength,
+          ),
+        };
+
         const targetArray = Array.from(value as Array<unknown>);
         for (let i = 0; i < targetArray.length; i++) {
           try {
             targetArray[i] = await toClassInstance(targetArray[i]);
           } catch (err) {
-            if (
-              err instanceof Error &&
-              !(err as any).getResponse &&
-              !this.createdExceptions.has(err)
-            ) {
+            if (!err?.getResponse && !this.createdExceptions.has(err)) {
               // Not a validation error, but a failure of the code that
               // validates (e.g. an async constraint or a `@Transform()`
-              // function). It is left to the exception filters, as when the
-              // pipe stops at the first error: in the list of messages, it
-              // would be sent as it is and never logged.
+              // function), whether an `Error` or any other value. It is left
+              // to the exception filters, as when the pipe stops at the first
+              // error: in the list of messages, it would be sent as it is and
+              // never logged.
               throw err;
             }
+            hasInvalidItem = true;
             if (remainingLength <= 0) {
               // The array is rejected either way, so the items that are left
               // are not validated.
+              errors.push(OMITTED_ERRORS_MESSAGE);
+              break;
+            }
+            if (
+              !this.chargeValidationErrors(
+                this.getListedMessages(err),
+                validationErrorsBudget,
+              )
+            ) {
               errors.push(OMITTED_ERRORS_MESSAGE);
               break;
             }
@@ -242,7 +268,7 @@ export class ParseArrayPipe implements PipeTransform {
             }
           }
         }
-        if (errors.length > 0) {
+        if (hasInvalidItem) {
           throw this.exceptionFactory(errors as any);
         }
         return targetArray;
@@ -285,6 +311,56 @@ export class ParseArrayPipe implements PipeTransform {
     return Array.isArray(error) ? error : [exception.message];
   }
 
+  /**
+   * The messages of an item's exception that the pipe writes out one by one.
+   */
+  private getListedMessages(exception: any): unknown[] {
+    if (exception.getResponse) {
+      const { message } = exception.getResponse() ?? {};
+      if (Array.isArray(message)) {
+        return message;
+      }
+      return isObject(message) ? Object.values(message).flat() : [];
+    }
+    return exception instanceof Error
+      ? this.getCreatedExceptionMessages(exception)
+      : [];
+  }
+
+  /**
+   * Counts the validation errors among the messages against the budget, as
+   * `ValidationPipe` counts them (each message with the path of its
+   * property), before they are written out as text. Returns `false` once the
+   * budget is spent. Any other message costs nothing here.
+   */
+  private chargeValidationErrors(
+    messages: unknown[],
+    budget: { remaining: number },
+  ): boolean {
+    const pending: Array<[error: any, parentPathLength: number]> = [];
+    for (const message of messages) {
+      if (isObject(message) && 'property' in message) {
+        pending.push([message, 0]);
+      }
+    }
+    while (pending.length > 0) {
+      const [error, parentPathLength] = pending.pop()!;
+      const pathLength = parentPathLength + String(error.property).length + 1;
+      for (const key in error.constraints) {
+        budget.remaining -= pathLength + String(error.constraints[key]).length;
+      }
+      if (budget.remaining <= 0) {
+        return false;
+      }
+      if (Array.isArray(error.children)) {
+        for (const child of error.children) {
+          pending.push([child, pathLength]);
+        }
+      }
+    }
+    return true;
+  }
+
   protected isExpectedTypePrimitive(): boolean {
     return [Boolean, Number, String].includes(this.options.items as any);
   }
@@ -298,6 +374,13 @@ export class ParseArrayPipe implements PipeTransform {
       }
       return Number(originalValue);
     } else if (this.options.items === String) {
+      // An array or an object is not read as a string: converting it joins
+      // everything nested in it, at every level of nesting.
+      if (isObject(originalValue)) {
+        throw this.exceptionFactory(
+          `${isUndefined(index) ? '' : `[${index}] `}item must be a string`,
+        );
+      }
       if (!isString(originalValue)) {
         return `${originalValue}`;
       }

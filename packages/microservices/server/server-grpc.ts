@@ -12,6 +12,7 @@ import {
 import {
   catchError,
   finalize,
+  take,
   takeUntil,
   tap,
   throwIfEmpty,
@@ -112,25 +113,43 @@ function toStatusMessage(message: unknown) {
   }
 }
 
-// grpc-js throws on an error that is not an object, and on a status message
+// grpc-js clones the metadata of an error and turns it into headers. Tested
+// by its methods, as grpc-js is loaded lazily and may be another copy.
+function isSendableMetadata(metadata: unknown) {
+  return (
+    isNil(metadata) ||
+    (isObject(metadata) &&
+      isFunction((metadata as Record<string, unknown>).clone) &&
+      isFunction((metadata as Record<string, unknown>).toHttp2Headers))
+  );
+}
+
+// grpc-js throws on an error that is not an object, on a status message
 // with a lone surrogate, which it cannot encode into the "grpc-message"
-// trailer. It does so from the subscriber that hands it the error, or from
-// the stream's "wantTrailers" listener, where nothing catches the throw and
-// the process exits.
+// trailer, and on metadata that is not a "Metadata" (such as a plain object
+// relayed from another transport's error). It does so from the subscriber
+// that hands it the error, or from the stream's "wantTrailers" listener,
+// where nothing catches the throw and the process exits. Such metadata is
+// left out.
 function toSendableError(err: unknown) {
   if (!isObject(err) && !isFunction(err)) {
     return { code: GrpcStatus.UNKNOWN, message: toWellFormed(String(err)) };
   }
   const { code, message, details, metadata } = err as Record<string, unknown>;
   const statusMessage = toStatusMessage(message);
-  if (statusMessage === message && toWellFormed(details) === details) {
+  const hasSendableMetadata = isSendableMetadata(metadata);
+  if (
+    statusMessage === message &&
+    toWellFormed(details) === details &&
+    hasSendableMetadata
+  ) {
     return err;
   }
   return {
     code,
     message: statusMessage,
     details: toWellFormed(details),
-    metadata,
+    ...(hasSendableMetadata && { metadata }),
   };
 }
 
@@ -369,6 +388,17 @@ export class ServerGrpc extends Server<never, never> {
     protoNativeHandler: any,
     streamType: GrpcMethodStreamingType,
   ): Function {
+    return this.answerRejectedCall(
+      this.selectServiceMethod(methodHandler, protoNativeHandler, streamType),
+      !!protoNativeHandler.responseStream,
+    );
+  }
+
+  private selectServiceMethod(
+    methodHandler: Function,
+    protoNativeHandler: any,
+    streamType: GrpcMethodStreamingType,
+  ): Function {
     // If proto handler has request stream as "true" then we expect it to have
     // streaming from the side of requester
     if (protoNativeHandler.requestStream) {
@@ -390,6 +420,42 @@ export class ServerGrpc extends Server<never, never> {
     return protoNativeHandler.responseStream
       ? this.createStreamServiceMethod(methodHandler)
       : this.createUnaryServiceMethod(methodHandler);
+  }
+
+  /**
+   * grpc-js ignores the promise a service method returns, so its rejection
+   * (a processing hook that throws, before the handler runs or after the
+   * call is answered) would go unhandled and end the process. It is logged
+   * instead, and a call that has no answer yet fails with an internal error.
+   */
+  private answerRejectedCall(
+    serviceMethod: Function,
+    isResponseStream: boolean,
+  ): Function {
+    return async (
+      call: GrpcCall & { writableEnded?: boolean },
+      callback?: Function,
+    ) => {
+      let isAnswered = false;
+      const answer = isResponseStream
+        ? callback
+        : (...args: unknown[]) => {
+            isAnswered = true;
+            return callback!(...args);
+          };
+      try {
+        return await serviceMethod(call, answer);
+      } catch (err) {
+        const internalError = this.toInternalError(err);
+        if (isResponseStream) {
+          if (!call.writableEnded && !call.cancelled) {
+            emitResponseError(call, internalError);
+          }
+        } else if (!isAnswered) {
+          callback!(internalError, null);
+        }
+      }
+    };
   }
 
   /**
@@ -443,6 +509,11 @@ export class ServerGrpc extends Server<never, never> {
               // Ahead of "takeUntil", which completes the stream when the
               // call is cancelled (and once it has been answered).
               throwIfEmpty(() => this.createNoResponseError()),
+              // A unary call is answered once. grpc-js ends it only once the
+              // client has read the answer, so later values of a stream that
+              // stays open would otherwise each be sent to the call, and be
+              // held for as long as the client does not read.
+              take(1),
               takeUntil(fromEvent(call as any, CANCELLED_EVENT)),
               finalize(runEndHook),
             )
@@ -534,10 +605,21 @@ export class ServerGrpc extends Server<never, never> {
 
       // Used to manage finalization
       const subscription = new Subscription();
+      // Unsubscribing runs the teardown of the handler's stream (and the
+      // finalize() of an interceptor), and rxjs rethrows what that throws.
+      // This runs from listeners of the call, such as its "cancelled" event,
+      // where nothing would catch it, so it is logged instead.
+      const unsubscribe = () => {
+        try {
+          subscription.unsubscribe();
+        } catch (err) {
+          this.logger.error(err);
+        }
+      };
 
       // If the call is cancelled, unsubscribe from the source
       const cancelHandler = () => {
-        subscription.unsubscribe();
+        unsubscribe();
         // Calls that are cancelled by the client should be successfully resolved here
         resolve();
       };
@@ -581,7 +663,7 @@ export class ServerGrpc extends Server<never, never> {
         nextIndex = 0;
         batchValuesWaiting = 0;
         emitResponseError(call, this.createTooManyPendingResponsesError());
-        subscription.unsubscribe();
+        unsubscribe();
         resolve();
       };
 
@@ -629,7 +711,7 @@ export class ServerGrpc extends Server<never, never> {
         }
         if (responseError) {
           emitResponseError(call, responseError);
-          subscription.unsubscribe();
+          unsubscribe();
           return resolve();
         }
         if (!writing) {
@@ -655,11 +737,11 @@ export class ServerGrpc extends Server<never, never> {
         }
 
         if (shouldResolveAfterDraining) {
-          subscription.unsubscribe();
+          unsubscribe();
           resolve();
         } else if (shouldErrorAfterDraining) {
           emitResponseError(call, error);
-          subscription.unsubscribe();
+          unsubscribe();
           resolve();
         }
       };
@@ -750,7 +832,7 @@ export class ServerGrpc extends Server<never, never> {
               // We're not waiting for a drain event, so we can just
               // reject and teardown.
               emitResponseError(call, err);
-              subscription.unsubscribe();
+              unsubscribe();
               resolve();
             } else {
               // We're waiting for a drain event, record the
@@ -763,7 +845,7 @@ export class ServerGrpc extends Server<never, never> {
             if (valuesWaitingToBeDrained.length === 0) {
               // We're not waiting for a drain event, so we can just
               // resolve and teardown.
-              subscription.unsubscribe();
+              unsubscribe();
               resolve();
             } else {
               shouldResolveAfterDraining = true;
@@ -903,10 +985,22 @@ export class ServerGrpc extends Server<never, never> {
             runEndHook();
             return fail(this.toInternalError(err));
           }
+          if (call.cancelled) {
+            // The client is already gone, and the "cancelled" event that
+            // would end the subscription has fired before it could be
+            // listened for.
+            return runEndHook();
+          }
           try {
-            await lastValueFrom(handlerStream.pipe(finalize(runEndHook)), {
-              defaultValue: undefined,
-            });
+            await lastValueFrom(
+              handlerStream.pipe(
+                // Ends with the call, as on the other kinds of call, rather
+                // than staying subscribed to a stream that outlives it
+                takeUntil(fromEvent(call as any, CANCELLED_EVENT)),
+                finalize(runEndHook),
+              ),
+              { defaultValue: undefined },
+            );
           } catch (err) {
             // The error the exception filters answered with
             fail(toSendableError(err));
@@ -1084,6 +1178,17 @@ export class ServerGrpc extends Server<never, never> {
     if (this.options && this.options.maxMetadataSize) {
       channelOptions['grpc.max_metadata_size'] = this.options.maxMetadataSize;
     }
+    // grpc-js takes the receive limit whenever the key is there, and no size
+    // compares greater than undefined, NaN or a string such as "16mb", so the
+    // limit would be gone (as with an unset environment variable). Such a
+    // value gets the default limit of grpc-js instead.
+    const receiveLimit = channelOptions['grpc.max_receive_message_length'];
+    if (
+      'grpc.max_receive_message_length' in channelOptions &&
+      (isNil(receiveLimit) || isNaN(receiveLimit))
+    ) {
+      delete channelOptions['grpc.max_receive_message_length'];
+    }
 
     const keepaliveOptions = this.getKeepaliveOptions();
     const options: Record<string, string | number> = {
@@ -1242,7 +1347,7 @@ export class ServerGrpc extends Server<never, never> {
     let replayBuffer: ReplaySubject<T> | null = new ReplaySubject<T>();
     let hasDrained = false;
 
-    function drainBuffer(this: DrainableSubject<T>) {
+    function drainBuffer() {
       if (hasDrained || !replayBuffer) {
         return;
       }
@@ -1261,7 +1366,14 @@ export class ServerGrpc extends Server<never, never> {
         get(target, prop, receiver) {
           if (prop === 'asObservable') {
             return () => {
-              const stream = subject.asObservable();
+              // Drain on subscribe: an async handler that awaits the whole
+              // stream would otherwise wait for a completion that only its
+              // own resolved promise can release.
+              const stream = new Observable<T>(subscriber => {
+                const subscription = subject.subscribe(subscriber);
+                drainBuffer();
+                return subscription;
+              });
 
               // "drainBuffer" will be called before the evaluation of the handler
               // but after any enhancers have been applied (e.g., `interceptors`)

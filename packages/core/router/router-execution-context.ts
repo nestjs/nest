@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import type {
   ArgumentMetadata,
   ContextType,
@@ -31,7 +32,13 @@ import {
 import * as commonInternal from '@nestjs/common/internal';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import { IncomingMessage } from 'http';
-import { EmptyError, isObservable, Observable, type Subscriber } from 'rxjs';
+import {
+  EmptyError,
+  isObservable,
+  lastValueFrom,
+  Observable,
+  type Subscriber,
+} from 'rxjs';
 import { takeUntil, tap } from 'rxjs/operators';
 import { finished, Stream, type Writable } from 'stream';
 import {
@@ -42,6 +49,7 @@ import {
 import { ContextUtils } from '../helpers/context-utils.js';
 import { destroyUnsentBody } from '../helpers/destroy-unsent-body.js';
 import { ExecutionContextHost } from '../helpers/execution-context-host.js';
+import { isThenable } from '../helpers/is-thenable.js';
 import {
   HandleResponseFn,
   HandlerMetadata,
@@ -109,10 +117,20 @@ class RouteHandlerObservableNotifier implements HandlerObservableNotifier {
   }
 }
 
-const isThenable = (value: unknown): value is PromiseLike<unknown> =>
-  value !== null &&
-  (typeof value === 'object' || typeof value === 'function') &&
-  typeof (value as PromiseLike<unknown>).then === 'function';
+/**
+ * What releases a stream the handler produces once its request has settled,
+ * by the request's list of handler streams.
+ */
+const lateHandlerStreams = new WeakMap<
+  HandlerStream[],
+  (stream: HandlerStream) => void
+>();
+
+/**
+ * The async context a handler returned its streaming body in, by the
+ * request's list of handler streams.
+ */
+const handlerStreamScopes = new WeakMap<HandlerStream[], AsyncResource>();
 
 export class RouterExecutionContext {
   private readonly handlerMetadataStorage = new HandlerMetadataStorage();
@@ -151,6 +169,7 @@ export class RouterExecutionContext {
       httpStatusCode,
       responseHeaders,
       hasCustomHeaders,
+      hasCustomContentType,
     } = this.getMetadata(
       instance,
       callback,
@@ -229,6 +248,16 @@ export class RouterExecutionContext {
         // (e.g. a lazy query builder) is still called once, as its value is
         // returned in its place.
         const value = isThenable(result) ? await result : result;
+        if (isStreamingBody(value)) {
+          // A generator only runs once the body is read, after the
+          // interceptors: it reads in the async context it was returned in,
+          // as a handler that returns a value runs in it (e.g. a store an
+          // interceptor set with AsyncLocalStorage#run())
+          handlerStreamScopes.set(
+            handlerStreams,
+            new AsyncResource('StreamingBody'),
+          );
+        }
         this.observeHandlerResult(value, handlerObservable$, handlerStreams);
         return isObservable(value)
           ? value.pipe(
@@ -267,22 +296,32 @@ export class RouterExecutionContext {
       // when the client goes away, wrap one in a value it cannot be sent as,
       // or replace one with something else.
       const handlerStreams: HandlerStream[] = [];
-      const resultOrDeferred = this.interceptorsConsumer.intercept(
-        interceptors,
-        [req, res, next],
-        instance,
-        callback,
-        handler(args, req, res, next, handlerObservable$, handlerStreams),
-        contextType,
-      );
-      const result = isSseHandler ? resultOrDeferred : await resultOrDeferred;
-      await (fnHandleResponse as HandlerResponseBasicFn)(
-        result,
-        res,
-        req,
-        handlerObservable$,
-        handlerStreams,
-      );
+      try {
+        const resultOrDeferred = this.interceptorsConsumer.intercept(
+          interceptors,
+          [req, res, next],
+          instance,
+          callback,
+          handler(args, req, res, next, handlerObservable$, handlerStreams),
+          contextType,
+        );
+        const result = isSseHandler ? resultOrDeferred : await resultOrDeferred;
+        await (fnHandleResponse as HandlerResponseBasicFn)(
+          result,
+          res,
+          req,
+          handlerObservable$,
+          handlerStreams,
+        );
+      } catch (err) {
+        // The type of the route's body does not describe the error the
+        // exception filters send instead (e.g. an object under "text/csv",
+        // which Fastify refuses to serialize), as Fastify's own error handler
+        // knows: it removes the type as well
+        hasCustomContentType &&
+          this.responseController.removeContentHeaders(res);
+        throw err;
+      }
     };
   }
 
@@ -351,6 +390,9 @@ export class RouterExecutionContext {
 
     const responseHeaders = this.reflectResponseHeaders(callback);
     const hasCustomHeaders = !isEmptyArray(responseHeaders);
+    const hasCustomContentType = responseHeaders.some(
+      ({ name }) => name.toLowerCase() === 'content-type',
+    );
     const handlerMetadata: HandlerMetadata = {
       argsLength,
       fnHandleResponse,
@@ -359,6 +401,7 @@ export class RouterExecutionContext {
       getParamsMetadata,
       httpStatusCode,
       hasCustomHeaders,
+      hasCustomContentType,
       responseHeaders,
     };
     this.handlerMetadataStorage.set(instance, methodName, handlerMetadata);
@@ -593,17 +636,49 @@ export class RouterExecutionContext {
   ): HandleResponseFn {
     const renderTemplate = this.reflectRenderTemplate(callback);
     if (renderTemplate) {
-      return async <TResult, TResponse>(result: TResult, res: TResponse) => {
-        return await this.responseController.render(
+      return async <TResult, TResponse>(
+        result: TResult,
+        res: TResponse,
+        req?: unknown,
+        handlerObservable$?: HandlerObservableNotifier,
+      ) => {
+        const settled = await this.settleUnlessDisconnected(
           result,
+          req,
+          res,
+          handlerObservable$,
+        );
+        if (!settled) {
+          return;
+        }
+        return await this.responseController.render(
+          settled.value,
           res,
           renderTemplate,
         );
       };
     }
     if (redirectResponse && isString(redirectResponse.url)) {
-      return async <TResult, TResponse>(result: TResult, res: TResponse) => {
-        await this.responseController.redirect(result, res, redirectResponse);
+      return async <TResult, TResponse>(
+        result: TResult,
+        res: TResponse,
+        req?: unknown,
+        handlerObservable$?: HandlerObservableNotifier,
+      ) => {
+        const settled = await this.settleUnlessDisconnected(
+          result,
+          req,
+          res,
+          handlerObservable$,
+        );
+        if (!settled) {
+          return;
+        }
+        await this.responseController.redirect(
+          settled.value,
+          res,
+          redirectResponse,
+        );
       };
     }
     const isSseHandler = !!this.reflectSse(callback);
@@ -672,6 +747,7 @@ export class RouterExecutionContext {
         if (!disconnected || !(err instanceof EmptyError)) {
           // An interceptor failed with a stream of the handler still in hand
           handlerStreams.forEach(destroyUnsentBody);
+          this.settleHandlerStreams(handlerStreams, destroyUnsentBody);
           throw err;
         }
       }
@@ -681,6 +757,7 @@ export class RouterExecutionContext {
         // open file) for good, also one the handler emitted that an
         // interceptor held when the chain was torn down.
         [result, ...handlerStreams].forEach(destroyUnsentBody);
+        this.settleHandlerStreams(handlerStreams, destroyUnsentBody);
         return res;
       }
       if (!isResponseHandled) {
@@ -696,20 +773,72 @@ export class RouterExecutionContext {
           req,
           res,
         );
+        this.settleHandlerStreams(handlerStreams, stream =>
+          this.releaseOnceResponseIsOver([stream], req, res),
+        );
         try {
           await (streamingBody
             ? this.responseController.stream(streamingBody, res, req, {
                 statusCode: httpStatusCode,
+                asyncScope: handlerStreamScopes.get(handlerStreams),
               })
             : this.responseController.apply(result, res, httpStatusCode));
         } catch (err) {
           // Not sent either, e.g. for a header value Node.js rejects
           [result, streamingBody, ...handlerStreams].forEach(destroyUnsentBody);
+          this.settleHandlerStreams(handlerStreams, destroyUnsentBody);
           throw err;
         }
       }
       return res;
     };
+  }
+
+  /**
+   * Marks the streams of a request as settled: the handler may still produce
+   * one afterwards (e.g. behind an interceptor that awaits it, once an outer
+   * timeout failed the request), which nobody reads, so it is handed to
+   * `release` instead of the list.
+   */
+  private settleHandlerStreams(
+    handlerStreams: HandlerStream[],
+    release: (stream: HandlerStream) => void,
+  ) {
+    lateHandlerStreams.set(handlerStreams, release);
+  }
+
+  /**
+   * Settles an Observable result, as a route that answers with what it
+   * emits does: it is torn down when the client goes away, and nothing is
+   * sent then (`undefined`). Anything else is handed back as it is.
+   */
+  private async settleUnlessDisconnected(
+    result: unknown,
+    req: unknown,
+    res: unknown,
+    handlerObservable$?: HandlerObservableNotifier,
+  ): Promise<{ value: unknown } | undefined> {
+    if (!isObservable(result)) {
+      return { value: result };
+    }
+    let disconnected = false;
+    const disconnect$ = this.fromClientDisconnect(
+      req,
+      res,
+      () => {
+        disconnected = true;
+      },
+      handlerObservable$,
+    );
+    try {
+      const value = await lastValueFrom(result.pipe(takeUntil(disconnect$)));
+      return disconnected ? undefined : { value };
+    } catch (err) {
+      if (disconnected && err instanceof EmptyError) {
+        return undefined;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -774,14 +903,18 @@ export class RouterExecutionContext {
   }
 
   private trackHandlerStream(value: unknown, handlerStreams: HandlerStream[]) {
-    if (value instanceof StreamableFile) {
-      handlerStreams.push(value);
-    } else if (isStreamingBody(value)) {
-      handlerStreams.push(value);
-      // An 'error' emitted while an interceptor awaits, before anything
-      // listens, would bring the process down.
-      listenForStreamError(value);
+    if (!(value instanceof StreamableFile) && !isStreamingBody(value)) {
+      return;
     }
+    // An 'error' emitted while an interceptor awaits, before anything
+    // listens, would bring the process down.
+    listenForStreamError(value);
+    const release = lateHandlerStreams.get(handlerStreams);
+    if (release) {
+      release(value);
+      return;
+    }
+    handlerStreams.push(value);
   }
 
   private observeHandlerResult(

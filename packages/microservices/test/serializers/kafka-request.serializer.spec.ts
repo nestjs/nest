@@ -122,6 +122,22 @@ describe('KafkaRequestSerializer', () => {
       });
     });
 
+    it('object without .toString() on its prototype chain', async () => {
+      // Fastify parses an urlencoded body with "fast-querystring", whose
+      // result has a prototype of its own that has none: not a plain object,
+      // and no "toString" to call
+      const proto = Object.create(null);
+      const body = Object.assign(Object.create(proto), {
+        name: 'Ada',
+        age: '36',
+      });
+
+      expect(await instance.serialize(body)).toEqual({
+        headers: {},
+        value: '{"name":"Ada","age":"36"}',
+      });
+    });
+
     it('date', async () => {
       const date = new Date(0);
 
@@ -372,6 +388,36 @@ describe('KafkaRequestSerializer', () => {
         MaxKafkaHeadersExceededException,
       );
     });
+  });
+
+  describe('serialize a kafka message with a partition or a timestamp', () => {
+    it.each([
+      { partition: 1, timestamp: '1700000000000' },
+      { partition: '1', timestamp: 1700000000000 },
+      { partition: null, timestamp: undefined },
+      { timestamp: new Date(1700000000000) },
+    ])('should send %o as given', fields => {
+      expect(instance.serialize({ value: 'x', ...fields })).toEqual({
+        value: 'x',
+        headers: {},
+        ...fields,
+      });
+    });
+
+    // kafkajs turns them into text, which takes long for a nested array
+    it.each([{ partition: [[1]] }, { timestamp: [[1700000000000]] }])(
+      'should leave out %o',
+      fields => {
+        const record = Object.freeze({ key: 'k', value: 'x', ...fields });
+
+        expect(instance.serialize(record)).toEqual({
+          key: 'k',
+          value: 'x',
+          headers: {},
+        });
+        expect(record).toEqual({ key: 'k', value: 'x', ...fields });
+      },
+    );
   });
 
   describe('serialize without mutating the caller record', () => {

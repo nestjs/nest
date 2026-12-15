@@ -22,6 +22,12 @@ export enum GrpcMethodStreamingType {
 /**
  * Subscribes to incoming messages which fulfils chosen pattern.
  *
+ * When the handler returns a stream, the values it emits at once are sent
+ * one after another, within the same turn of the event loop with a transport
+ * that writes synchronously, such as TCP. A handler that emits one value per
+ * item of the request (e.g. "from(data.items)") must therefore limit how
+ * many items it accepts.
+ *
  * @publicApi
  */
 export const MessagePattern: {

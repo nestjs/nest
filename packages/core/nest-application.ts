@@ -107,16 +107,18 @@ export class NestApplication
   protected async dispose(): Promise<void> {
     await this.socketModule?.close();
     await this.microservicesModule?.close();
-    await this.httpAdapter?.close();
-    this.isListening = false;
-    this.container.getHttpAdapterHostRef().listening = false;
-
-    await Promise.all(
+    // The HTTP server waits for the requests still running, so the connected
+    // microservices are closed meanwhile rather than after it: their
+    // providers have already been through their shutdown hooks
+    const microservicesClosed = Promise.all(
       iterate(this.microservices).map(async microservice => {
         microservice.setIsTerminated(true);
         await microservice.close();
       }),
     );
+    await Promise.all([this.httpAdapter?.close(), microservicesClosed]);
+    this.isListening = false;
+    this.container.getHttpAdapterHostRef().listening = false;
   }
 
   public getHttpAdapter(): AbstractHttpAdapter {
@@ -293,9 +295,16 @@ export class NestApplication
       // shadowed route of every duplicate conflict so the detector
       // (not the adapter) decides which one wins. The detector
       // always picks the earlier-registered route as the winner.
+      // Routes with adapter route constraints (e.g., Fastify's
+      // `@RouteConstraints()`) are not compared by the detector, so they are
+      // left to the adapter, which rejects only true duplicates.
       if (adapterRejectsDuplicates) {
         conflicts.forEach(conflict => {
-          if (conflict.kind === 'duplicate') {
+          if (
+            conflict.kind === 'duplicate' &&
+            !this.hasRouteConstraints(conflict.winner) &&
+            !this.hasRouteConstraints(conflict.shadowed)
+          ) {
             routesToSkip.add(conflict.shadowed);
           }
         });
@@ -320,13 +329,13 @@ export class NestApplication
           )
         : adapterIsOrderSensitive
           ? conflicts
-          : conflicts.filter(
-              conflict =>
-                conflict.kind === 'duplicate' ||
-                RouteConflictDetector.pathsHaveSameShape(
-                  conflict.winner.path,
-                  conflict.shadowed.path,
-                ),
+          : conflicts.filter(conflict =>
+              conflict.kind === 'duplicate'
+                ? routesToSkip.has(conflict.shadowed)
+                : RouteConflictDetector.pathsHaveSameShape(
+                    conflict.winner.path,
+                    conflict.shadowed.path,
+                  ),
             );
 
       RouteConflictDetector.handle(
@@ -340,6 +349,12 @@ export class NestApplication
       if (routesToSkip.has(route)) return;
       this.routesResolver.registerResolvedRoute(this.httpAdapter, route);
     });
+  }
+
+  private hasRouteConstraints(route: ResolvedRoute): boolean {
+    return (
+      this.httpAdapter.hasRouteConstraints?.(route.targetCallback) ?? false
+    );
   }
 
   public async registerRouterHooks() {

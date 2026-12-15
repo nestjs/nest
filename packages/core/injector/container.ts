@@ -17,6 +17,7 @@ import { Module } from './module.js';
 import { ModulesContainer } from './modules-container.js';
 import { ByReferenceModuleOpaqueKeyFactory } from './opaque-key-factory/by-reference-module-opaque-key-factory.js';
 import { DeepHashedModuleOpaqueKeyFactory } from './opaque-key-factory/deep-hashed-module-opaque-key-factory.js';
+import { invalidateInstanceLinks } from './instance-links-host.js';
 import { ModuleOpaqueKeyFactory } from './opaque-key-factory/interfaces/module-opaque-key-factory.interface.js';
 import {
   type EnhancerSubtype,
@@ -363,6 +364,7 @@ export class NestContainer {
         continue;
       }
       this.modules.delete(moduleRef.token);
+      invalidateInstanceLinks(this.modules);
       this.globalModules.delete(moduleRef);
       this.dynamicModulesMetadata.delete(moduleRef.token);
       this.modules.forEach(module => module.imports.delete(moduleRef));

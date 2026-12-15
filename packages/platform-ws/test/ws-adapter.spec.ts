@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { EventEmitter, once } from 'events';
 import { createServer } from 'http';
 import { type AddressInfo, connect } from 'net';
@@ -258,6 +259,48 @@ describe('WsAdapter', () => {
 
         // the replies are out, whatever else may still be queued
         client.sendCallbacks[1]();
+        expect(client.resume).toHaveBeenCalledTimes(1);
+      });
+
+      it('should resume a client in the async context it was bound in', () => {
+        const storage = new AsyncLocalStorage<string>();
+        const client = pausableClient();
+        client.resume = vi.fn(() => resumedIn.push(storage.getStore()));
+        const resumedIn: (string | undefined)[] = [];
+        storage.run('client', () =>
+          bindHandler(new WsAdapter(), client, () => 'reply'),
+        );
+
+        client.bufferedAmount = 2 * 1024 * 1024;
+        client.emit('message', frame({ event: 'event' }));
+        expect(client.pause).toHaveBeenCalledTimes(1);
+
+        // e.g. the write callback of a reply to another client
+        storage.run('another client', () => client.sendCallbacks[0]());
+        expect(resumedIn).toEqual(['client']);
+      });
+
+      it('should stop reading from a client while what its filters sent piles up', () => {
+        const client = pausableClient();
+        let pingCallback: (() => void) | undefined;
+        client.ping = vi.fn(
+          (_data, _mask, callback) => (pingCallback = callback),
+        );
+        // e.g. an exception filter, which sends to the client itself
+        bindHandler(new WsAdapter(), client, () => {
+          client.send('error', undefined);
+          return undefined;
+        });
+
+        client.bufferedAmount = 2 * 1024 * 1024;
+        client.emit('message', frame({ event: 'event' }));
+        client.emit('message', frame({ event: 'event' }));
+        expect(client.pause).toHaveBeenCalledTimes(1);
+        expect(client.ping).toHaveBeenCalledTimes(1);
+
+        // what was queued before the ping is out
+        client.bufferedAmount = 0;
+        pingCallback!();
         expect(client.resume).toHaveBeenCalledTimes(1);
       });
 
@@ -708,6 +751,44 @@ describe('WsAdapter', () => {
       expect(callback).toHaveBeenCalledWith(1, 'push');
       expect(client.send).toHaveBeenCalledTimes(1);
     });
+
+    it('should not handle the waiting messages of a client that a handler has closed', async () => {
+      const client = openClient();
+      client.pause = vi.fn();
+      client.resume = vi.fn();
+      client.close = vi.fn(() => (client.readyState = 2)); // CLOSING_STATE
+      const handled: number[] = [];
+      const adapter = new WsAdapter(undefined, { maxConcurrentMessages: 1 });
+
+      adapter.bindMessageHandlers(
+        client,
+        [
+          {
+            message: 'guess',
+            methodName: 'guess',
+            callback: async (data: number) => {
+              await Promise.resolve();
+              handled.push(data);
+              if (handled.length === 3) {
+                client.close();
+              }
+            },
+            isAckHandledManually: false,
+          },
+        ],
+        (data: any) => from(data),
+      );
+
+      // a single read: every message is emitted before a handler settles
+      for (let i = 0; i < 10; i++) {
+        client.emit('message', frame({ event: 'guess', data: i }));
+      }
+      await new Promise(resolve => setTimeout(resolve, 5));
+
+      expect(handled).toEqual([0, 1, 2]);
+      // or the client's answer to the close frame would never be read
+      expect(client.resume).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('dispose', () => {
@@ -894,11 +975,23 @@ describe('WsAdapter', () => {
 
       it('should keep the socket of an upgrade request that another listener answered', async () => {
         const { adapter, socket } = upgrade(0);
-        // the other listener's handshake response
+        // the other listener's handshake response, and its reader
         socket.bytesWritten += 129;
+        socket.on('data', () => undefined);
 
         vi.advanceTimersByTime(1000);
         expect(socket.destroy).not.toHaveBeenCalled();
+
+        await adapter.dispose();
+      });
+
+      it('should close a socket written to after the upgrade that nobody reads', async () => {
+        const { adapter, socket } = upgrade(0);
+        // a route's late response to a request sent in the same read
+        socket.bytesWritten += 124;
+
+        vi.advanceTimersByTime(1000);
+        expect(socket.destroy).toHaveBeenCalledOnce();
 
         await adapter.dispose();
       });
@@ -916,6 +1009,7 @@ describe('WsAdapter', () => {
       it('should keep an answered socket that arrives with bytes already written', async () => {
         const { adapter, socket } = upgrade(124);
         socket.bytesWritten += 129;
+        socket.on('data', () => undefined);
 
         vi.advanceTimersByTime(1000);
         expect(socket.destroy).not.toHaveBeenCalled();

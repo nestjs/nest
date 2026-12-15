@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { EventEmitter } from 'events';
 import {
   AddressInfo,
@@ -77,6 +78,39 @@ describe('ServerTCP', () => {
       await onMessage({});
 
       expect(handleErrorSpy).toHaveBeenCalledWith(error);
+    });
+    it('should handle a message in the async context of the connection rather than in that of what emitted it', async () => {
+      const currentUser = new AsyncLocalStorage<string>();
+      const users: unknown[] = [];
+      vi.spyOn(server, 'handleMessage').mockImplementation(async () => {
+        users.push(currentUser.getStore());
+      });
+
+      server.bindHandler(null!);
+      const [, onMessage] = socket.on.mock.calls.find(
+        ([event]) => event === 'message',
+      );
+      // As a held message is emitted: from within another message's store
+      await currentUser.run('alice', () => onMessage({}));
+
+      expect(users).toEqual([undefined]);
+    });
+    it('should not pass a store one message entered on to the next one', async () => {
+      const currentUser = new AsyncLocalStorage<string>();
+      const users: unknown[] = [];
+      vi.spyOn(server, 'handleMessage').mockImplementation(async () => {
+        users.push(currentUser.getStore());
+        currentUser.enterWith('alice');
+      });
+
+      server.bindHandler(null!);
+      const [, onMessage] = socket.on.mock.calls.find(
+        ([event]) => event === 'message',
+      );
+      await onMessage({});
+      await onMessage({});
+
+      expect(users).toEqual([undefined, undefined]);
     });
     it('should destroy a connection accepted once the server is closing, such as a TLS handshake that ended late', () => {
       const netSocket = { on: vi.fn(), destroy: vi.fn() };
@@ -1308,6 +1342,8 @@ describe('ServerTCP', () => {
       expect(netSocket.pause).not.toHaveBeenCalled();
 
       pending[0]();
+      // The held socket is resumed on the turn after the message settled
+      await flush();
       await flush();
       expect(handler).toHaveBeenCalledTimes(3);
 
@@ -1316,6 +1352,61 @@ describe('ServerTCP', () => {
         await flush();
       }
       expect(handler).toHaveBeenCalledTimes(5);
+    });
+    it('should start the held messages of a peer on later turns of the event loop', async () => {
+      bind({ maxConcurrentMessages: 1 });
+      // Settles in the microtask run that started it
+      const handler = Object.assign(
+        vi.fn(() => 'done'),
+        { isEventHandler: true },
+      );
+      untypedServer.messageHandlers = objectToMap({ test: handler });
+
+      netSocket.emit('data', Buffer.from(frame(event).repeat(5)));
+      await flush();
+      // The others wait for a turn of their own, so that timers, other
+      // connections and the replies queued meanwhile are served in between
+      expect(handler).toHaveBeenCalledTimes(1);
+
+      for (let turn = 0; turn < 10; turn++) {
+        await flush();
+      }
+      expect(handler).toHaveBeenCalledTimes(5);
+    });
+    it('should not handle a held message in the async context of the one that settled', async () => {
+      const currentUser = new AsyncLocalStorage<string>();
+      const users: unknown[] = [];
+      bind({ maxConcurrentMessages: 1 });
+      untypedServer.messageHandlers = objectToMap({
+        // Completes within a store, as the stream of a handler that a
+        // pre-request hook or an interceptor subscribed to in one does
+        login: Object.assign(
+          async () =>
+            new Observable(subscriber => {
+              currentUser.run('alice', () =>
+                setImmediate(() => subscriber.complete()),
+              );
+            }),
+          { isEventHandler: true },
+        ),
+        whoami: Object.assign(
+          vi.fn(async () => users.push(currentUser.getStore())),
+          { isEventHandler: true },
+        ),
+      });
+
+      netSocket.emit(
+        'data',
+        Buffer.from(
+          frame({ pattern: 'login', data: '' }) +
+            frame({ pattern: 'whoami', data: '' }),
+        ),
+      );
+      for (let turn = 0; turn < 5; turn++) {
+        await flush();
+      }
+
+      expect(users).toEqual([undefined]);
     });
     it('should count a request for as long as its stream is pending', async () => {
       bind({ maxConcurrentMessages: 1 });
@@ -1448,6 +1539,7 @@ describe('ServerTCP', () => {
       expect(deserializing).toHaveLength(2);
 
       deserializing.forEach(resolve => resolve());
+      await flush();
       await flush();
       expect(handler).toHaveBeenCalledTimes(2);
       expect(deserializing).toHaveLength(4);

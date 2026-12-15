@@ -103,6 +103,22 @@ class OptionalIdController {
   }
 }
 
+@Controller()
+class RootController {
+  @Get()
+  findAll() {
+    return RETURN_VALUE;
+  }
+}
+
+@Controller('{/:lang}')
+class LocalizedController {
+  @Get()
+  findPage() {
+    return RETURN_VALUE;
+  }
+}
+
 @Controller('shop')
 class ShopController {
   @Get('admin/reports')
@@ -265,6 +281,27 @@ describe('Middleware - routes next to a parameterized route', () => {
         .expect(200, MIDDLEWARE_VALUE);
       await request(app.getHttpServer())
         .get('/a')
+        .expect(200, MIDDLEWARE_VALUE);
+    });
+  });
+
+  // No Fastify here: it refuses a path that begins with "{"
+  describe.each([
+    ['Express', () => undefined],
+    ['node', () => new NodeAdapter()],
+  ])('with the %s adapter', (_, createAdapter) => {
+    it(`should run on the root route "/", also requested as "//", next to "{/:lang}"`, async () => {
+      await createApp(
+        [RootController, LocalizedController],
+        undefined,
+        createAdapter(),
+      );
+      await request(app.getHttpServer())
+        .get('/en')
+        .expect(200, MIDDLEWARE_VALUE);
+      await request(app.getHttpServer()).get('/').expect(200, MIDDLEWARE_VALUE);
+      await request(app.getHttpServer())
+        .get('//')
         .expect(200, MIDDLEWARE_VALUE);
     });
   });

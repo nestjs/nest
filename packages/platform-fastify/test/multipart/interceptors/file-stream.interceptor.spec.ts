@@ -15,6 +15,8 @@ import {
   createFakeRequest,
   field,
   file,
+  jsonField,
+  parseAhead,
 } from '../fake-request.js';
 
 describe('FileStreamInterceptor', () => {
@@ -66,6 +68,50 @@ describe('FileStreamInterceptor', () => {
     expect(req.raw.unpipe).not.toHaveBeenCalled();
     req.file.stream.resume();
     await vi.waitFor(() => expect(req.raw.unpipe).toHaveBeenCalled());
+  });
+
+  it('should count the JSON fields parsed while a file is being filtered', async () => {
+    const fileFilter = vi.fn((req, _file, cb) => {
+      parseAhead(req, [jsonField('a', { s: 'x'.repeat(2 * 1024 * 1024) })]);
+      cb(null, false);
+    });
+    const target = new (FileStreamInterceptor('upload', { fileFilter }))();
+    const req = createFakeRequest([file('upload'), file('upload')], {
+      parsesAhead: true,
+    });
+
+    await expect(
+      target.intercept(createContext(req, createReply()), handler),
+    ).rejects.toEqual(
+      new BadRequestException('JSON field values too large - a', {
+        cause: new MultipartError('LIMIT_JSON_FIELDS_SIZE', 'a'),
+      }),
+    );
+    expect(req.raw.unpipe).toHaveBeenCalled();
+    expect(req.raw.listenerCount('data')).toBe(0);
+    expect(fileFilter).toHaveBeenCalledTimes(1);
+  });
+
+  it('should count the JSON fields parsed until the file has been read', async () => {
+    const target = new (FileStreamInterceptor('upload'))();
+    const req = createFakeRequest([file('upload', 'streamed')], {
+      parsesAhead: true,
+    });
+    await target.intercept(createContext(req, createReply()), handler);
+    expect(req.raw.listenerCount('data')).toBe(1);
+    parseAhead(req, [jsonField('a', { s: 'x'.repeat(2 * 1024 * 1024) })]);
+    expect(req.raw.unpipe).toHaveBeenCalled();
+    expect(req.raw.listenerCount('data')).toBe(0);
+  });
+
+  it('should stop counting the JSON fields once the file has been read', async () => {
+    const target = new (FileStreamInterceptor('upload'))();
+    const req = createFakeRequest([file('upload', 'streamed')], {
+      parsesAhead: true,
+    });
+    await target.intercept(createContext(req, createReply()), handler);
+    req.file.stream.resume();
+    await vi.waitFor(() => expect(req.raw.listenerCount('data')).toBe(0));
   });
 
   it('should leave req.files undefined', async () => {
@@ -231,6 +277,29 @@ describe('FileStreamInterceptor', () => {
       req.raw.socket = socket;
 
       await target.intercept(createContext(req, createReply()), handler);
+      expect(socket.listenerCount('close')).toBe(0);
+    });
+  });
+
+  describe('when the client has disconnected before the form is parsed', () => {
+    it('should fail at once, as the connection does not close again', async () => {
+      const target = new (FileStreamInterceptor('upload'))();
+      const req = createFakeRequest([]);
+      const socket = Object.assign(new EventEmitter(), { destroyed: true });
+      req.raw.socket = socket;
+      // Nothing comes out of a request destroyed before it was read: the
+      // parser is handed no part, and the form never ends either.
+      req.parts = () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => new Promise(() => undefined),
+        }),
+      });
+
+      await expect(
+        target.intercept(createContext(req, createReply()), handler),
+      ).rejects.toEqual(
+        new BadRequestException('Multipart: Unexpected end of form'),
+      );
       expect(socket.listenerCount('close')).toBe(0);
     });
   });

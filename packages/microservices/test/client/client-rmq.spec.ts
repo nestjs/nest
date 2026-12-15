@@ -288,6 +288,43 @@ describe('ClientRMQ', function () {
       );
     });
 
+    it('should settle an in-flight connect() and unsubscribe from the manager on close()', async () => {
+      const closingManager = Object.assign(new EventEmitter(), {
+        close: vi.fn().mockResolvedValue(undefined),
+      });
+      vi.mocked(rmqClient.createClient).mockReturnValueOnce(
+        closingManager as any,
+      );
+
+      const connecting = rmqClient.connect();
+      const listenersBeforeClose = closingManager.listenerCount('connect');
+
+      await rmqClient.close();
+
+      await expect(connecting).rejects.toThrow('Connection closed');
+      expect(rmqClient['connection$'].isStopped).toBe(true);
+      expect(closingManager.listenerCount('connect')).toBeLessThan(
+        listenersBeforeClose,
+      );
+    });
+
+    it('should allow a subsequent connect() after close() completes connection$', async () => {
+      const firstManager = Object.assign(new EventEmitter(), {
+        close: vi.fn().mockResolvedValue(undefined),
+      });
+      vi.mocked(rmqClient.createClient)
+        .mockReturnValueOnce(firstManager as any)
+        .mockReturnValueOnce(manager);
+
+      const firstAttempt = rmqClient.connect();
+      await rmqClient.close();
+      await expect(firstAttempt).rejects.toThrow('Connection closed');
+
+      const secondAttempt = rmqClient.connect();
+      manager.emit('connect');
+      await expect(secondAttempt).resolves.toBeUndefined();
+    });
+
     it('should ignore a "disconnect" of the manager that the next attempt replaced', async () => {
       let finishChannelClose!: () => void;
       const previousChannel = Object.assign(new EventEmitter(), {
@@ -948,6 +985,41 @@ describe('ClientRMQ', function () {
           );
 
           expectFailedWithoutPublishing(callback);
+        },
+      );
+
+      it.each([-1, 1.5, 1e21, '10s', '', null])(
+        'should fail the request without publishing when "expiration" is %j',
+        expiration => {
+          const callback = vi.fn();
+
+          client['publish'](
+            { pattern, data: new RmqRecord('data', { expiration } as any) },
+            callback,
+          );
+
+          expect(callback).toHaveBeenCalledExactlyOnceWith({
+            err: expect.objectContaining({
+              message: expect.stringContaining('"expiration"'),
+            }),
+          });
+          expect(sendToQueueStub).not.toHaveBeenCalled();
+          expect(client['routingMap'].size).toBe(0);
+        },
+      );
+
+      it.each([0, 60000, '60000'])(
+        'should publish a request whose "expiration" is %j',
+        expiration => {
+          const callback = vi.fn();
+
+          client['publish'](
+            { pattern, data: new RmqRecord('data', { expiration }) },
+            callback,
+          );
+
+          expect(callback).not.toHaveBeenCalled();
+          expect(sendToQueueStub.mock.calls[0][2].expiration).toBe(expiration);
         },
       );
 
@@ -1718,8 +1790,8 @@ describe('ClientRMQ', function () {
 
       const firstAttempt = client.connect();
       await client.close();
+      await expect(firstAttempt).rejects.toThrow('Connection closed');
       const secondAttempt = client.connect();
-      await failToConnect(firstManager, firstAttempt);
       secondManager.emit('connect');
       await secondAttempt;
       secondManager.emit('disconnect');

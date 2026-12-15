@@ -203,6 +203,18 @@ describe('RouteInfoPathExtractor', () => {
         ).toEqual(['/api/bar', '/api/v1/bar']);
       });
 
+      it(`should also add it to a route that only starts with a wildcard or an optional group`, () => {
+        withDefaultVersion('1');
+        for (const path of ['/{:slug}', '/{:lang}/news', '/*tenant/status']) {
+          expect(
+            routeInfoPathExtractor.extractPathsFrom({
+              path,
+              method: RequestMethod.GET,
+            }),
+          ).toEqual([path, '/v1' + path]);
+        }
+      });
+
       it(`should also add it to an excluded route without a version`, () => {
         withDefaultVersion('1');
         expect(
@@ -641,6 +653,34 @@ describe('RouteInfoPathExtractor', () => {
       ).toEqual([{ path: '/webhooks/', method: -1 }]);
     });
 
+    it(`should return a route that only starts with a wildcard or an optional group under the global prefix`, () => {
+      for (const path of [
+        '/*/status',
+        '/*tenant/status',
+        '/{*tenant}/status',
+        '/{:tenant}/status',
+        '/*file.json',
+      ]) {
+        expect(
+          routeInfoPathExtractor.extractExclusionsFrom({
+            path,
+            method: -1 as RequestMethod,
+          }),
+        ).toEqual([{ path: '/api' + path, method: -1 }]);
+      }
+    });
+
+    it(`should return a wildcard without a version as it is`, () => {
+      for (const path of ['*', '/*', '/(.*)', '/*path', '/{*path}/']) {
+        expect(
+          routeInfoPathExtractor.extractExclusionsFrom({
+            path,
+            method: -1 as RequestMethod,
+          }),
+        ).toEqual([{ path: path === '*' ? '/*' : path, method: -1 }]);
+      }
+    });
+
     it(`should only return the route itself when it is excluded or a wildcard`, () => {
       expect(
         routeInfoPathExtractor.extractExclusionsFrom({
@@ -912,6 +952,60 @@ describe('RouteInfoPathExtractor - controller routes on the other side of the gl
     ).toEqual([]);
   });
 
+  it('should match a route written with a trailing slash like the one without it', () => {
+    const extractor = createExtractor(
+      ['admin/metrics'],
+      [
+        { path: '/admin/users', method: RequestMethod.GET },
+        { path: '/admin/metrics', method: RequestMethod.GET },
+        { path: '/admin/metrics/history', method: RequestMethod.GET },
+      ],
+    );
+    const excludedRoute = { path: '/admin/metrics', method: RequestMethod.GET };
+
+    for (const path of ['/admin', '/admin/', '/admin//', '', '/']) {
+      expect(
+        extractor.extractControllerRoutesCoveredBy({
+          path,
+          method: -1 as RequestMethod,
+        }),
+      ).toEqual([excludedRoute]);
+    }
+    for (const path of ['/admin/:section', '/admin/:section/']) {
+      expect(
+        extractor.extractControllerRoutesCoveredBy({
+          path,
+          method: RequestMethod.GET,
+        }),
+      ).toEqual([excludedRoute]);
+    }
+    // Excluded itself, so it covers the route below it under the prefix
+    expect(
+      extractor.extractControllerRoutesCoveredBy({
+        path: '/admin/metrics/',
+        method: -1 as RequestMethod,
+      }),
+    ).toEqual([{ path: '/admin/metrics/history', method: RequestMethod.GET }]);
+  });
+
+  it('should not return the prefixed routes for "/" mounted out of the prefix', () => {
+    const extractor = createExtractor(
+      ['/'],
+      [
+        { path: '/', method: RequestMethod.GET },
+        { path: '/users', method: RequestMethod.GET },
+      ],
+    );
+
+    // "use()" on "/" reaches the paths under the prefix by itself
+    expect(
+      extractor.extractControllerRoutesCoveredBy({
+        path: '/',
+        method: -1 as RequestMethod,
+      }),
+    ).toEqual([]);
+  });
+
   it('should only return the routes of the versions a route is mounted under', () => {
     const extractor = createExtractor(
       ['files/:name/versions'],
@@ -1047,5 +1141,33 @@ describe('RouteInfoPathExtractor - paths ending in "$"', () => {
         method: -1 as RequestMethod,
       }),
     ).toEqual(['/api$', '/api/{*path}', '/health$/']);
+  });
+
+  it('should add a slash to a path that starts with a wildcard and ends in "$"', () => {
+    const mount = (
+      path: string,
+      configure?: (config: ApplicationConfig) => void,
+    ) => {
+      const appConfig = new ApplicationConfig();
+      configure?.(appConfig);
+      return new RouteInfoPathExtractor(appConfig).extractPathsFrom({
+        path,
+        method: RequestMethod.GET,
+        version: '1',
+      });
+    };
+
+    expect(mount('/*branch/totals/US$')).toEqual(['/*branch/totals/US$/']);
+    expect(mount('/{*path}/US$')).toEqual(['/{*path}/US$/']);
+    expect(mount('/{:region}/US$')).toEqual(['/{:region}/US$/']);
+    expect(
+      mount('/*branch/totals/US$', config => config.setGlobalPrefix('api')),
+    ).toEqual(['/api$', '/api/*branch/totals/US$/']);
+    expect(
+      mount('/*branch/totals/US$', config => {
+        config.setGlobalPrefix('api');
+        config.enableVersioning({ type: VersioningType.URI });
+      }),
+    ).toEqual(['/api/v1$', '/api/v1/*branch/totals/US$/']);
   });
 });

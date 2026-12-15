@@ -505,6 +505,49 @@ describe('ClientKafka', () => {
       expect(activeClientCallback).not.toHaveBeenCalled();
       expect(untypedClient.routingMap.has('req-new')).toBe(true);
     });
+
+    describe('when the reply consumer crashes', () => {
+      const replyTopic = 'pattern.reply';
+      let listeners: Map<string, Function>;
+
+      beforeEach(() => {
+        listeners = new Map<string, Function>();
+        untypedClient._consumer = {
+          events: {
+            CONNECT: 'consumer.connect',
+            DISCONNECT: 'consumer.disconnect',
+            REBALANCING: 'consumer.rebalancing',
+            STOP: 'consumer.stop',
+            CRASH: 'consumer.crash',
+          },
+          on: vi.fn((event: string, fn: Function) => {
+            listeners.set(event, fn);
+          }),
+        };
+        untypedClient.registerConsumerEventListeners();
+        untypedClient.consumerAssignments = { [replyTopic]: 0 };
+      });
+
+      it('should fail later requests at once when kafkajs does not restart it', () => {
+        listeners.get('consumer.stop')!();
+        listeners.get('consumer.crash')!({ payload: { restart: false } });
+
+        const callback = vi.fn();
+        untypedClient.publish({ pattern: 'pattern', data: 'data' }, callback);
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith({
+          err: expect.any(InvalidKafkaClientTopicException),
+        });
+        expect(untypedClient.routingMap.size).toBe(0);
+      });
+
+      it('should keep the reply topics when kafkajs restarts it', () => {
+        listeners.get('consumer.stop')!();
+        listeners.get('consumer.crash')!({ payload: { restart: true } });
+
+        expect(untypedClient.consumerAssignments).toEqual({ [replyTopic]: 0 });
+      });
+    });
   });
 
   describe('connect', () => {
@@ -1359,6 +1402,39 @@ describe('ClientKafka', () => {
       client['dispatchEvent'](eventMessage).catch(err =>
         expect(err).toBeInstanceOf(Error),
       );
+    });
+
+    it.each([
+      ['a topic kafkajs cannot encode', 'a'.repeat(32768)],
+      ['a pattern that is not a string', true],
+    ])('should not send an event to %s', async (_, pattern) => {
+      vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
+        send: sendSpy,
+      });
+
+      await expect(
+        client['dispatchEvent']({ pattern, data: messageValue }),
+      ).rejects.toThrow('The Kafka topic must be a string of at most');
+      await expect(
+        client['dispatchBatchEvent']({
+          pattern,
+          data: { messages: [messageValue] },
+        }),
+      ).rejects.toThrow('The Kafka topic must be a string of at most');
+      expect(sendSpy).not.toHaveBeenCalled();
+    });
+
+    it('should send an event to the longest topic kafkajs can encode', async () => {
+      vi.spyOn(client as any, '_producer', 'get').mockReturnValue({
+        send: sendSpy,
+      });
+
+      await client['dispatchEvent']({
+        pattern: 'a'.repeat(32767),
+        data: messageValue,
+      });
+
+      expect(sendSpy).toHaveBeenCalledOnce();
     });
 
     it('should send the packet metadata as headers', async () => {

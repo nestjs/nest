@@ -2,10 +2,11 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { once } from 'events';
 import http, { IncomingMessage, ServerResponse } from 'http';
 import { connect, type AddressInfo } from 'net';
-import { brotliCompressSync, deflateSync, gzipSync } from 'zlib';
+import { brotliCompressSync, deflateSync, Gunzip, gzipSync } from 'zlib';
 import { UnauthorizedException } from '@nestjs/common';
 import {
   BodyChunks,
+  DecoderSlots,
   json,
   raw,
   text,
@@ -1062,6 +1063,71 @@ describe('body parsers', () => {
       expectHttpError(overLimit.error, 413, 'parameters.too.many');
     });
 
+    describe('array indices', () => {
+      it('should accept a list with an index per element', async () => {
+        const body = Array.from(
+          { length: 1000 },
+          (_, i) => `items[${i}][name]=n${i}`,
+        ).join('&');
+
+        const { status, req } = await send(
+          urlencoded({ extended: true, limit: '1mb' }),
+          {
+            headers: FORM_TYPE,
+            body,
+          },
+        );
+
+        expect(status).toBe(200);
+        expect(req.body.items).toHaveLength(1000);
+        expect(req.body.items[999]).toEqual({ name: 'n999' });
+      });
+
+      it('should accept a two-dimensional list', async () => {
+        const body = Array.from({ length: 900 }, (_, i) => {
+          const [row, column] = [Math.floor(i / 30), i % 30];
+          return `m[${row}][${column}]=${i}`;
+        }).join('&');
+
+        const { status, req } = await send(urlencoded({ extended: true }), {
+          headers: FORM_TYPE,
+          body,
+        });
+
+        expect(status).toBe(200);
+        expect(req.body.m[29][29]).toBe('899');
+      });
+
+      it('should reject a form whose indices ask for too many array slots with 413', async () => {
+        const body = Array.from(
+          { length: 1000 },
+          (_, i) => `k${i}${'[999]'.repeat(10)}=1`,
+        ).join('&');
+
+        const { status, error } = await send(urlencoded({ extended: true }), {
+          headers: FORM_TYPE,
+          body,
+        });
+
+        expect(status).toBe(413);
+        expectHttpError(error, 413, 'parameters.too.many');
+      });
+
+      it('should count percent-encoded brackets', async () => {
+        const body = Array.from(
+          { length: 1000 },
+          (_, i) => `k${i}${'%5B999%5D'.repeat(10)}=1`,
+        ).join('&');
+
+        const { status } = await send(urlencoded({ extended: true }), {
+          headers: FORM_TYPE,
+          body,
+        });
+
+        expect(status).toBe(413);
+      });
+    });
+
     it('should default parameterLimit to 1000', async () => {
       const params = (count: number) =>
         Array.from({ length: count }, (_, i) => `p${i}=${i}`).join('&');
@@ -1207,6 +1273,141 @@ describe('body parsers', () => {
       expect(error).toMatchObject({ limit: 1000, received: 1001 });
       expect(clear).toHaveBeenCalledOnce();
       clear.mockRestore();
+    });
+  });
+
+  describe('with a compressed body', () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it('should read a body sent in small chunks in full before decoding it, in a single write', async () => {
+      const transform = vi.spyOn(Gunzip.prototype as any, '_transform');
+      const body = gzipSync(JSON.stringify({ title: 'a'.repeat(2000) }), {
+        level: 0,
+      });
+
+      const { status, req } = await send(json(), {
+        headers: { ...JSON_TYPE, 'content-encoding': 'gzip' },
+        body: Array.from(body, byte => Buffer.of(byte)),
+      });
+
+      expect(status).toBe(200);
+      expect(req.body).toEqual({ title: 'a'.repeat(2000) });
+      // Besides the empty chunk zlib flushes with
+      const writes = transform.mock.calls.filter(
+        ([chunk]) => (chunk as Buffer).length > 0,
+      );
+      expect(writes).toHaveLength(1);
+      expect((writes[0][0] as Buffer).length).toBe(body.length);
+    });
+
+    it('should reject a body whose compressed size is past the limit with 413 before decoding it', async () => {
+      // Empty gzip members, which decode to nothing
+      const body = Buffer.concat(
+        Array.from({ length: 4000 }, () => gzipSync('')),
+      );
+      const transform = vi.spyOn(Gunzip.prototype as any, '_transform');
+
+      const { status, error } = await send(raw({ limit: 1000 }), {
+        headers: { ...BINARY_TYPE, 'content-encoding': 'gzip' },
+        body: [body],
+      });
+
+      expect(status).toBe(413);
+      expectHttpError(error, 413, 'entity.too.large');
+      expect(error).toMatchObject({ limit: 1000 });
+      expect(error.received).toBeGreaterThan(1000 + 1000 / 8 + 64 * 1024);
+      expect(transform).not.toHaveBeenCalled();
+    });
+
+    it('should reject a body whose Content-Length is past the compressed limit with 413', async () => {
+      const body = Buffer.concat(
+        Array.from({ length: 4000 }, () => gzipSync('')),
+      );
+
+      const { status, error } = await send(raw({ limit: 1000 }), {
+        headers: { ...BINARY_TYPE, 'content-encoding': 'gzip' },
+        body,
+      });
+
+      expect(status).toBe(413);
+      expect(error).toMatchObject({ limit: 1000, length: body.length });
+    });
+
+    it('should accept a compressed body larger than the limit that decodes within it', async () => {
+      // Stored blocks: the compressed form is a little larger than the body
+      const content = Buffer.alloc(1000, 0x61);
+      const body = gzipSync(content, { level: 0 });
+      expect(body.length).toBeGreaterThan(1000);
+
+      const { status, req } = await send(raw({ limit: 1000 }), {
+        headers: { ...BINARY_TYPE, 'content-encoding': 'gzip' },
+        body,
+      });
+
+      expect(status).toBe(200);
+      expect(req.body.equals(content)).toBe(true);
+    });
+
+    it.each([
+      ['decodes', gzipSync('{"a":1}'), 200],
+      ['is corrupt', Buffer.from('not gzip at all'), 400],
+      ['inflates past the limit', gzipSync(`[${'0,'.repeat(1000)}0]`), 413],
+    ])(
+      'should give the decoder slot back when the body %s',
+      async (_, body, expected) => {
+        const acquire = vi.spyOn(DecoderSlots.prototype, 'acquire');
+        const release = vi.spyOn(DecoderSlots.prototype, 'release');
+
+        const { status } = await send(json({ limit: 1000 }), {
+          headers: { ...JSON_TYPE, 'content-encoding': 'gzip' },
+          body,
+        });
+
+        expect(status).toBe(expected);
+        expect(acquire).toHaveBeenCalledOnce();
+        expect(release).toHaveBeenCalledOnce();
+      },
+    );
+  });
+
+  describe('DecoderSlots', () => {
+    it('should start as many decodings as it has slots, and the others as slots are given back, in order', () => {
+      const slots = new DecoderSlots(2);
+      const started: number[] = [];
+
+      for (let i = 0; i < 4; i++) {
+        slots.acquire(() => started.push(i));
+      }
+      expect(started).toEqual([0, 1]);
+      expect(slots.pending).toBe(2);
+
+      slots.release();
+      expect(started).toEqual([0, 1, 2]);
+      slots.release();
+      slots.release();
+      slots.release();
+      expect(started).toEqual([0, 1, 2, 3]);
+      expect(slots.pending).toBe(0);
+
+      // Every slot is free again
+      slots.acquire(() => started.push(4));
+      slots.acquire(() => started.push(5));
+      slots.acquire(() => started.push(6));
+      expect(started).toEqual([0, 1, 2, 3, 4, 5]);
+    });
+
+    it('should start a decoding that waited in the async context it asked for a slot in', () => {
+      const slots = new DecoderSlots(1);
+      const storage = new AsyncLocalStorage<string>();
+      let store: string | undefined;
+
+      storage.run('first', () => slots.acquire(() => {}));
+      storage.run('second', () =>
+        slots.acquire(() => (store = storage.getStore())),
+      );
+      storage.run('first', () => slots.release());
+
+      expect(store).toBe('second');
     });
   });
 

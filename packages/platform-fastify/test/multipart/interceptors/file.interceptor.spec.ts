@@ -94,6 +94,19 @@ describe('FileInterceptor', () => {
       );
     });
 
+    it('should leave the arrays of req.body as arrays when the form is rejected', async () => {
+      const target = new (FileInterceptor('avatar'))();
+      const req = createFakeRequest([
+        field('tags[3]', 'a'),
+        file('avatar'),
+        file('avatar'),
+      ]);
+      await expect(
+        target.intercept(createContext(req), handler),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(req.body.tags).toEqual(['a']);
+    });
+
     it('should reject a truncated file with a 413', async () => {
       const target = new (FileInterceptor('avatar'))();
       const req = createFakeRequest([{ ...file('avatar'), truncated: true }]);
@@ -448,6 +461,48 @@ describe('FileInterceptor', () => {
       );
     });
 
+    it('should fail the request with what the storage engine throws, and remove the file at path', async () => {
+      const error = new Error('nope');
+      const storage = {
+        _handleFile: vi.fn((_req, incoming) => {
+          incoming.path = '/uploads/partial';
+          throw error;
+        }),
+        _removeFile: vi.fn((_req, _file, cb) => cb(null)),
+      };
+      const target = new (FileInterceptor('avatar', { storage }))();
+      const req = createFakeRequest([file('avatar')]);
+      await expect(target.intercept(createContext(req), handler)).rejects.toBe(
+        error,
+      );
+      expect(storage._removeFile).toHaveBeenCalledWith(
+        req,
+        expect.objectContaining({ path: '/uploads/partial' }),
+        expect.any(Function),
+      );
+    });
+
+    it('should fail the request with what an async storage engine rejects with, and remove the file at path', async () => {
+      const error = new Error('nope');
+      const storage = {
+        _handleFile: vi.fn(async (_req, incoming) => {
+          incoming.path = '/uploads/partial';
+          throw error;
+        }),
+        _removeFile: vi.fn((_req, _file, cb) => cb(null)),
+      };
+      const target = new (FileInterceptor('avatar', { storage }))();
+      const req = createFakeRequest([file('avatar')]);
+      await expect(target.intercept(createContext(req), handler)).rejects.toBe(
+        error,
+      );
+      expect(storage._removeFile).toHaveBeenCalledWith(
+        req,
+        expect.objectContaining({ path: '/uploads/partial' }),
+        expect.any(Function),
+      );
+    });
+
     describe('when the parser destroys the stream with an error queued behind other parts (@fastify/multipart >= 10.1.7)', () => {
       const premature = () =>
         Object.assign(new Error('the request was closed'), {
@@ -596,6 +651,29 @@ describe('FileInterceptor', () => {
         const socket = new EventEmitter();
         req.raw.socket = socket;
         await target.intercept(createContext(req), handler);
+        expect(socket.listenerCount('close')).toBe(0);
+      });
+    });
+
+    describe('when the client has disconnected before the form is parsed', () => {
+      it('should fail at once, as the connection does not close again', async () => {
+        const target = new (FileInterceptor('avatar'))();
+        const req = createFakeRequest([]);
+        const socket = Object.assign(new EventEmitter(), { destroyed: true });
+        req.raw.socket = socket;
+        // Nothing comes out of a request destroyed before it was read: the
+        // parser is handed no part, and the form never ends either.
+        req.parts = () => ({
+          [Symbol.asyncIterator]: () => ({
+            next: () => new Promise(() => undefined),
+          }),
+        });
+
+        await expect(
+          target.intercept(createContext(req), handler),
+        ).rejects.toEqual(
+          new BadRequestException('Multipart: Unexpected end of form'),
+        );
         expect(socket.listenerCount('close')).toBe(0);
       });
     });

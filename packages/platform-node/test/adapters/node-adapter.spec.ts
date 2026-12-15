@@ -143,6 +143,23 @@ describe('NodeAdapter', () => {
       expect((await request(port, { path: '/users/me' })).text).toBe('me');
       expect((await request(port, { path: '/users/1' })).text).toBe('by id');
     });
+
+    it('should warn about a route another one keeps from some of its paths', () => {
+      const warn = vi
+        .spyOn((adapter as any).logger, 'warn')
+        .mockImplementation(() => {});
+      const noop = () => {};
+
+      adapter.get('/accounts/:name@:host', noop);
+      adapter.get('/accounts/:id', noop);
+      expect(warn).not.toHaveBeenCalled();
+
+      adapter.get('/accounts/:name@:host/:tab', noop);
+      adapter.get('/accounts/:id/settings', noop);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        'Route "GET /accounts/:name@:host/:tab" may not be reached for the paths that "GET /accounts/:id/settings" also matches, which go to the latter. Give one of the two routes a path the other cannot match.',
+      );
+    });
   });
 
   describe('getRouteMatchingOptions', () => {
@@ -650,6 +667,7 @@ describe('NodeAdapter', () => {
         'a DataView, as Fastify does',
         new DataView(new Uint8Array([7, 0x00, 0xff, 0x10, 0x80]).buffer, 1, 4),
       ],
+      ['an ArrayBuffer', new Uint8Array([0x00, 0xff, 0x10, 0x80]).buffer],
     ])('should send %s as binary data', async (_, body) => {
       const res = await replyWith(body);
 
@@ -1738,6 +1756,19 @@ describe('NodeAdapter', () => {
       expect(got).toEqual(['1', '2']);
     });
 
+    it('should not change the array a header was set to', async () => {
+      const defaults = ['theme=dark'];
+
+      const { got } = await run(response => {
+        response.setHeader('Set-Cookie', defaults);
+        adapter.appendHeader(response, 'Set-Cookie', 'session=1');
+        return adapter.getHeader(response, 'Set-Cookie');
+      });
+
+      expect(got).toEqual(['theme=dark', 'session=1']);
+      expect(defaults).toEqual(['theme=dark']);
+    });
+
     it('should send every appended Set-Cookie value', async () => {
       const { res } = await run(response => {
         adapter.appendHeader(response, 'Set-Cookie', 'a=1');
@@ -2461,6 +2492,48 @@ describe('NodeAdapter', () => {
 
       expect(res.status).toBe(200);
       expect(res.text).toBe('Hello from a file');
+    });
+
+    describe('with middleware mounted on a subdirectory', () => {
+      beforeAll(() => {
+        mkdirSync(join(publicDir, 'payroll'));
+        writeFileSync(join(publicDir, 'payroll', 'a.csv'), 'salaries');
+      });
+
+      const deny = (req: NodeRequest, res: NodeResponse) => {
+        res.statusCode = 401;
+        res.end();
+      };
+
+      it.each([
+        '/static/payroll/a.csv',
+        '/static/%70ayroll/a.csv',
+        '/static//payroll/a.csv',
+        '/static/payroll%2Fa.csv',
+        '/static/./payroll/a.csv',
+        '/static/x/../payroll/a.csv',
+        '/static/payroll%5Ca.csv',
+      ])('should not serve %s past that middleware', async path => {
+        adapter.use('/static/payroll', deny);
+        adapter.useStaticAssets(publicDir, { prefix: '/static' });
+        const port = await startServer();
+
+        const res = await request(port, { path });
+
+        expect(res.status).not.toBe(200);
+        expect(res.text).not.toContain('salaries');
+      });
+
+      it('should still serve the other files, with their query string', async () => {
+        adapter.use('/static/payroll', deny);
+        adapter.useStaticAssets(publicDir, { prefix: '/static' });
+        const port = await startServer();
+
+        const res = await request(port, { path: '/static/%68ello.txt?v=1' });
+
+        expect(res.status).toBe(200);
+        expect(res.text).toBe('Hello from a file');
+      });
     });
 
     it.each([

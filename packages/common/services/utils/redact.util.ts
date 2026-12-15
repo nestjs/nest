@@ -17,6 +17,8 @@ export type Redactor = (value: unknown) => unknown;
  *   property are those keys, at any depth. Array indices are not keys, so
  *   `users.password` also matches `{ users: [{ password }] }`.
  * - Keys are compared case-insensitively.
+ * - A symbol key never matches, but its value is traversed (as
+ *   `util.inspect()` prints the enumerable symbol keys).
  *
  * Plain objects, arrays, class instances, errors (including `cause`,
  * `AggregateError#errors` and the `error` and `suppressed` of a
@@ -99,8 +101,10 @@ export function createRedactor(
 
     // Each call starts with a fresh "path" and "ancestors", so an exception
     // (caught below) doesn't need to restore them.
-    const visitProperty = (key: string, propertyValue: unknown) => {
-      const normalizedKey = key.toLowerCase();
+    const visitProperty = (key: string | symbol, propertyValue: unknown) => {
+      // "" is never a configured key, so a symbol key is not redacted and no
+      // dotted path goes through it.
+      const normalizedKey = typeof key === 'string' ? key.toLowerCase() : '';
       if (isRedacted(normalizedKey)) {
         return censor;
       }
@@ -245,8 +249,8 @@ export function createRedactor(
     };
 
     const redactObject = (object: object) => {
-      const source = object as Record<string, unknown>;
-      const keysToVisit = Object.keys(source);
+      const source = object as Record<string | symbol, unknown>;
+      const keysToVisit: (string | symbol)[] = Object.keys(source);
       if (object instanceof Error) {
         // Non-enumerable, but part of the logged error ("error" and
         // "suppressed" are those of a SuppressedError).
@@ -256,8 +260,15 @@ export function createRedactor(
           }
         }
       }
+      // Printed by util.inspect(), and where Node.js keeps data such as the
+      // outgoing headers of a request (the "request" of an Axios error).
+      for (const symbol of Object.getOwnPropertySymbols(object)) {
+        if (Object.prototype.propertyIsEnumerable.call(object, symbol)) {
+          keysToVisit.push(symbol);
+        }
+      }
 
-      let changes: Map<string, unknown> | undefined;
+      let changes: Map<string | symbol, unknown> | undefined;
       for (const key of keysToVisit) {
         const original = source[key];
         const redacted = visitProperty(key, original);
@@ -270,7 +281,7 @@ export function createRedactor(
         return object;
       }
       if (Object.getPrototypeOf(object) === Object.prototype) {
-        const copy: Record<string, unknown> = { ...source };
+        const copy: Record<string | symbol, unknown> = { ...source };
         for (const [key, redacted] of changes) {
           if (key === '__proto__') {
             // An assignment would call the "__proto__" setter.
@@ -288,7 +299,8 @@ export function createRedactor(
       }
       // Keeps the prototype and the other properties (including the
       // non-enumerable "message" and "stack" of errors).
-      const descriptors = Object.getOwnPropertyDescriptors(object);
+      const descriptors: Record<string | symbol, PropertyDescriptor> =
+        Object.getOwnPropertyDescriptors(object);
       if (object instanceof Error && descriptors.stack?.get) {
         // V8 may define "stack" as an accessor that only works on the
         // original error.

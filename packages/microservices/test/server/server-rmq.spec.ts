@@ -972,6 +972,48 @@ describe('ServerRMQ', () => {
         },
       );
 
+      it('should give a request handler the routing key as its pattern', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'accounts', routingKey: 'public.acme' },
+            { pattern: 'public.globex', data: 'data', id: '3' },
+          ),
+          channel,
+        );
+
+        expect(publicHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.acme');
+      });
+
+      it('should give an event handler the routing key as its pattern', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'accounts', routingKey: 'public.acme.created' },
+            { pattern: 'public.globex.created', data: 'data' },
+          ),
+          channel,
+        );
+
+        expect(publicEventHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicEventHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.acme.created');
+      });
+
+      it('should give the handler the pattern of a message whose routing key is not checked', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'retries', routingKey: 'public.acme' },
+            { pattern: 'public.globex', data: 'data', id: '3' },
+          ),
+          channel,
+        );
+
+        expect(publicHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.globex');
+      });
+
       it.each([
         ['to the queue itself', { exchange: '', routingKey: 'accounts' }, {}],
         [
@@ -1070,6 +1112,68 @@ describe('ServerRMQ', () => {
         await server.handleMessage(withId('a'.repeat(257)), '');
 
         expect(handler).toHaveBeenCalledOnce();
+      });
+    });
+
+    describe('when the deserializer fails', () => {
+      const deserializeError = new Error('Invalid message');
+
+      it.each([
+        [
+          'throws',
+          () => {
+            throw deserializeError;
+          },
+        ],
+        ['rejects', () => Promise.reject(deserializeError)],
+      ])(
+        'should negative acknowledge a message the deserializer %s on when noAck option is false',
+        async (_, deserialize) => {
+          server = new ServerRMQ({
+            noAck: false,
+            deserializer: { deserialize },
+          });
+          const handler = vi.fn();
+          (server as any).messageHandlers = objectToMap({ [pattern]: handler });
+
+          await expect(server.handleMessage(msg, channel)).rejects.toBe(
+            deserializeError,
+          );
+          expect(channel.nack).toHaveBeenCalledExactlyOnceWith(
+            msg,
+            false,
+            false,
+          );
+          expect(handler).not.toHaveBeenCalled();
+        },
+      );
+
+      it('should negative acknowledge a message the deserializer returns nothing for when noAck option is false', async () => {
+        server = new ServerRMQ({
+          noAck: false,
+          deserializer: { deserialize: () => undefined as any },
+        });
+
+        await expect(server.handleMessage(msg, channel)).rejects.toThrow(
+          TypeError,
+        );
+        expect(channel.nack).toHaveBeenCalledExactlyOnceWith(msg, false, false);
+      });
+
+      it('should not negative acknowledge it when noAck option is true', async () => {
+        server = new ServerRMQ({
+          noAck: true,
+          deserializer: {
+            deserialize: () => {
+              throw deserializeError;
+            },
+          },
+        });
+
+        await expect(server.handleMessage(msg, channel)).rejects.toBe(
+          deserializeError,
+        );
+        expect(channel.nack).not.toHaveBeenCalled();
       });
     });
 
@@ -1255,6 +1359,71 @@ describe('ServerRMQ', () => {
         assertExchange: vi.fn(() => ({})),
         bindQueue: vi.fn(),
       };
+    });
+    describe('when amqplib throws on a publish', () => {
+      // amqplib throws on options it cannot encode before it writes anything
+      // or keeps the confirm callback; "sendToQueue" goes through "publish"
+      const encodingError = new RangeError('out of range');
+      let written: unknown[];
+
+      beforeEach(() => {
+        written = [];
+        Object.assign(channel, {
+          publish(...args: unknown[]) {
+            const options = args[3] as Record<string, any>;
+            if (options.headers?.tooLong) {
+              throw encodingError;
+            }
+            written.push(args);
+            return true;
+          },
+          sendToQueue(
+            queue: string,
+            content: Buffer,
+            options: unknown,
+            confirm?: Function,
+          ) {
+            return this.publish('', queue, content, options, confirm);
+          },
+        });
+      });
+
+      it('should fail the publish through its confirm callback', async () => {
+        await server.setupChannel(channel, () => null);
+        const confirm = vi.fn();
+
+        expect(
+          channel.sendToQueue(
+            'reply',
+            Buffer.from('{}'),
+            { headers: { tooLong: true } },
+            confirm,
+          ),
+        ).toBe(true);
+        expect(confirm).toHaveBeenCalledExactlyOnceWith(encodingError);
+        expect(written).toEqual([]);
+      });
+
+      it('should still throw for a publish without a confirm callback', async () => {
+        await server.setupChannel(channel, () => null);
+
+        expect(() =>
+          channel.publish('exchange', 'key', Buffer.from('{}'), {
+            headers: { tooLong: true },
+          }),
+        ).toThrow(encodingError);
+      });
+
+      it('should publish what amqplib encodes as before, once per channel', async () => {
+        await server.setupChannel(channel, () => null);
+        await server.setupChannel(channel, () => null);
+        const confirm = vi.fn();
+
+        channel.sendToQueue('reply', Buffer.from('{}'), {}, confirm);
+
+        expect(written).toHaveLength(1);
+        expect(confirm).not.toHaveBeenCalled();
+      });
     });
     it('should fail the setup instead of calling back when "consume" rejects', async () => {
       const consumeError = new Error('NOT_FOUND');
@@ -1483,12 +1652,64 @@ describe('ServerRMQ', () => {
         { correlationId },
       );
     });
+    describe('when the reply is larger than "maxMessageSize"', () => {
+      beforeEach(() => {
+        server = new ServerRMQ({ maxMessageSize: 64 });
+        server['channel'] = channel;
+      });
+
+      it('should reject it without publishing it', async () => {
+        await expect(
+          server.sendMessage(
+            { response: 'x'.repeat(64) },
+            'test',
+            '0',
+            context,
+          ),
+        ).rejects.toBeInstanceOf(MaxPacketLengthExceededException);
+        expect(channel.sendToQueue).not.toHaveBeenCalled();
+      });
+      it('should still publish a reply within the limit', async () => {
+        await server.sendMessage({ response: 'x' }, 'test', '0', context);
+        expect(channel.sendToQueue).toHaveBeenCalledOnce();
+      });
+    });
     it('should reject if the reply cannot be published', async () => {
       const error = new Error('Channel closed');
       channel.sendToQueue.mockRejectedValueOnce(error);
       await expect(
         server.sendMessage({ test: true }, 'test', '0', context),
       ).rejects.toBe(error);
+    });
+    describe('when the reply record has an "expiration" RabbitMQ refuses', () => {
+      const reply = (expiration: unknown) =>
+        server.sendMessage(
+          {
+            response: new RmqRecordBuilder('data')
+              .setOptions({ expiration } as any)
+              .build(),
+          },
+          'test',
+          '0',
+          context,
+        );
+
+      it.each([-1, 1e21, 1.5, '10s', ''])(
+        'should reject instead of publishing %o',
+        async expiration => {
+          await expect(reply(expiration)).rejects.toThrow('expiration');
+          expect(channel.sendToQueue).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([0, 60000, '60000'])('should publish %o', async expiration => {
+        await reply(expiration);
+        expect(channel.sendToQueue).toHaveBeenCalledWith(
+          'test',
+          expect.any(Buffer),
+          { expiration, correlationId: '0' },
+        );
+      });
     });
     describe('when "replyTo" or "correlationId" is too long for AMQP', () => {
       // amqplib decodes 86 bytes of invalid UTF-8 as 86 replacement

@@ -4,6 +4,7 @@ import { MQTT_MAX_TOPIC_LENGTH, NO_MESSAGE_HANDLER } from '../../constants.js';
 import { BaseRpcContext } from '../../ctx-host/base-rpc.context.js';
 import { MqttContext } from '../../ctx-host/index.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
+import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
 import { MaxMqttTopicLengthExceededException } from '../../errors/max-mqtt-topic-length-exceeded.exception.js';
 import { MqttRecordBuilder } from '../../record-builders/index.js';
 import { ServerMqtt } from '../../server/server-mqtt.js';
@@ -689,6 +690,42 @@ describe('ServerMqtt', () => {
         () => getPublisherSpy,
       );
     });
+    describe('when the message is larger than "maxMessageSize"', () => {
+      it('should reject it without decoding it', async () => {
+        const limitedServer = new ServerMqtt({ maxMessageSize: 16 });
+        const handler = vi.fn();
+        limitedServer.addHandler(channel, handler);
+        const parseMessageSpy = vi.spyOn(limitedServer, 'parseMessage');
+
+        await expect(
+          limitedServer.handleMessage(
+            channel,
+            Buffer.from(JSON.stringify({ id, pattern: channel, data })),
+            null,
+          ),
+        ).rejects.toBeInstanceOf(MaxPacketLengthExceededException);
+        expect(parseMessageSpy).not.toHaveBeenCalled();
+        expect(handler).not.toHaveBeenCalled();
+      });
+      it('should handle a message of exactly "maxMessageSize" bytes', async () => {
+        const payload = Buffer.from(JSON.stringify({ pattern: '', data }));
+        const limitedServer = new ServerMqtt({
+          maxMessageSize: payload.length,
+        });
+        const handleEventSpy = vi
+          .spyOn(limitedServer, 'handleEvent')
+          .mockResolvedValue(undefined);
+
+        await limitedServer.handleMessage(channel, payload, null);
+        expect(handleEventSpy).toHaveBeenCalled();
+      });
+      it('should use the default limit when the option is not a number', () => {
+        expect(new ServerMqtt({ maxMessageSize: NaN })['maxMessageSize']).toBe(
+          16 * 1024 * 1024,
+        );
+        expect(server['maxMessageSize']).toBe(16 * 1024 * 1024);
+      });
+    });
     it('should call "handleEvent" if identifier is not present', async () => {
       const handleEventSpy = vi.spyOn(server, 'handleEvent');
       await server.handleMessage(
@@ -1008,6 +1045,79 @@ describe('ServerMqtt', () => {
         server.getPublisher(pub, new MqttContext([longestTopic, {}]), id),
       ).not.toThrow();
     });
+    describe('when a property of an MQTT 5 reply record is too long for MQTT', () => {
+      const tooLong = 'a'.repeat(65536);
+      const longest = 'a'.repeat(65535);
+      const publishRecord = (
+        properties: Record<string, any>,
+        protocolVersion = 5,
+      ) => {
+        const mqttServer = new ServerMqtt({ protocolVersion } as any);
+        const record = new MqttRecordBuilder('data')
+          .setQoS(1)
+          .setProperties(properties)
+          .build();
+        return () =>
+          mqttServer.getPublisher(pub, context, id)({ response: record });
+      };
+
+      it.each([
+        ['a content type', { contentType: tooLong }],
+        ['a response topic', { responseTopic: tooLong }],
+        ['correlation data', { correlationData: Buffer.alloc(65536) }],
+        ['a user property name', { userProperties: { [tooLong]: 'x' } }],
+        ['a user property value', { userProperties: { 'x-a': tooLong } }],
+        [
+          'a repeated user property',
+          { userProperties: { 'x-a': ['b', tooLong] } },
+        ],
+      ])('should throw instead of publishing for %s', (_, properties) => {
+        expect(publishRecord(properties)).toThrow(/65535 bytes/);
+        expect(publisherSpy).not.toHaveBeenCalled();
+      });
+
+      it('should publish properties of the longest length', () => {
+        publishRecord({
+          contentType: longest,
+          userProperties: { [longest]: longest },
+        })();
+        expect(publisherSpy).toHaveBeenCalledOnce();
+      });
+
+      // Before MQTT 5, mqtt-packet does not send properties at all
+      it('should publish them with an earlier protocol version', () => {
+        publishRecord({ contentType: tooLong }, 4)();
+        expect(publisherSpy).toHaveBeenCalledOnce();
+      });
+    });
+    describe('when the handler streams its replies', () => {
+      const flush = () => new Promise(resolve => setImmediate(resolve));
+
+      it('should hand each reply to mqtt.js once the previous one is sent', async () => {
+        const callbacks: Array<(err?: Error) => void> = [];
+        publisherSpy.mockImplementation((_topic, _data, _options, callback) =>
+          callbacks.push(callback),
+        );
+
+        server.send(of('first', 'second'), publisher);
+        await flush();
+        expect(publisherSpy).toHaveBeenCalledOnce();
+
+        callbacks[0]();
+        await flush();
+        expect(publisherSpy).toHaveBeenCalledTimes(2);
+      });
+
+      it('should report a reply mqtt.js fails to send', async () => {
+        publisherSpy.mockImplementation((_topic, _data, _options, callback) =>
+          callback(new Error('client disconnecting')),
+        );
+
+        await expect(publisher({ response: 'test' })).rejects.toThrow(
+          'client disconnecting',
+        );
+      });
+    });
     it(`should call "publish" with expected arguments`, () => {
       const response = 'test';
       publisher({ response, isDisposed: true });
@@ -1015,6 +1125,7 @@ describe('ServerMqtt', () => {
         `${pattern}/reply`,
         JSON.stringify({ response, isDisposed: true, id }),
         {},
+        expect.any(Function),
       );
     });
     it(`should publish a plain object that looks like a record as is, with empty options`, () => {
@@ -1024,6 +1135,7 @@ describe('ServerMqtt', () => {
         `${pattern}/reply`,
         JSON.stringify({ response, isDisposed: true, id }),
         {},
+        expect.any(Function),
       );
     });
     describe('when the response is a record', () => {
@@ -1051,6 +1163,7 @@ describe('ServerMqtt', () => {
             id,
           }),
           options,
+          expect.any(Function),
         );
       });
       it(`should publish the record sent through "send" unwrapped, with its options, once disposed`, async () => {
@@ -1071,6 +1184,7 @@ describe('ServerMqtt', () => {
             id,
           }),
           options,
+          expect.any(Function),
         );
       });
       it(`should not change the record`, () => {
@@ -1297,10 +1411,20 @@ describe('ServerMqtt', () => {
       expect(server.getHandlerByPattern('{"cmd":"sum","role":"math"}')).toBe(
         handler,
       );
-      expect(
-        server.getHandlerByPattern('{ "role": "math", "cmd": "sum" }'),
-      ).toBe(handler);
     });
+    it.each([
+      ['with its keys out of order', '{"role":"math","cmd":"sum"}'],
+      ['with spaces', '{ "cmd": "sum", "role": "math" }'],
+      ['with an escaped character', '{"cmd":"\\u0073um","role":"math"}'],
+      ['with a duplicate key', '{"cmd":"x","cmd":"sum","role":"math"}'],
+    ])(
+      'should not route the topic of an object pattern %s to its handler',
+      (_, topic) => {
+        server.addHandler({ cmd: 'sum', role: 'math' }, vi.fn());
+
+        expect(server.getHandlerByPattern(topic)).toBeNull();
+      },
+    );
     describe('when the topic of an object pattern also matches a wildcard filter', () => {
       // A broker ACL that lets a peer publish on "+/telemetry/#" only
       let telemetryHandler: ReturnType<typeof vi.fn>;
@@ -1329,8 +1453,21 @@ describe('ServerMqtt', () => {
         server.addHandler({ b: '/telemetry/', a: '/admin/' }, objectHandler);
 
         expect(
-          server.getHandlerByPattern('{"b":"/telemetry/","a":"/admin/"}'),
+          server.getHandlerByPattern('{"a":"/admin/","b":"/telemetry/"}'),
         ).toBe(objectHandler);
+      });
+      it('should not route another spelling of the topic to the handler of its object pattern', () => {
+        const objectHandler = vi.fn();
+        server.addHandler({ a: '/admin/', b: '/telemetry/' }, objectHandler);
+
+        expect(
+          server.getHandlerByPattern('{"b":"/telemetry/","a":"/admin/"}'),
+        ).toBe(telemetryHandler);
+        expect(
+          server.getHandlerByPattern(
+            '{"a":"/telemetry/","b":"/telemetry/","a":"/admin/"}',
+          ),
+        ).toBe(telemetryHandler);
       });
     });
   });

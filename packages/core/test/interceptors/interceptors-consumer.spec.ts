@@ -1,6 +1,7 @@
 import {
   CallHandler,
   ExecutionContext,
+  Logger,
   NestInterceptor,
   StreamableFile,
 } from '@nestjs/common';
@@ -328,6 +329,78 @@ describe('InterceptorsConsumer', () => {
       await expect(lastValueFrom(observable$)).rejects.toThrow('boom');
     });
 
+    describe('when a teardown throws once the request has failed', () => {
+      // e.g. an interceptor's finalize() that releases what the handler was
+      // to create
+      const teardownError = new Error('teardown');
+      const throwingTeardown: NestInterceptor = {
+        intercept: (_c, h) =>
+          h.handle().pipe(
+            finalize(() => {
+              throw teardownError;
+            }),
+          ),
+      };
+      let unhandled: ReturnType<typeof vi.fn>;
+      let errorLogSpy: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        unhandled = vi.fn();
+        process.on('unhandledRejection', unhandled);
+        process.on('uncaughtException', unhandled);
+        errorLogSpy = vi
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+      });
+      afterEach(() => {
+        process.off('unhandledRejection', unhandled);
+        process.off('uncaughtException', unhandled);
+      });
+
+      const settle = async (observable$: Observable<unknown>) => {
+        await lastValueFrom(observable$).catch(() => undefined);
+        await new Promise(resolve => setTimeout(resolve, 5));
+      };
+
+      it('should log what the teardown throws when the handler rejects', async () => {
+        await settle(
+          (await run([throwingTeardown], () =>
+            Promise.reject(new Error('handler')),
+          )) as Observable<unknown>,
+        );
+
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(errorLogSpy).toHaveBeenCalled();
+      });
+
+      it('should log what the teardown throws when the request succeeds behind an async interceptor', async () => {
+        await settle(
+          (await run(
+            [throwingTeardown, { intercept: async (_c, h) => h.handle() }],
+            async () => 1,
+          )) as Observable<unknown>,
+        );
+
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(errorLogSpy).toHaveBeenCalled();
+      });
+
+      it('should log what the teardown throws when an interceptor rejects', async () => {
+        await settle(
+          (await run(
+            [
+              throwingTeardown,
+              { intercept: () => Promise.reject(new Error('interceptor')) },
+            ],
+            async () => 1,
+          )) as Observable<unknown>,
+        );
+
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(errorLogSpy).toHaveBeenCalled();
+      });
+    });
+
     it('should subscribe the Observable an interceptor returns without a microtask hop', async () => {
       const calls: string[] = [];
       const observable$ = (await run(
@@ -491,9 +564,9 @@ describe('InterceptorsConsumer', () => {
           .subscribe({ error: () => {} });
         sub.unsubscribe();
         resolveNext(new Response(new ReadableStream({ cancel })));
-        await new Promise(resolve => setImmediate(resolve));
 
-        expect(cancel).toHaveBeenCalledTimes(1);
+        // Nothing has read it, so it is started before it is cancelled
+        await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
       });
     });
   });

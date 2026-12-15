@@ -521,6 +521,12 @@ describe.each(adapters('express', 'fastify', 'node'))(
         expect(res.text.split('\n').pop()).toBe('["request"]');
       });
 
+      it('should read the body in the AsyncLocalStorage store an interceptor runs the handler in', async () => {
+        const res = await send('/generator/interceptor-context');
+
+        expect(res.text.split('\n').pop()).toBe('["interceptor"]');
+      });
+
       it('should keep the AsyncLocalStorage store of a pipelined request', async () => {
         const { port } = new URL(baseUrl);
         const socket = connect(Number(port), '127.0.0.1');

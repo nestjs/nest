@@ -62,7 +62,7 @@ describe('NoFilesInterceptor', () => {
     expect((target as any).multer.limits).toEqual({
       files: 2,
       fileSize: 10,
-      fieldNestingDepth: 32,
+      fieldNestingDepth: 5,
       fieldArrayIndexLimit: 1000,
       parts: 1000,
     });

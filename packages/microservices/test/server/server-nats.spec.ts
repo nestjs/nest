@@ -100,10 +100,13 @@ describe('ServerNats', () => {
     });
 
     describe('when "gracefulShutdown" is true', () => {
-      let subscriptions: Array<{ unsubscribe: ReturnType<typeof vi.fn> }>;
+      let subscriptions: Array<{ drain: ReturnType<typeof vi.fn> }>;
       beforeEach(() => {
         natsClient.close.mockClear();
-        subscriptions = [{ unsubscribe: vi.fn() }, { unsubscribe: vi.fn() }];
+        subscriptions = [
+          { drain: vi.fn().mockResolvedValue(undefined) },
+          { drain: vi.fn().mockResolvedValue(undefined) },
+        ];
         untypedServer.subscriptions = subscriptions;
         untypedServer.options.gracefulShutdown = true;
       });
@@ -111,30 +114,61 @@ describe('ServerNats', () => {
         vi.useRealTimers();
       });
 
-      it('should unsubscribe all subscriptions', async () => {
+      it('should drain all subscriptions', async () => {
         await server.close();
         for (const subscription of subscriptions) {
-          expect(subscription.unsubscribe).toHaveBeenCalledOnce();
+          expect(subscription.drain).toHaveBeenCalledOnce();
         }
         expect(untypedServer.subscriptions).toEqual([]);
       });
 
-      it('should unsubscribe, wait for the handlers in flight, then close the connection', async () => {
+      it('should drain, wait for the handlers in flight, then close the connection', async () => {
+        let drained = false;
+        subscriptions[1].drain.mockImplementation(async () => {
+          await Promise.resolve();
+          drained = true;
+        });
         const waitSpy = vi
           .spyOn(untypedServer, 'waitForHandlersInFlight')
-          .mockResolvedValue(undefined);
+          .mockImplementation(async () => {
+            expect(drained).toBe(true);
+          });
 
         await server.close();
 
-        const [unsubscribed] =
-          subscriptions[1].unsubscribe.mock.invocationCallOrder;
         const [waited] = waitSpy.mock.invocationCallOrder;
         const [closed] = natsClient.close.mock.invocationCallOrder;
-        expect(unsubscribed).toBeLessThan(waited);
+        expect(waitSpy).toHaveBeenCalledOnce();
         expect(waited).toBeLessThan(closed);
       });
 
+      it('should close the connection when a subscription cannot be drained', async () => {
+        subscriptions[0].drain.mockRejectedValue(
+          new Error('subscription is already closed'),
+        );
+
+        await server.close();
+
+        expect(subscriptions[1].drain).toHaveBeenCalledOnce();
+        expect(natsClient.close).toHaveBeenCalledOnce();
+      });
+
+      it('should not wait for a drain longer than "gracePeriod"', async () => {
+        vi.useFakeTimers();
+        untypedServer.options.gracePeriod = 500;
+        subscriptions[0].drain.mockReturnValue(new Promise(() => {}));
+
+        const closing = server.close();
+        await vi.advanceTimersByTimeAsync(499);
+        expect(natsClient.close).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await closing;
+        expect(natsClient.close).toHaveBeenCalledOnce();
+      });
+
       it('should wait for "gracePeriod" at most', async () => {
+        vi.useFakeTimers();
         const waitSpy = vi
           .spyOn(untypedServer, 'waitForHandlersInFlight')
           .mockResolvedValue(undefined);
@@ -182,6 +216,53 @@ describe('ServerNats', () => {
         expect(natsClient.close).toHaveBeenCalledOnce();
       });
 
+      describe('when both the drain and a handler are slow', () => {
+        const startStuckHandler = () => {
+          untypedServer.messageHandlers = new Map([
+            [
+              'stuck',
+              Object.assign(() => new Promise<void>(() => {}), {
+                isEventHandler: true,
+              }),
+            ],
+          ]);
+          void server.handleEvent(
+            'stuck',
+            { pattern: 'stuck', data: null },
+            new BaseRpcContext([]),
+          );
+        };
+
+        it('should close within one "gracePeriod"', async () => {
+          vi.useFakeTimers();
+          untypedServer.options.gracePeriod = 1000;
+          subscriptions[0].drain.mockReturnValue(
+            new Promise(resolve => setTimeout(resolve, 600)),
+          );
+          startStuckHandler();
+
+          const closing = server.close();
+          await vi.advanceTimersByTimeAsync(999);
+          expect(natsClient.close).not.toHaveBeenCalled();
+
+          await vi.advanceTimersByTimeAsync(1);
+          await closing;
+          expect(natsClient.close).toHaveBeenCalledOnce();
+        });
+
+        it('should not wait for the handlers once the drain took the whole "gracePeriod"', async () => {
+          vi.useFakeTimers();
+          untypedServer.options.gracePeriod = 1000;
+          subscriptions[0].drain.mockReturnValue(new Promise(() => {}));
+          startStuckHandler();
+
+          const closing = server.close();
+          await vi.advanceTimersByTimeAsync(1000);
+          await closing;
+          expect(natsClient.close).toHaveBeenCalledOnce();
+        });
+      });
+
       it('should close after "gracePeriod" when a handler is still running', async () => {
         vi.useFakeTimers();
         untypedServer.options.gracePeriod = 5000;
@@ -211,16 +292,17 @@ describe('ServerNats', () => {
 
     describe('when "gracefulShutdown" is false', () => {
       const subscriptions = [
-        { unsubscribe: vi.fn() },
-        { unsubscribe: vi.fn() },
+        { unsubscribe: vi.fn(), drain: vi.fn() },
+        { unsubscribe: vi.fn(), drain: vi.fn() },
       ];
       beforeEach(() => {
         untypedServer.subscriptions = subscriptions;
         untypedServer.options.gracefulShutdown = false;
       });
-      it('should not unsubscribe all subscriptions', async () => {
+      it('should neither drain nor unsubscribe the subscriptions', async () => {
         await server.close();
         for (const subscription of subscriptions) {
+          expect(subscription.drain).not.toHaveBeenCalled();
           expect(subscription.unsubscribe).not.toHaveBeenCalled();
         }
       });
@@ -330,6 +412,24 @@ describe('ServerNats', () => {
       vi.spyOn(server, 'getPublisher').mockImplementation(
         () => getPublisherSpy as any,
       );
+    });
+    describe('when the reply subject is not valid UTF-8', () => {
+      it('should log an error and not run the handler', async () => {
+        const handler = vi.fn();
+        untypedServer.messageHandlers = objectToMap({ [channel]: handler });
+        const loggerErrorSpy = vi
+          .spyOn(untypedServer.logger, 'error')
+          .mockImplementation(() => {});
+        // What nats.js decodes from bytes that are not UTF-8
+        const request = { ...createRequest(channel), reply: '_INBOX.\uFFFD' };
+
+        await server.handleMessage(channel, request);
+        await flush();
+
+        expect(loggerErrorSpy).toHaveBeenCalledOnce();
+        expect(handler).not.toHaveBeenCalled();
+        expect(getPublisherSpy).not.toHaveBeenCalled();
+      });
     });
     describe('when the message is a reply of a Nest server', () => {
       // The requester names the subject a reply is published on, which can
@@ -800,6 +900,40 @@ describe('ServerNats', () => {
         JSON.stringify({ response, isDisposed: true, id }),
         { headers: undefined },
       );
+    });
+    describe('when JSON would reduce the reply to its id', () => {
+      const respondTo = () =>
+        ({
+          data: new Uint8Array(),
+          subject: '',
+          sid: +id,
+          respond: vi.fn(),
+          reply: 'test',
+        }) as NatsMsg;
+
+      // Otherwise it would not read as a reply where it arrives
+      it.each([
+        ['undefined', undefined],
+        ['a function', () => {}],
+        ['a record without data', new NatsRecordBuilder().build()],
+      ])('should mark a value that is %s as a reply', (_, response) => {
+        const natsMsg = respondTo();
+        server.getPublisher(natsMsg, id, context)({ response });
+
+        const [body] = (natsMsg.respond as ReturnType<typeof vi.fn>).mock
+          .calls[0];
+        expect(JSON.parse(body)).toEqual({ id, isDisposed: false });
+      });
+
+      it('should send other values as before', () => {
+        const natsMsg = respondTo();
+        server.getPublisher(natsMsg, id, context)({ response: null });
+
+        expect(natsMsg.respond).toHaveBeenCalledWith(
+          JSON.stringify({ response: null, id }),
+          { headers: undefined },
+        );
+      });
     });
     describe('when the response is a record', () => {
       const payload = JSON.stringify({

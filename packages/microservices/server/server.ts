@@ -51,6 +51,7 @@ import {
 } from '../utils/index.js';
 import { ITransportServer, Logger, type LoggerService } from '@nestjs/common';
 import {
+  isFunction,
   isNil,
   isNumber,
   isString,
@@ -100,7 +101,7 @@ export abstract class Server<
     transportId: Transport | symbol,
     context: BaseRpcContext,
     done: () => Promise<any>,
-  ) => void = (
+  ) => Promise<any> | void = (
     transportId: Transport | symbol,
     context: BaseRpcContext,
     done: () => Promise<any>,
@@ -160,14 +161,17 @@ export abstract class Server<
   }
 
   /**
-   * Sets a hook that will be called when processing starts.
+   * Sets a hook that will be called when processing starts. The hook calls
+   * `done` to handle the message, and should return the promise `done`
+   * returns, which the transport waits for and which rejects when handling
+   * fails, e.g. `(transportId, context, done) => als.run(store, done)`.
    */
   public setOnProcessingStartHook(
     hook: (
       transportId: Transport | symbol,
       context: unknown,
       done: () => Promise<any>,
-    ) => void,
+    ) => Promise<any> | void,
   ): void {
     this.onProcessingStartHook = hook;
   }
@@ -392,20 +396,43 @@ export abstract class Server<
     fn: (runEndHook: () => void) => Promise<void>,
     endHookContext: BaseRpcContext = context,
   ) {
-    return this.onProcessingStartHook(this.transportId!, context, async () => {
-      const settleHandlerInFlight = this.trackHandlerInFlight();
-      const runEndHook = this.createProcessingEndHookRunner(endHookContext);
-      const end = () => {
-        runEndHook();
-        settleHandlerInFlight();
-      };
-      try {
-        await fn(end);
-      } catch (err) {
-        end();
-        throw err;
-      }
-    });
+    let handling: Promise<void> | undefined;
+    let isHandlingDropped = false;
+    const result = this.onProcessingStartHook(
+      this.transportId!,
+      context,
+      () => {
+        handling = (async () => {
+          const settleHandlerInFlight = this.trackHandlerInFlight();
+          const runEndHook = this.createProcessingEndHookRunner(endHookContext);
+          const end = () => {
+            runEndHook();
+            settleHandlerInFlight();
+          };
+          try {
+            await fn(end);
+          } catch (err) {
+            end();
+            throw err;
+          }
+        })();
+        if (isHandlingDropped) {
+          // Nothing waits for it, so a failure would be an unhandled rejection
+          handling.catch(err => this.logger.error(err));
+        }
+        return handling;
+      },
+    );
+    if (isFunction((result as any)?.then)) {
+      return result;
+    }
+    // A hook that does not return the promise of "done" (its type used to
+    // say it returns nothing) leaves the transport nothing to wait for
+    if (handling) {
+      return handling;
+    }
+    isHandlingDropped = true;
+    return result;
   }
 
   /**
@@ -602,7 +629,9 @@ export abstract class Server<
       // Parsing a longer one would cost many times its size, only for its
       // route to say that it exceeds the limits of a route
       validPattern =
-        pattern.length <= MAX_JSON_PATTERN_LENGTH && JSON_TEXT.test(pattern)
+        typeof pattern === 'string' &&
+        pattern.length <= MAX_JSON_PATTERN_LENGTH &&
+        JSON_TEXT.test(pattern)
           ? JSON.parse(pattern)
           : pattern;
     } catch (error) {

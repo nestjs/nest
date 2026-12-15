@@ -20,8 +20,9 @@ import {
 } from '../../../multer/multer/multer.utils.js';
 import { MulterOptions } from '../../../multer/interfaces/multer-options.interface.js';
 import { markRejectedByPipes } from '@nestjs/core/router/rejected-by-pipes.js';
-import { EventEmitter } from 'events';
+import { EventEmitter, once } from 'events';
 import { lastValueFrom, throwError } from 'rxjs';
+import { tmpdir } from 'os';
 import { PassThrough, Readable, Writable } from 'stream';
 
 describe('mergeMulterOptions', () => {
@@ -109,6 +110,25 @@ describe('mergeMulterOptions', () => {
       mergeMulterOptions({ limits: limitsFn }, { limits: null! }).limits,
     ).toBe(limitsFn);
   });
+  it('should keep the global limits with a default that the route sets to NaN', () => {
+    const merged = mergeMulterOptions(
+      { limits: { parts: 10, fieldNestingDepth: 2, fieldArrayIndexLimit: 5 } },
+      {
+        limits: {
+          parts: NaN,
+          fieldNestingDepth: NaN,
+          fieldArrayIndexLimit: NaN,
+          fileSize: 1024,
+        },
+      },
+    );
+    expect(merged.limits).toEqual({
+      parts: 10,
+      fieldNestingDepth: 2,
+      fieldArrayIndexLimit: 5,
+      fileSize: 1024,
+    });
+  });
   it('should let a route lift a global limit with Infinity', () => {
     const merged = mergeMulterOptions(
       { limits: { fileSize: 1024 } },
@@ -120,14 +140,18 @@ describe('mergeMulterOptions', () => {
 
 describe('applyDefaultLimits', () => {
   const defaults = {
-    fieldNestingDepth: 32,
+    fieldNestingDepth: 5,
     fieldArrayIndexLimit: 1000,
     parts: 1000,
   };
 
   it('should set the field name limits when no limits are set', () => {
     const options = applyDefaultLimits({ dest: '/uploads' });
-    expect(options).toEqual({ dest: '/uploads', limits: defaults });
+    expect(options).toEqual({
+      dest: '/uploads',
+      fileFilter: expect.any(Function),
+      limits: defaults,
+    });
   });
 
   it('should keep the other limits and the field name limits that are set', () => {
@@ -296,6 +320,146 @@ describe('applyDefaultLimits', () => {
     });
   });
 
+  describe('storage', () => {
+    const file: any = { fieldname: 'f' };
+    const handleFileWith = (_handleFile: Function) =>
+      new Promise<unknown[]>(resolve =>
+        applyDefaultLimits({
+          storage: { _handleFile, _removeFile: vi.fn() },
+        }).storage._handleFile({}, file, (...args: unknown[]) => resolve(args)),
+      );
+
+    it('should keep what the engine calls back with', async () => {
+      const info = { path: '/tmp/f' };
+      expect(
+        await handleFileWith((_req: any, _file: any, cb: Function) =>
+          cb(null, info),
+        ),
+      ).toEqual([null, info]);
+    });
+
+    it('should pass what the engine throws to its callback', async () => {
+      const error = new Error('nope');
+      expect(
+        await handleFileWith(() => {
+          throw error;
+        }),
+      ).toEqual([error]);
+    });
+
+    it('should pass what an async engine rejects with to its callback', async () => {
+      const error = new Error('nope');
+      expect(
+        await handleFileWith(async () => {
+          throw error;
+        }),
+      ).toEqual([error]);
+    });
+
+    it('should call back once', () => {
+      const callback = vi.fn();
+      applyDefaultLimits({
+        storage: {
+          _handleFile: (_req: any, _file: any, cb: Function) => {
+            cb(null, {});
+            cb(new Error('again'));
+          },
+        },
+      }).storage._handleFile({}, file, callback);
+      expect(callback).toHaveBeenCalledTimes(1);
+      expect(callback).toHaveBeenCalledWith(null, {});
+    });
+
+    it("should call the engine's methods on the engine", () => {
+      class Engine {
+        #files: unknown[] = [];
+        _handleFile(_req: any, file: any, cb: Function) {
+          this.#files.push(file);
+          cb(null, {});
+        }
+        _removeFile(_req: any, file: any, cb: Function) {
+          this.#files.splice(this.#files.indexOf(file), 1);
+          cb(null);
+        }
+        get count() {
+          return this.#files.length;
+        }
+      }
+      const engine = new Engine();
+      const { storage } = applyDefaultLimits({ storage: engine });
+      const callback = vi.fn();
+      storage._handleFile({}, file, callback);
+      expect(engine.count).toBe(1);
+      storage._removeFile({}, file, callback);
+      expect(engine.count).toBe(0);
+      expect(callback).toHaveBeenCalledTimes(2);
+    });
+
+    it('should fail a file whose name holds a NUL with a 400, before the filter and the engine', async () => {
+      const boundary = 'nestjs';
+      const body =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="f"; filename*=utf-8''a.%00txt\r\n` +
+        `Content-Type: text/plain\r\n\r\n` +
+        `x\r\n` +
+        `--${boundary}--\r\n`;
+      const req = Object.assign(Readable.from([Buffer.from(body)]), {
+        headers: {
+          'content-type': `multipart/form-data; boundary=${boundary}`,
+          'content-length': String(Buffer.byteLength(body)),
+        },
+      });
+      const fileFilter = vi.fn((_req, _file, cb) => cb(null, true));
+      const filename = vi.fn();
+      const options = applyDefaultLimits({
+        fileFilter,
+        storage: multer.diskStorage({ destination: tmpdir(), filename }),
+      });
+      await expect(
+        new Promise<void>((resolve, reject) =>
+          multer(options).single('f')(req as any, {} as any, (err?: any) =>
+            err ? reject(err) : resolve(),
+          ),
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        message: 'Invalid file name',
+      });
+      expect(fileFilter).not.toHaveBeenCalled();
+      expect(filename).not.toHaveBeenCalled();
+    });
+
+    it('should fail the request when disk storage cannot create the file, with multer', async () => {
+      const boundary = 'nestjs';
+      const body =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="f"; filename="a.txt"\r\n` +
+        `Content-Type: text/plain\r\n\r\n` +
+        `x\r\n` +
+        `--${boundary}--\r\n`;
+      const req = Object.assign(Readable.from([Buffer.from(body)]), {
+        headers: {
+          'content-type': `multipart/form-data; boundary=${boundary}`,
+          'content-length': String(Buffer.byteLength(body)),
+        },
+      });
+      const options = applyDefaultLimits({
+        storage: multer.diskStorage({
+          destination: tmpdir(),
+          // A name the file system refuses.
+          filename: (_req, _file, cb) => cb(null, 'a\0.txt'),
+        }),
+      });
+      await expect(
+        new Promise<void>((resolve, reject) =>
+          multer(options).single('f')(req as any, {} as any, (err?: any) =>
+            err ? reject(err) : resolve(),
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'ERR_INVALID_ARG_VALUE' });
+    });
+  });
+
   describe('with multer', () => {
     /** Runs `multer(options).none()` over a body with the given text fields. */
     const parseFields = (options: MulterOptions, fieldNames: string[]) => {
@@ -341,11 +505,11 @@ describe('applyDefaultLimits', () => {
       return value;
     };
 
-    it('should reject names nested deeper than 32 levels by default', async () => {
-      expect(dig(await parseField({}, 'a' + '[b]'.repeat(32)), 32)).toBe('x');
-      await expect(
-        parseField({}, 'a' + '[b]'.repeat(33)),
-      ).rejects.toMatchObject({ code: 'LIMIT_FIELD_NESTING' });
+    it('should reject names nested deeper than 5 levels by default', async () => {
+      expect(dig(await parseField({}, 'a' + '[b]'.repeat(5)), 5)).toBe('x');
+      await expect(parseField({}, 'a' + '[b]'.repeat(6))).rejects.toMatchObject(
+        { code: 'LIMIT_FIELD_NESTING' },
+      );
     });
 
     it('should reject array indexes over 1000 by default', async () => {
@@ -437,6 +601,14 @@ describe('runMulter', () => {
     ).rejects.toBeInstanceOf(PayloadTooLargeException);
   });
 
+  it('should map what multer calls back with outside of the callback', async () => {
+    const error = { message: ['not', 'a', 'string'] };
+    let next!: (err?: any) => void;
+    const result = runMulter((_req, _res, n) => (next = n), {}, response());
+    expect(() => next(error)).not.toThrow();
+    await expect(result).rejects.toBe(error);
+  });
+
   it('should destroy the request when the response is sent while multer is receiving it', async () => {
     const req = new PassThrough();
     const res = response();
@@ -498,6 +670,47 @@ describe('runMulter', () => {
     res.end();
     await tick();
     expect(req.destroyed).toBe(false);
+  });
+
+  describe('when the request has closed before multer is run', () => {
+    const closedRequest = async () => {
+      const req = new PassThrough();
+      req.destroy();
+      await once(req, 'close');
+      return req;
+    };
+
+    it('should fail, as multer waits for an event of the request', async () => {
+      const req = await closedRequest();
+      const waitForClose: Parameters<typeof runMulter>[0] = (r, _res, next) =>
+        r.once('close', () => next());
+      await expect(runMulter(waitForClose, req, response())).rejects.toThrow(
+        'Request closed',
+      );
+    });
+
+    it('should settle with what multer calls back with at once', async () => {
+      const req = await closedRequest();
+      await expect(
+        runMulter((_req, _res, next) => next(), req, response()),
+      ).resolves.toBeUndefined();
+      const error = new multer.MulterError('LIMIT_FILE_SIZE', 'f');
+      await expect(
+        runMulter((_req, _res, next) => next(error), req, response()),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+    });
+
+    it('should leave a request that was read to its end to multer', async () => {
+      const req = new PassThrough();
+      req.end();
+      req.resume();
+      await once(req, 'close');
+      let next!: (err?: any) => void;
+      const result = runMulter((_req, _res, n) => (next = n), req, response());
+      await tick();
+      next();
+      await expect(result).resolves.toBeUndefined();
+    });
   });
 });
 
@@ -830,6 +1043,10 @@ describe('transformException', () => {
         // client, so it stays a 500
         const err = new multer.MulterError('STREAM_DESTROYED', 'avatar');
         expect(transformException(err)).toBe(err);
+      });
+      it('should behave as identity for a message that is not a string', () => {
+        const err = { message: ['not', 'a', 'string'] };
+        expect(transformException(err as any)).toBe(err);
       });
       it('should behave as identity for a code that is not a multer code', () => {
         const err = Object.assign(new Error('no such file'), {

@@ -281,6 +281,30 @@ describe('ClassSerializerInterceptor', () => {
         expect(result).toBe(stream);
       });
 
+      it.each(['rpc', 'ws'])(
+        'should serialize an object that can also be iterated for %s',
+        async type => {
+          class UserPage {
+            users = users();
+
+            async *[Symbol.asyncIterator]() {
+              yield* this.users;
+            }
+          }
+          const context = {
+            ...mockExecutionContext,
+            getType: () => type,
+          } as ExecutionContext;
+          const next: CallHandler = { handle: () => of(new UserPage()) };
+
+          const result = await firstValueFrom(
+            await interceptor.intercept(context, next),
+          );
+
+          expect(result).toEqual({ users: [{ id: 1 }, { id: 2 }] });
+        },
+      );
+
       it('should leave the bytes of a Response alone', async () => {
         const context = {
           ...mockExecutionContext,

@@ -57,6 +57,24 @@ interface KafkaConnectionAttempt {
 }
 
 /**
+ * Kafka encodes a topic name with a two-byte signed length. kafkajs adds a
+ * topic to the producer's metadata before it encodes the request, and keeps
+ * one it cannot encode there, so every later send of the producer fails.
+ */
+const KAFKA_MAX_ENCODABLE_TOPIC_LENGTH = 32767;
+
+function assertEncodableTopic(topic: unknown) {
+  if (
+    typeof topic !== 'string' ||
+    Buffer.byteLength(topic) > KAFKA_MAX_ENCODABLE_TOPIC_LENGTH
+  ) {
+    throw new Error(
+      `The Kafka topic must be a string of at most ${KAFKA_MAX_ENCODABLE_TOPIC_LENGTH} bytes`,
+    );
+  }
+}
+
+/**
  * @publicApi
  */
 export class ClientKafka
@@ -493,11 +511,17 @@ export class ClientKafka
       // this covers a crash as well.
       this.handleClose();
     });
-    consumer.on(consumer.events.CRASH, () => {
+    consumer.on(consumer.events.CRASH, (event: any) => {
       if (consumer !== this._consumer) {
         return;
       }
       this._status$.next(KafkaStatus.CRASHED);
+      if (event?.payload?.restart === false) {
+        // Nothing reads the reply topics any longer, so a request sent now
+        // would never be answered: it fails instead, until the client is
+        // closed and connected again, which assigns them anew
+        this.consumerAssignments = {};
+      }
     });
   }
 
@@ -520,6 +544,7 @@ export class ClientKafka
       return;
     }
     const pattern = this.normalizePattern(packets.pattern);
+    assertEncodableTopic(pattern);
     const outgoingEvents = await Promise.all(
       packets.data.messages.map(message => {
         return this.serializer.serialize(message as any, { pattern });
@@ -542,6 +567,7 @@ export class ClientKafka
 
   protected async dispatchEvent(packet: OutgoingEvent): Promise<any> {
     const pattern = this.normalizePattern(packet.pattern);
+    assertEncodableTopic(pattern);
     const outgoingEvent = this.withoutReplyHeaders(
       this.mergeMetadata(
         await this.serializer.serialize(packet.data, { pattern }),

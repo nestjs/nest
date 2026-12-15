@@ -385,11 +385,43 @@ describe('ClientRedis', () => {
         });
       });
 
-      it('should leave the response channel subscribed', () => {
-        // A concurrent request on this pattern may still be waiting for its
-        // own subscribe reply, so the subscription is left to self-heal.
+      it('should unsubscribe from the response channel', () => {
+        // With a pattern made of request data, there may never be another
+        // request that uses the channel
         client['publish'](msg, vi.fn());
 
+        expect(unsubscribeSpy).toHaveBeenCalledOnce();
+        expect(unsubscribeSpy.mock.calls[0][0]).toBe(responseChannel);
+      });
+
+      it('should unsubscribe as well when the message cannot be stringified', () => {
+        publishSpy.mockReset();
+        const circular: Record<string, unknown> = {};
+        circular.self = circular;
+        const callback = vi.fn();
+
+        client['publish']({ pattern, data: circular }, callback);
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith({
+          err: expect.any(TypeError),
+        });
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(client['subscriptionsCount'].size).toBe(0);
+        expect(unsubscribeSpy).toHaveBeenCalledOnce();
+        expect(unsubscribeSpy.mock.calls[0][0]).toBe(responseChannel);
+      });
+
+      it('should keep the response channel subscribed for a request that waits for the subscription', () => {
+        const acknowledge: Array<() => void> = [];
+        subscribeSpy.mockImplementation((_channel, done) => {
+          acknowledge.push(done);
+        });
+        client['publish'](msg, vi.fn());
+        client['publish'](msg, vi.fn());
+
+        acknowledge[0]();
+
+        expect(client['subscriptionsCount'].get(responseChannel)).toBe(1);
         expect(unsubscribeSpy).not.toHaveBeenCalled();
       });
 
@@ -400,7 +432,7 @@ describe('ClientRedis', () => {
 
         expect(client['routingMap'].size).toBe(0);
         expect(client['subscriptionsCount'].has(responseChannel)).toBe(false);
-        expect(unsubscribeSpy).not.toHaveBeenCalled();
+        expect(unsubscribeSpy).toHaveBeenCalledOnce();
       });
 
       it('should keep the count of the requests already using the channel', () => {
@@ -477,6 +509,8 @@ describe('ClientRedis', () => {
         expect(callback).toHaveBeenCalledWith({ err: publishError });
         expect(client['routingMap'].size).toBe(0);
         expect(client['subscriptionsCount'].has(responseChannel)).toBe(false);
+        expect(unsubscribeSpy).toHaveBeenCalledOnce();
+        expect(unsubscribeSpy.mock.calls[0][0]).toBe(responseChannel);
       });
 
       it('should not fail a request again once it is torn down', async () => {
@@ -497,6 +531,33 @@ describe('ClientRedis', () => {
       response: 'test',
       id: '1',
     };
+    describe('when the reply is larger than "maxMessageSize"', () => {
+      it('should drop it without decoding it', async () => {
+        const limitedClient = new ClientRedis({ maxMessageSize: 16 });
+        const errorSpy = vi
+          .spyOn(limitedClient['logger'], 'error')
+          .mockImplementation(() => {});
+        const deserializeSpy = vi.spyOn(
+          limitedClient['deserializer'],
+          'deserialize',
+        );
+        const routed = vi.fn();
+        limitedClient['routingMap'].set(responseMessage.id, routed);
+
+        await limitedClient.createResponseCallback()(
+          'channel',
+          JSON.stringify(responseMessage),
+        );
+        expect(routed).not.toHaveBeenCalled();
+        expect(deserializeSpy).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalled();
+      });
+      it('should use the default limit when the option is not a number', () => {
+        expect(new ClientRedis({ maxMessageSize: NaN })['maxMessageSize']).toBe(
+          16 * 1024 * 1024,
+        );
+      });
+    });
 
     describe('not completed', () => {
       beforeEach(async () => {

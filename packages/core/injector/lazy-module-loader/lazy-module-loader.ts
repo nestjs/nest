@@ -4,6 +4,10 @@ import { DependenciesScanner } from '../../scanner.js';
 import { ModuleCompiler } from '../compiler.js';
 import { SilentLogger } from '../helpers/silent-logger.js';
 import { InstanceLoader } from '../instance-loader.js';
+import {
+  invalidateInstanceLinks,
+  setModulesInLazyLoad,
+} from '../instance-links-host.js';
 import { Module } from '../module.js';
 import { ModuleRef } from '../module-ref.js';
 import { ModulesContainer } from '../modules-container.js';
@@ -76,6 +80,7 @@ export class LazyModuleLoader {
     modulesToBuild.forEach(moduleInstance =>
       this.modulesInFlight.set(moduleInstance, build),
     );
+    setModulesInLazyLoad(modulesToBuild, true);
     try {
       await build;
     } catch (err) {
@@ -85,6 +90,9 @@ export class LazyModuleLoader {
       modulesToBuild.forEach(moduleInstance =>
         this.modulesInFlight.delete(moduleInstance),
       );
+      setModulesInLazyLoad(modulesToBuild, false);
+      // Lookups through any `ModuleRef` see the modules from now on
+      invalidateInstanceLinks(this.modulesContainer);
     }
     const [targetModule] = moduleInstances;
     return this.getTargetModuleRef(targetModule);

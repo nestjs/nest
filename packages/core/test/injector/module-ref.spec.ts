@@ -186,6 +186,34 @@ describe('ModuleRef', () => {
 
       afterEach(() => vi.restoreAllMocks());
 
+      describe.each([
+        ['transient', Scope.TRANSIENT],
+        ['request-scoped', Scope.REQUEST],
+      ])('when the created class is %s', (_, scope) => {
+        it('should construct a transient constructor dependency without a context id', async () => {
+          @Injectable({ scope })
+          class Created {
+            constructor(public dep: TransientDep) {}
+          }
+
+          const instance = await moduleRef.create(Created);
+
+          expect(instance.dep.nested).toBeInstanceOf(NestedTransientDep);
+        });
+
+        it('should construct a transient property dependency without a context id', async () => {
+          @Injectable({ scope })
+          class Created {
+            @Inject(TransientDep)
+            public dep: TransientDep;
+          }
+
+          const instance = await moduleRef.create(Created);
+
+          expect(instance.dep.nested).toBeInstanceOf(NestedTransientDep);
+        });
+      });
+
       it('should not keep the transient instances it created', async () => {
         @Injectable()
         class Created {

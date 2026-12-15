@@ -152,6 +152,9 @@ export interface TcpOptions {
      * in one go, which blocks the event loop meanwhile, and the parsed value
      * can take many times the memory of its text (about 40 bytes per
      * character for an array of small objects), so raise it with care.
+     * A packet longer than this limit is also refused before it is sent, and
+     * only the request, reply or event it carries fails, so raise it on both
+     * ends of the connection.
      */
     maxBufferSize?: number;
     /**
@@ -189,7 +192,7 @@ export interface TcpOptions {
      * reading can no longer hold its responses, up to "maxSendBufferSize",
      * in memory indefinitely. Set to 0 to disable.
      *
-     * It also bounds how long reading may stay suspended because of
+     * It also bounds how long messages may wait because of
      * "maxConcurrentMessages" with no pending message settling.
      */
     drainTimeout?: number;
@@ -198,9 +201,17 @@ export interface TcpOptions {
      * (default: 1000). A message counts from the moment it is read until its
      * handler, and the stream the handler returned, have settled. Later
      * messages wait, and once more than "maxBufferSize" characters are
-     * waiting, reading from the peer is suspended. If none of its pending
-     * messages settles for "drainTimeout" after that, the connection is
-     * dropped. Set to 0 to disable.
+     * waiting, reading from the peer is suspended. If messages wait and none
+     * of its pending messages settles for "drainTimeout", the connection is
+     * dropped, which also ends the streams still pending on it. Set to 0 to
+     * disable.
+     *
+     * A client that unsubscribes does not end the stream on the server, so a
+     * stream that never completes on its own (e.g. "interval()") keeps its
+     * slot until the connection closes. A client shared by many callers of
+     * such a pattern needs a higher limit or a connection of its own. Each
+     * pending message also keeps its parsed request in memory until it
+     * settles, so a long-lived stream should limit what its request may hold.
      */
     maxConcurrentMessages?: number;
     /**
@@ -241,6 +252,16 @@ export interface RedisOptions {
      */
     maxWildcardChannelLength?: number;
     /**
+     * Maximum length of a message, in characters (in bytes for a client with
+     * "returnBuffers"). The server logs and skips a larger message instead of
+     * decoding it, and the client drops a larger reply, whose request then
+     * fails only when it times out, since its id is inside the reply.
+     * Decoding JSON can take dozens of times the size of the message in
+     * memory, so a process with a small heap may need a lower limit.
+     * @default 16777216 (16 MiB)
+     */
+    maxMessageSize?: number;
+    /**
      * When enabled, closing the server first stops receiving messages, then
      * waits for the requests and events being handled, for "gracePeriod" at
      * most, before it closes its connections. (default: false)
@@ -251,6 +272,13 @@ export interface RedisOptions {
      * the requests and events being handled. (default: 10000)
      */
     gracePeriod?: number;
+    /**
+     * Applies only to the client configuration. When enabled, the client
+     * listens to ioredis's `messageBuffer` event instead of `message` so
+     * non-JSON reply payloads reach the deserializer as raw `Buffer`
+     * instances rather than UTF-8 strings. (default: false)
+     */
+    returnBuffers?: boolean;
     serializer?: Serializer;
     deserializer?: Deserializer;
   } & IORedisOptions;
@@ -284,6 +312,16 @@ export interface MqttOptions {
       rh?: number;
     };
     userProperties?: Record<string, string | string[]>;
+    /**
+     * Maximum size of a message payload in bytes. The server logs and skips
+     * a larger message instead of decoding it, and the client drops a larger
+     * reply, whose request then fails only when it times out, since its id is
+     * inside the reply. Decoding JSON can take dozens of times the size of the
+     * payload in memory, so a process with a small heap may need a lower
+     * limit.
+     * @default 16777216 (16 MiB)
+     */
+    maxMessageSize?: number;
     /**
      * Maximum number of connection attempts before the server gives up and
      * reports the failure to the bootstrap callback.
@@ -491,8 +529,12 @@ export interface RmqOptions {
      * larger message instead of decoding it (it is negatively acknowledged,
      * without requeue, when "noAck" is false, and a request is answered with an
      * error), and the client fails the request that a larger reply answers.
-     * Decoding JSON can take dozens of times the size of the body in memory,
-     * so a process with a small heap may need a lower limit.
+     * The server also applies it to its own replies: a larger reply fails
+     * before it is published (RabbitMQ closes the channel on a message above
+     * its "max_message_size", 16 MiB by default since 4.0), and the requester
+     * gets an error instead. Decoding JSON can take dozens of times the size
+     * of the body in memory, so a process with a small heap may need a lower
+     * limit.
      * @default 16777216 (16 MiB)
      */
     maxMessageSize?: number;

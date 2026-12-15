@@ -14,6 +14,7 @@ import {
 } from '../../../common/index.js';
 import { MiddlewareConfigProxy } from '../../../common/interfaces/index.js';
 import { ApplicationConfig } from '../../application-config.js';
+import { InvalidMiddlewareConfigurationException } from '../../errors/exceptions/invalid-middleware-configuration.exception.js';
 import { NestContainer } from '../../injector/container.js';
 import { MiddlewareBuilder } from '../../middleware/builder.js';
 import { RouteInfoPathExtractor } from '../../middleware/route-info-path-extractor.js';
@@ -80,6 +81,28 @@ describe('MiddlewareBuilder', () => {
                 },
               ],
             },
+          ]);
+        });
+
+        it('should throw when a middleware is neither a class nor a function', () => {
+          class AuthMiddleware {
+            use(req: unknown, res: unknown, next: () => void) {}
+          }
+          const invalidMiddleware: any[] = [
+            new AuthMiddleware(),
+            { default: (req: unknown, res: unknown, next: () => void) => {} },
+            [[AuthMiddleware]],
+          ];
+          for (const middleware of invalidMiddleware) {
+            expect(() => builder.apply(middleware).forRoutes(Test)).toThrow(
+              InvalidMiddlewareConfigurationException,
+            );
+          }
+          expect(builder.build()).toEqual([]);
+
+          builder.apply(AuthMiddleware, undefined!, [null!]).forRoutes(route);
+          expect(builder.build()).toEqual([
+            { middleware: [AuthMiddleware], forRoutes: [route] },
           ]);
         });
 
@@ -252,6 +275,52 @@ describe('MiddlewareBuilder', () => {
 
           expect(builder.build()[0].forRoutes).toEqual([
             { path: '/:tenant/', method: RequestMethod.GET },
+          ]);
+        });
+
+        it.each(['{/:lang}', '{/:lang}{/:page}', '{/*path}'])(
+          'should not remove the root route next to "%s"',
+          path => {
+            // An empty match of the route plus a trailing slash is all that
+            // makes it reach "/", and the root route is served at "//" as well
+            const routes = [
+              { path: '/', method: RequestMethod.GET },
+              { path, method: RequestMethod.GET },
+            ];
+            configProxy.forRoutes(...routes);
+
+            expect(builder.build()[0].forRoutes).toEqual(routes);
+          },
+        );
+
+        it('should not remove the root route of a controller next to a controller at an optional parameter', () => {
+          @Controller()
+          class RootController {
+            @Get()
+            findAll() {}
+          }
+
+          @Controller('{/:lang}')
+          class LocalizedController {
+            @Get()
+            findPage() {}
+          }
+          configProxy.forRoutes(RootController, LocalizedController);
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/', method: RequestMethod.GET },
+            { path: '{/:lang}/', method: RequestMethod.GET },
+          ]);
+        });
+
+        it('should remove the root route covered by a route that matches it without a trailing slash', () => {
+          configProxy.forRoutes(
+            { path: '/', method: RequestMethod.GET },
+            { path: '/{:lang}', method: RequestMethod.GET },
+          );
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/{:lang}', method: RequestMethod.GET },
           ]);
         });
 
@@ -477,6 +546,24 @@ describe('MiddlewareBuilder', () => {
         { path: '/api/health/{*path}', method: -1 },
         { path: '/health/ready', method: -1 },
         { path: '/health', method: -1 },
+      ]);
+    });
+
+    it('should add the global prefix to a route that only starts with a wildcard', () => {
+      const appConfig = new ApplicationConfig();
+      appConfig.setGlobalPrefix('api');
+      builder = new MiddlewareBuilder(
+        new RoutesMapper(new NestContainer(), appConfig),
+        new NoopHttpAdapter({}),
+        new RouteInfoPathExtractor(appConfig),
+      );
+      const proxy: any = builder.apply().exclude('*tenant/status', '{*path}');
+
+      // Left without the prefix, "*tenant" would swallow it and the exclusion
+      // would match "/api/status" as well
+      expect(proxy.getExcludedRoutes()).toEqual([
+        { path: '/api/*tenant/status', method: -1 },
+        { path: '/{*path}', method: -1 },
       ]);
     });
 

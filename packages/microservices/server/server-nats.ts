@@ -1,4 +1,9 @@
-import { isObject, isPlainObject, isUndefined } from '@nestjs/common/internal';
+import {
+  isFunction,
+  isObject,
+  isPlainObject,
+  isUndefined,
+} from '@nestjs/common/internal';
 import { EventEmitter } from 'events';
 import { NATS_DEFAULT_URL, NO_MESSAGE_HANDLER } from '../constants.js';
 import { NatsContext } from '../ctx-host/nats.context.js';
@@ -116,11 +121,17 @@ export class ServerNats<
     }
     const graceful = this.getOptionsProp(this.options, 'gracefulShutdown');
     if (graceful) {
-      this.subscriptions.forEach(sub => sub.unsubscribe());
-      this.subscriptions = [];
-      await this.waitForHandlersInFlight(
+      // Both waits share one deadline, so that "close()" ends within the
+      // grace period (e.g. sized to fit a termination window)
+      const gracePeriod = this.normalizeGracePeriod(
         this.getOptionsProp(this.options, 'gracePeriod'),
       );
+      const deadline = Date.now() + gracePeriod;
+      await this.stopReceivingMessages(gracePeriod);
+      const remaining = deadline - Date.now();
+      if (remaining > 0) {
+        await this.waitForHandlersInFlight(remaining);
+      }
     }
     // Reset first, so that the status updates do not take this close for a
     // connection that gave up
@@ -132,6 +143,33 @@ export class ServerNats<
     } finally {
       this.statusEventEmitter.removeAllListeners();
     }
+  }
+
+  // Draining, unlike unsubscribing, still delivers the messages the server
+  // routed to a subscription before it processed the unsubscription. It ends
+  // with a round trip to the server, which a client that is reconnecting may
+  // not complete, so it is not waited for longer than "timeout".
+  private async stopReceivingMessages(timeout: number) {
+    const subscriptions = this.subscriptions;
+    this.subscriptions = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeout);
+    });
+    await Promise.race([
+      Promise.all(
+        subscriptions.map(async sub => {
+          try {
+            await sub.drain();
+          } catch {
+            // A subscription of a closed connection cannot be drained, and
+            // receives nothing either way.
+          }
+        }),
+      ),
+      timedOut,
+    ]);
+    clearTimeout(timer);
   }
 
   public async createNatsClient(): Promise<Client> {
@@ -182,6 +220,15 @@ export class ServerNats<
       return this.handleEvent(channel, message, natsCtx);
     }
     this.assertValidPacketId((message as IncomingRequest).id);
+    if (replyTo?.includes('\uFFFD')) {
+      // nats.js decodes the reply subject leniently, so invalid UTF-8 arrives
+      // as replacement characters. Encoded again, the subject is not the one
+      // the requester waits on, and three times longer, which can exceed what
+      // the NATS server accepts and make it close the connection.
+      return this.logger.error(
+        `The reply subject of the request is not valid UTF-8, so it cannot be answered and has been dropped. Subscription: ${channel}`,
+      );
+    }
     const publish = this.getPublisher(
       natsMsg,
       (message as IncomingRequest).id,
@@ -218,6 +265,20 @@ export class ServerNats<
       async () =>
         this.transformToObservable(await handler(message.data, natsCtx)),
       publish,
+    );
+  }
+
+  private isSentAsIdAlone(response: Record<string, any>) {
+    const value =
+      response.response instanceof NatsRecord
+        ? response.response.data
+        : response.response;
+    const isDroppedByJson = (val: unknown) =>
+      isUndefined(val) || isFunction(val) || typeof val === 'symbol';
+    return (
+      isDroppedByJson(value) &&
+      isDroppedByJson(response.err) &&
+      isUndefined(response.isDisposed)
     );
   }
 
@@ -300,6 +361,12 @@ export class ServerNats<
     if (natsMsg.reply) {
       return (response: any) => {
         Object.assign(response, { id });
+        if (this.isSentAsIdAlone(response)) {
+          // A reply that JSON reduces to its id ("undefined" among the values
+          // of a stream) would not read as a reply, but as an event for the
+          // handler of the subject the requester named
+          response.isDisposed = false;
+        }
         const outgoingResponse: NatsRecord =
           this.serializer.serialize(response);
 

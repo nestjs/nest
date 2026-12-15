@@ -613,11 +613,57 @@ describe('ServerKafka', () => {
         await expect(server.getMessageHandler()(null!)).rejects.toBe(error);
       });
 
-      it('should reject with what is not an error as it is', async () => {
-        const error = { status: 'error', message: 'Internal server error' };
+      // kafkajs reads "retriable" and "name" from the rejection and turns it
+      // into a string, which throws for some of these
+      it.each([
+        [
+          'what the built-in exception filter throws',
+          { status: 'error', message: 'Internal server error' },
+          'Internal server error',
+        ],
+        [
+          'an object without a prototype',
+          Object.assign(Object.create(null), { tenant: 'a' }),
+          "[Object: null prototype] { tenant: 'a' }",
+        ],
+        [
+          'an object with a "toString" that is not a function',
+          { toString: 1, retriable: false },
+          '{ toString: 1, retriable: false }',
+        ],
+        ['undefined', undefined, 'undefined'],
+      ])(
+        'should reject with an error when "handleMessage" rejects with %s',
+        async (_, error, message) => {
+          vi.spyOn(server, 'handleMessage').mockRejectedValue(error);
+
+          const rejection = await server
+            .getMessageHandler()(null!)
+            .catch(err => err);
+
+          expect(rejection).toBeInstanceOf(Error);
+          expect(rejection.message).toBe(message);
+          expect(rejection.cause).toBe(error);
+          expect(String(rejection)).toBe(`Error: ${message}`);
+        },
+      );
+
+      it('should reject with an error kafkajs retries in place of one marked as not retriable', async () => {
+        const error = Object.assign(new Error('rebalancing'), {
+          retriable: false,
+          type: 'REBALANCE_IN_PROGRESS',
+        });
         vi.spyOn(server, 'handleMessage').mockRejectedValue(error);
 
-        await expect(server.getMessageHandler()(null!)).rejects.toBe(error);
+        const rejection = await server
+          .getMessageHandler()(null!)
+          .catch(err => err);
+
+        expect(rejection).not.toBe(error);
+        expect(rejection.retriable).toBeUndefined();
+        expect(rejection.type).toBe('REBALANCE_IN_PROGRESS');
+        expect(rejection.message).toBe('rebalancing');
+        expect(rejection.cause).toBe(error);
       });
 
       // kafkajs does not retry these, and leaves the consumer stopped
@@ -690,12 +736,13 @@ describe('ServerKafka', () => {
       };
       publisher(data);
 
-      expect(sendMessageStub).toHaveBeenCalledWith(
+      // The context holds the decoded request, which a pending reply must
+      // not keep in memory
+      expect(sendMessageStub).toHaveBeenCalledExactlyOnceWith(
         data,
         replyTopic,
         replyPartition,
         correlationId,
-        context,
       );
     });
   });
@@ -984,6 +1031,8 @@ describe('ServerKafka', () => {
         ['a schema payload', '\0test.topic.reply'],
         ['too long', 'a'.repeat(250)],
         ['made of illegal characters', 'test topic/reply'],
+        ['a single dot', '.'],
+        ['two dots', '..'],
       ])(
         'should log an error and not run the handler if it is %s',
         async (_, replyTopicHeader) => {
@@ -1478,6 +1527,82 @@ describe('ServerKafka', () => {
       await flushPublishes();
 
       expect(producerSend).not.toHaveBeenCalled();
+      expect(endHook).toHaveBeenCalledOnce();
+    });
+
+    describe('when a retriable exception fails the stream after its first value', () => {
+      const replyErrors = () =>
+        producerSend.mock.calls.map(([{ messages }]) =>
+          messages[0].headers[KafkaHeaders.NEST_ERR]
+            ? JSON.parse(messages[0].headers[KafkaHeaders.NEST_ERR].toString())
+            : undefined,
+        );
+
+      it('should answer what it holds as the default filter does', async () => {
+        bindHandler(
+          async () =>
+            concat(
+              of('first'),
+              throwError(
+                () => new KafkaRetriableException({ code: 'UNAVAILABLE' }),
+              ),
+            ),
+          { isEventHandler: false },
+        );
+
+        await server.handleMessage(payload);
+        await flushPublishes();
+
+        expect(replyErrors()).toEqual([undefined, { code: 'UNAVAILABLE' }]);
+      });
+
+      it('should answer with an unknown error when it holds an error', async () => {
+        const loggerErrorSpy = vi
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => {});
+        const heldError = Object.assign(new Error('unavailable'), {
+          host: 'db.internal',
+        });
+        bindHandler(
+          async () =>
+            concat(
+              of('first'),
+              throwError(() => new KafkaRetriableException(heldError)),
+            ),
+          { isEventHandler: false },
+        );
+
+        await server.handleMessage(payload);
+        await flushPublishes();
+
+        expect(replyErrors()).toEqual([
+          undefined,
+          { status: 'error', message: 'Internal server error' },
+        ]);
+        expect(loggerErrorSpy).toHaveBeenCalledWith(heldError);
+      });
+    });
+
+    it('should answer with an unknown error when the exception filter fails', async () => {
+      const loggerErrorSpy = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => {});
+      const filterError = Object.assign(new Error('filter failed'), {
+        path: '/srv/data/orders',
+      });
+      const endHook = bindHandler(() => Promise.reject(filterError), {
+        isEventHandler: false,
+      });
+
+      await server.handleMessage(payload);
+      await flushPublishes();
+
+      expect(producerSend).toHaveBeenCalledOnce();
+      const [{ messages }] = producerSend.mock.calls[0];
+      expect(
+        JSON.parse(messages[0].headers[KafkaHeaders.NEST_ERR].toString()),
+      ).toEqual({ status: 'error', message: 'Internal server error' });
+      expect(loggerErrorSpy).toHaveBeenCalledWith(filterError);
       expect(endHook).toHaveBeenCalledOnce();
     });
 

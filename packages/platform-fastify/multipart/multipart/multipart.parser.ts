@@ -22,7 +22,7 @@ import {
   multerExceptions,
 } from './multipart.constants.js';
 import { MultipartError } from './multipart.error.js';
-import { transformException } from './multipart.utils.js';
+import { isDefaultedLimit, transformException } from './multipart.utils.js';
 
 /**
  * Where accepted files end up, named after multer's `FileAppender` strategies.
@@ -52,6 +52,8 @@ interface MultipartPart {
   value?: unknown;
   fieldnameTruncated?: boolean;
   valueTruncated?: boolean;
+  /** All the parts parsed up to now, keyed by field name, read or not. */
+  fields?: Record<string, MultipartPart | MultipartPart[]>;
 }
 
 type MultipartRequest = FastifyRequest & {
@@ -251,23 +253,36 @@ function storeFile(
         void findReason();
       };
       stream.once('close', onClose);
-      storage._handleFile(req, file, (err, info) => {
-        calledBack = true;
-        stream.off('close', onClose);
-        if (!aborted && !err) {
-          return resolve(info ?? {});
-        }
-        const stored = Object.assign(
-          file,
-          err ? {} : info,
-        ) as unknown as UploadedMultipartFile;
-        if (!err || stored.path) {
-          removeFiles(storage, req, [stored]).catch(() => undefined);
-        }
-        if (!aborted) {
-          reject(err);
-        }
-      });
+      // What the engine throws, or an async engine rejects with, before it
+      // calls back fails the request as an abort does, rather than going
+      // unhandled.
+      const failed = (error: unknown) =>
+        abort(error || new Error(`Storage engine failed: ${String(error)}`));
+      let result: unknown;
+      try {
+        result = storage._handleFile(req, file, (err, info) => {
+          calledBack = true;
+          stream.off('close', onClose);
+          if (!aborted && !err) {
+            return resolve(info ?? {});
+          }
+          const stored = Object.assign(
+            file,
+            err ? {} : info,
+          ) as unknown as UploadedMultipartFile;
+          if (!err || stored.path) {
+            removeFiles(storage, req, [stored]).catch(() => undefined);
+          }
+          if (!aborted) {
+            reject(err);
+          }
+        });
+      } catch (error) {
+        return failed(error);
+      }
+      if (isThenable(result)) {
+        result.then(undefined, failed);
+      }
     },
   );
 }
@@ -300,8 +315,12 @@ function readingAhead<T>(iterator: AsyncIterator<T>) {
  * not followed by an empty line: the parse loop would then wait after the
  * client is gone, and the files stored so far would never be removed. The
  * connection's `close` is watched, as the request's own is emitted once its
- * body has been read. Returns the promise, which is only awaited while the
- * parse loop waits for a part, and a function that stops watching.
+ * body has been read. The connection may be closed before the watch starts
+ * (e.g. the client left while a guard or an interceptor bound earlier was
+ * awaited): neither it nor its request emits `close` a second time, so the
+ * promise is then rejected right away. Returns the promise, which is only
+ * awaited while the parse loop waits for a part, and a function that stops
+ * watching.
  */
 function rejectWhenDisconnected(raw: IncomingMessage) {
   const socket = raw?.socket;
@@ -316,7 +335,11 @@ function rejectWhenDisconnected(raw: IncomingMessage) {
           busboyExceptions.MULTIPART_UNEXPECTED_END_OF_FORM,
         ),
       );
-    socket.once('close', onClose);
+    if (socket.destroyed) {
+      onClose();
+    } else {
+      socket.once('close', onClose);
+    }
   });
   disconnected.catch(() => undefined);
   return { disconnected, stop: () => socket.off('close', onClose) };
@@ -454,24 +477,6 @@ function resolveLimit(value: number | undefined, defaultValue: number): number {
 }
 
 /**
- * The limits that get their default when given as `NaN`, as platform-express
- * and platform-node do for the first three (`jsonFieldsSize` only exists
- * here). Any other limit given as `NaN` is rejected, as multer does.
- */
-const LIMITS_DEFAULTED_WHEN_NAN = new Set([
-  'parts',
-  'fieldNestingDepth',
-  'fieldArrayIndexLimit',
-  'jsonFieldsSize',
-]);
-
-function isDefaultedLimit(key: string, value: number | undefined) {
-  return (
-    value == null || (LIMITS_DEFAULTED_WHEN_NAN.has(key) && Number.isNaN(value))
-  );
-}
-
-/**
  * `fieldNestingDepth` and `fieldArrayIndexLimit` are multer's own limits
  * (busboy knows neither), so they are checked here, against the decoded name.
  * Unlike multer, they default to `DEFAULT_FIELD_NAME_LIMITS`.
@@ -504,6 +509,8 @@ function checkFieldNameShape(
  */
 interface FieldBudget {
   jsonFieldsSize: number;
+  /** The fields already charged to the budget. */
+  counted: WeakSet<MultipartPart>;
 }
 
 function createFieldBudget(limits: MultipartLimits | undefined): FieldBudget {
@@ -512,6 +519,7 @@ function createFieldBudget(limits: MultipartLimits | undefined): FieldBudget {
       limits?.jsonFieldsSize,
       DEFAULT_JSON_FIELDS_SIZE,
     ),
+    counted: new WeakSet(),
   };
 }
 
@@ -522,12 +530,14 @@ function createFieldBudget(limits: MultipartLimits | undefined): FieldBudget {
  * `fieldSize` bounds, for as long as the request lasts, so the total size of
  * these fields in one request is bounded by `limits.jsonFieldsSize`. The
  * plugin does not expose the text it parsed, so the size is that of the
- * value serialized again.
+ * value serialized again. Each field is charged a single time: either by
+ * `rejectWhenOverBudget()`, or later, when the parse loop reads it.
  */
 function checkJsonFieldSize(part: MultipartPart, budget: FieldBudget) {
-  if (part.mimetype !== 'application/json') {
+  if (part.mimetype !== 'application/json' || budget.counted.has(part)) {
     return;
   }
+  budget.counted.add(part);
   let size: number;
   try {
     size = Buffer.byteLength(JSON.stringify(part.value) ?? '');
@@ -539,6 +549,67 @@ function checkJsonFieldSize(part: MultipartPart, budget: FieldBudget) {
   if (budget.jsonFieldsSize < 0) {
     throw new MultipartError('LIMIT_JSON_FIELDS_SIZE', part.fieldname);
   }
+}
+
+// How many bytes of the body arrive between two looks at the parsed fields
+const JSON_FIELDS_CHECK_INTERVAL = 64 * 1024;
+
+/**
+ * Rejects as soon as the JSON fields parsed so far are larger than
+ * `limits.jsonFieldsSize`. Reading the parts iterator is not what makes the
+ * parser run: while the parse loop is waiting for a file to be filtered or
+ * stored, `@fastify/multipart` keeps parsing the fields behind that file (as
+ * JSON, too) and holds on to them until the loop gets to them. So they are
+ * counted while the body arrives, out of the plugin's record of all the
+ * parts parsed up to now. Every part refers to that record, which is why
+ * watching begins with the first part. How the body is split into chunks is
+ * up to the client, so the record is walked once per
+ * `JSON_FIELDS_CHECK_INTERVAL` bytes, not once per chunk. When the limit is
+ * exceeded, the request is detached from the parser. Returns the promise
+ * (awaited only while the parse loop waits for a part), along with the
+ * functions that start and stop the watching.
+ */
+function rejectWhenOverBudget(raw: IncomingMessage) {
+  let fields: MultipartPart['fields'];
+  let budget: FieldBudget;
+  let reject!: (reason: unknown) => void;
+  const overBudget = new Promise<never>((_resolve, rejectPromise) => {
+    reject = rejectPromise;
+  });
+  overBudget.catch(() => undefined);
+  let received = 0;
+  const onData = (chunk: Buffer) => {
+    received += chunk.length;
+    if (received < JSON_FIELDS_CHECK_INTERVAL) {
+      return;
+    }
+    received = 0;
+    try {
+      for (const part of Object.values(fields!).flat()) {
+        if (part.type === 'field') {
+          checkJsonFieldSize(part, budget);
+        }
+      }
+    } catch (err) {
+      stop();
+      raw.unpipe();
+      reject(err);
+    }
+  };
+  const stop = () => {
+    if (fields) {
+      raw.off('data', onData);
+    }
+  };
+  const watch = (part: MultipartPart, fieldBudget: FieldBudget) => {
+    if (!fields && part.fields && typeof raw?.on === 'function') {
+      fields = part.fields;
+      budget = fieldBudget;
+      // Runs behind the parser's own listener, which has parsed the chunk
+      raw.on('data', onData);
+    }
+  };
+  return { overBudget, watch, stop };
 }
 
 /**
@@ -614,6 +685,7 @@ export async function processMultipart(
   setOnRequest(req, 'body', body);
   const stored: UploadedMultipartFile[] = [];
   const disconnection = rejectWhenDisconnected(req.raw);
+  const parsedAhead = rejectWhenOverBudget(req.raw);
 
   try {
     const limits = resolveLimits(req, options);
@@ -622,14 +694,21 @@ export async function processMultipart(
       .parts(toBusboyConfig(limits, options))
       [Symbol.asyncIterator]();
     const { nextPart: readPart, readAhead } = readingAhead(iterator);
+    // `overBudget` has to be first: parts parsed before the limit was
+    // exceeded are still in the queue, and one of them would win the race
     const nextPart = () =>
-      Promise.race([readPart(), disconnection.disconnected]);
+      Promise.race([
+        parsedAhead.overBudget,
+        readPart(),
+        disconnection.disconnected,
+      ]);
     for (
       let result = await nextPart();
       !result.done;
       result = await nextPart()
     ) {
       const part = result.value;
+      parsedAhead.watch(part, budget);
       if (part.type === 'field') {
         appendTextField(body, part, limits, budget);
         continue;
@@ -670,11 +749,14 @@ export async function processMultipart(
     }
     closeArrayGaps(body);
   } catch (err) {
+    // `req.body` stays on the request, e.g. for an exception filter.
+    closeArrayGaps(body);
     await removeFiles(storage, req, stored);
     await drainRequest(req.raw);
     throw transformException(err);
   } finally {
     disconnection.stop();
+    parsedAhead.stop();
   }
 
   switch (spec.strategy) {
@@ -719,6 +801,8 @@ export async function processStream(
   const body = Object.create(null);
   setOnRequest(req, 'body', body);
   const disconnection = rejectWhenDisconnected(req.raw);
+  const parsedAhead = rejectWhenOverBudget(req.raw);
+  let handedOver = false;
 
   try {
     const limits = resolveLimits(req, options);
@@ -727,13 +811,18 @@ export async function processStream(
       .parts(toBusboyConfig(limits, options))
       [Symbol.asyncIterator]();
     const nextPart = () =>
-      Promise.race([iterator.next(), disconnection.disconnected]);
+      Promise.race([
+        parsedAhead.overBudget,
+        iterator.next(),
+        disconnection.disconnected,
+      ]);
     for (
       let result = await nextPart();
       !result.done;
       result = await nextPart()
     ) {
       const part = result.value;
+      parsedAhead.watch(part, budget);
       if (part.type === 'field') {
         appendTextField(body, part, limits, budget);
         continue;
@@ -769,6 +858,10 @@ export async function processStream(
       // the request is over: the request is detached from the parser once
       // the file ends, and the rest of the body is discarded later on.
       stream.once('end', () => req.raw.unpipe());
+      // The handler reads the file when it sees fit: as long as it has not,
+      // the fields parsed behind it are charged to `limits.jsonFieldsSize`.
+      stream.once('close', parsedAhead.stop);
+      handedOver = true;
       const file: MultipartFileStream = { ...incoming, stream };
       setOnRequest(req, 'file', file);
       closeArrayGaps(body);
@@ -777,10 +870,14 @@ export async function processStream(
     }
     closeArrayGaps(body);
   } catch (err) {
+    closeArrayGaps(body);
     await drainRequest(req.raw);
     throw transformException(err);
   } finally {
     disconnection.stop();
+    if (!handedOver) {
+      parsedAhead.stop();
+    }
   }
   return undefined;
 }

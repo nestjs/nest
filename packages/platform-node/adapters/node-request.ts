@@ -17,6 +17,7 @@ import { isAbsolute } from 'path';
 import send from 'send';
 import { Readable } from 'stream';
 import typeIs from 'type-is';
+import { types } from 'util';
 import { getRoutingPath } from '../router/utils.js';
 import { getHostname } from './utils/hostname.util.js';
 import { onResponseClose } from './utils/on-response-close.util.js';
@@ -460,12 +461,18 @@ export class NodeResponse<
 
   /**
    * Sends a response: objects, numbers and booleans as JSON, buffers, typed
-   * arrays and `DataView`s as binary, a `Readable` stream piped as binary,
-   * anything else as text. Unlike Express, strings default to `text/plain` (as
-   * with the values route handlers return) and streams are not sent as JSON;
+   * arrays, `DataView`s and `ArrayBuffer`s as binary, a `Readable` stream
+   * piped as binary, anything else as text. Unlike Express, strings default
+   * to `text/plain` (as with the values route handlers return) and streams
+   * are not sent as JSON;
    * set the `Content-Type` first to send HTML.
    */
   send(body?: unknown): this {
+    if (body instanceof Readable) {
+      // Before any way out below, whether it leaves the stream unread or
+      // throws (the response was sent already)
+      holdStream(this, body);
+    }
     if (endWithoutBody(this)) {
       // Never read then, a stream would stay open
       if (body instanceof Readable) {
@@ -478,7 +485,7 @@ export class NodeResponse<
     } else if (typeof body === 'string') {
       setTextContentType(this, 'text/plain; charset=utf-8');
       endWithBody(this, body);
-    } else if (ArrayBuffer.isView(body)) {
+    } else if (isBinaryBody(body)) {
       if (!this.hasHeader('Content-Type')) {
         this.setHeader('Content-Type', 'application/octet-stream');
       }
@@ -618,10 +625,18 @@ export class NodeResponse<
   redirect(url: string): void;
   redirect(statusCode: number, url: string): void;
   redirect(statusCodeOrUrl: number | string, url?: string): void {
-    const statusCode =
-      typeof statusCodeOrUrl === 'number' ? statusCodeOrUrl : 302;
+    // The overload is told by the number of arguments, as in Express: a
+    // status code that is not a number (from a config value, for example)
+    // must not be taken as the URL
+    const hasStatusCode = url !== undefined;
+    if (hasStatusCode && !Number.isInteger(statusCodeOrUrl)) {
+      throw new TypeError(
+        `Invalid status code: ${JSON.stringify(statusCodeOrUrl)}. Status code must be an integer.`,
+      );
+    }
+    const statusCode = hasStatusCode ? (statusCodeOrUrl as number) : 302;
     const location = encodeUrl(
-      typeof statusCodeOrUrl === 'number' ? url! : statusCodeOrUrl,
+      hasStatusCode ? url : (statusCodeOrUrl as string),
     );
     const message = STATUS_CODES[statusCode] ?? String(statusCode);
     let body = '';
@@ -720,6 +735,26 @@ function transferFile(
 }
 
 /**
+ * Listens to a stream handed to `send()` and destroys it once the response is
+ * over, whether it ends up piped or not. A stream left unread can still fail
+ * (`fs.createReadStream()` reports a file it could not open even once
+ * destroyed), and a stream that has just failed emits its 'error' on a later
+ * tick.
+ */
+function holdStream(res: ServerResponse, stream: Readable) {
+  stream.on('error', noop);
+  // pipe() leaves the source open when the client disconnects early, or
+  // while the response waits behind others pipelined on the connection
+  onResponseClose(res, () => {
+    if (!stream.readableEnded) {
+      stream.destroy();
+    }
+  });
+}
+
+function noop() {}
+
+/**
  * Pipes a stream into the response, as Fastify's `reply.send()` does. As JSON,
  * it would send the fields of the stream (e.g. the path of a file stream) and
  * leave the stream open.
@@ -744,13 +779,6 @@ function sendStream(res: ServerResponse, stream: Readable) {
       res.removeHeader('Content-Length');
     }
     respondWithError(res, err);
-  });
-  // pipe() leaves the source open when the client disconnects early, or
-  // while the response waits behind others pipelined on the connection
-  onResponseClose(res, () => {
-    if (!stream.readableEnded) {
-      stream.destroy();
-    }
   });
   // Node discards the body of a HEAD response without applying backpressure,
   // so piping would read the whole source. The response ends once the source
@@ -864,13 +892,26 @@ function escapeHtml(text: string) {
 }
 
 /**
- * The bytes of a `Buffer`, a typed array or a `DataView`, which are sent as
- * binary (as Fastify does) rather than serialized to JSON.
+ * Whether a body is binary data: a `Buffer`, a typed array, a `DataView` or
+ * a bare `ArrayBuffer`. The last is not a view, so it would otherwise be
+ * serialized to JSON as `{}` and its bytes lost.
  */
-export function toBytes(view: ArrayBufferView): Uint8Array {
-  return view instanceof Uint8Array
-    ? view
-    : new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+export function isBinaryBody(
+  body: unknown,
+): body is ArrayBufferView | ArrayBufferLike {
+  return ArrayBuffer.isView(body) || types.isAnyArrayBuffer(body);
+}
+
+/**
+ * The bytes of a binary body (see {@link isBinaryBody}), which are sent as
+ * they are (as Fastify does for views) rather than serialized to JSON.
+ */
+export function toBytes(body: ArrayBufferView | ArrayBufferLike): Uint8Array {
+  return ArrayBuffer.isView(body)
+    ? body instanceof Uint8Array
+      ? body
+      : new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+    : new Uint8Array(body);
 }
 
 // With an explicit "Content-Length", which Node.js leaves out in answer to

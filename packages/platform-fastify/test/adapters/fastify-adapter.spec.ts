@@ -1222,6 +1222,20 @@ describe('FastifyAdapter', () => {
     });
   });
 
+  describe('hasRouteConstraints', () => {
+    it('should tell whether a handler carries route constraints', () => {
+      const constrained = () => {};
+      Reflect.defineMetadata(
+        FASTIFY_ROUTE_CONSTRAINTS_METADATA,
+        { host: 'admin.example.com' },
+        constrained,
+      );
+
+      expect(fastifyAdapter.hasRouteConstraints(constrained)).toBe(true);
+      expect(fastifyAdapter.hasRouteConstraints(() => {})).toBe(false);
+    });
+  });
+
   describe('getRouteMatchingOptions', () => {
     it.each([
       {
@@ -1455,6 +1469,89 @@ describe('FastifyAdapter', () => {
           await adapter.close();
         },
       );
+    });
+
+    describe('with a path that starts with an optional group', () => {
+      it.each([
+        ['{/:locale}/account', '/account'],
+        ['{/:locale}/account', '/en/account'],
+        ['{/en}/account', '/account'],
+        ['{/en}/account', '/en/account'],
+        ['{/*path}', '/'],
+        ['{/*path}', '/account'],
+      ])('should run the middleware of "%s" for "%s"', async (path, url) => {
+        const adapter = new FastifyAdapter();
+        const middleware = vi.fn((_req, _res, next: Function) => next());
+        const register = await adapter.createMiddlewareFactory(
+          RequestMethod.GET,
+        );
+        register(path, middleware);
+        adapter.get('/', () => 'route');
+        adapter.get('/account', () => 'route');
+        adapter.get('/:locale/account', () => 'route');
+
+        const res = await adapter.inject({ method: 'GET', url });
+
+        expect(res.body).toBe('route');
+        expect(middleware).toHaveBeenCalledOnce();
+        await adapter.close();
+      });
+    });
+
+    // The router ends the first parameter at the last "-for-" of the
+    // segment as written, so the second one may hold "-FOR-"
+    describe('with text between two parameters of a segment', () => {
+      it.each([
+        [{}, '/invoices/17-for-acme'],
+        [{}, '/invoices/17-for-x-FOR-'],
+        [{}, '/invoices/17-for-x-FOR-y'],
+        [{}, '/invoices/1-for-2-for-3'],
+        [
+          { routerOptions: { caseSensitive: false } },
+          '/invoices/1-for-2-for-3',
+        ],
+        [{ routerOptions: { caseSensitive: false } }, '/INVOICES/17-for-acme'],
+      ])(
+        'should run the middleware (options: %j) for "%s"',
+        async (options, url) => {
+          const adapter = new FastifyAdapter(options);
+          const middleware = vi.fn((_req, _res, next: Function) => next());
+          const register = await adapter.createMiddlewareFactory(
+            RequestMethod.GET,
+          );
+          register('/invoices/:id-for-:customer', middleware);
+          adapter.get('/invoices/:id-for-:customer', () => 'route');
+
+          const res = await adapter.inject({ method: 'GET', url });
+
+          expect(res.body).toBe('route');
+          expect(middleware).toHaveBeenCalledOnce();
+          await adapter.close();
+        },
+      );
+    });
+
+    describe('with text between two parameters on a case-insensitive router', () => {
+      it('should not serve the route for a value its middleware does not match', async () => {
+        const adapter = new FastifyAdapter({
+          routerOptions: { caseSensitive: false },
+        });
+        const middleware = vi.fn((_req, _res, next: Function) => next());
+        const register = await adapter.createMiddlewareFactory(
+          RequestMethod.GET,
+        );
+        register('/invoices/:id-for-:customer', middleware);
+        adapter.get('/invoices/:id-for-:customer', () => 'route');
+
+        const res = await adapter.inject({
+          method: 'GET',
+          url: '/invoices/17-for-x-FOR-',
+        });
+
+        expect(res.statusCode).toBe(404);
+        expect(middleware).not.toHaveBeenCalled();
+        await adapter.close();
+      });
     });
 
     describe('on a case-insensitive router', () => {
@@ -2328,6 +2425,55 @@ describe('FastifyAdapter', () => {
       expect(res.statusCode).toBe(200);
     });
 
+    it.each([
+      [
+        'header',
+        { type: VersioningType.HEADER, header: 'X-API-Version' },
+        { 'x-api-version': '2' },
+      ],
+      [
+        'media type',
+        { type: VersioningType.MEDIA_TYPE, key: 'v=' },
+        { accept: 'application/json;v=2' },
+      ],
+      [
+        'custom',
+        {
+          type: VersioningType.CUSTOM,
+          extractor: (request: any) => request.headers['x-api-version'],
+        },
+        { 'x-api-version': '2' },
+      ],
+    ] as const)(
+      'should serve a versioned route on a Fastify instance passed to the adapter (%s versioning)',
+      async (_type, versioningOptions, headers) => {
+        const adapter = new FastifyAdapter(fastify());
+        try {
+          const handler = (_req: FastifyRequest, reply: FastifyReply) =>
+            adapter.reply(reply, 'v2', 200);
+          adapter.get(
+            '/cats',
+            adapter.applyVersionFilter(
+              handler,
+              '2',
+              versioningOptions as VersioningOptions,
+            ),
+          );
+          await adapter.getInstance().ready();
+
+          const res = await adapter.inject({
+            method: 'GET',
+            url: '/cats',
+            headers,
+          });
+          expect(res.statusCode).toBe(200);
+          expect(res.payload).toBe('v2');
+        } finally {
+          await adapter.close();
+        }
+      },
+    );
+
     describe('when the extractor of custom versioning throws', () => {
       const handler = vi.fn(() => 'found');
       const middleware = vi.fn((_req, _res, next: Function) => next());
@@ -2627,6 +2773,103 @@ describe('FastifyAdapter', () => {
       const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
       expect(res.statusCode).toBe(200);
       expect(res.body).toBe('ok');
+    });
+  });
+
+  describe('kept-alive connections while shutting down', () => {
+    afterEach(async () => {
+      await fastifyAdapter.close();
+    });
+
+    const listen = async () => {
+      await fastifyAdapter.getInstance().listen({ port: 0, host: '127.0.0.1' });
+      return (fastifyAdapter.getHttpServer().address() as AddressInfo).port;
+    };
+    const request = (port: number, agent: http.Agent) =>
+      new Promise<{ response: http.IncomingMessage; body: string }>(
+        (resolve, reject) => {
+          http
+            .get({ host: '127.0.0.1', port, path: '/', agent }, response => {
+              let body = '';
+              response.setEncoding('utf8');
+              response.on('data', chunk => (body += chunk));
+              response.on('end', () => resolve({ response, body }));
+            })
+            .on('error', reject);
+        },
+      );
+
+    it('should close the connection of a reply sent once shutting down', async () => {
+      fastifyAdapter.initHttpServer({});
+      fastifyAdapter.get('/', () => 'ok');
+      const port = await listen();
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+      try {
+        const before = await request(port, agent);
+        fastifyAdapter.beforeClose();
+        const during = await request(port, agent);
+
+        expect(before.response.headers.connection).toBe('keep-alive');
+        expect(during.response.statusCode).toBe(200);
+        expect(during.body).toBe('ok');
+        expect(during.response.headers.connection).toBe('close');
+      } finally {
+        agent.destroy();
+      }
+    });
+
+    it('should close the connection of a raw response replied to once shutting down', async () => {
+      fastifyAdapter.initHttpServer({});
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+        // Nest middleware and the exception filters of its errors get the
+        // raw response instead of the reply.
+        fastifyAdapter.reply(reply.raw, 'ok');
+      });
+      const port = await listen();
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+      try {
+        const before = await request(port, agent);
+        fastifyAdapter.beforeClose();
+        const during = await request(port, agent);
+
+        expect(before.response.headers.connection).toBe('keep-alive');
+        expect(during.response.statusCode).toBe(200);
+        expect(during.body).toBe('ok');
+        expect(during.response.headers.connection).toBe('close');
+      } finally {
+        agent.destroy();
+      }
+    });
+
+    it('should close once the requests in flight are answered, without waiting for their connections to time out', async () => {
+      fastifyAdapter.initHttpServer({});
+      // In an object: a reply is a thenable that settles once its response
+      // has finished
+      let pending!: (handle: { reply: FastifyReply }) => void;
+      const received = new Promise<{ reply: FastifyReply }>(
+        resolve => (pending = resolve),
+      );
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) =>
+        pending({ reply }),
+      );
+      const port = await listen();
+      // Far longer than the test may take
+      fastifyAdapter.getHttpServer().keepAliveTimeout = 60_000;
+      const agent = new http.Agent({ keepAlive: true });
+
+      try {
+        const response = request(port, agent);
+        const { reply } = await received;
+        const closing = fastifyAdapter.close();
+        reply.send('done');
+
+        expect((await response).response.headers.connection).toBe('close');
+        await closing;
+      } finally {
+        agent.destroy();
+      }
     });
   });
 
@@ -3053,6 +3296,38 @@ describe('FastifyAdapter', () => {
       },
     );
 
+    it('should listen on the default host for an empty host', () => {
+      const listen = spyOnListen();
+
+      fastifyAdapter.listen(3000, '');
+
+      expect(listen).toHaveBeenCalledOnce();
+      expect(listen.mock.calls[0][0]).toEqual({ port: 3000 });
+      expect(listen.mock.calls[0][0]).not.toHaveProperty('host', '');
+    });
+
+    it('should listen on the default host for an empty host option', () => {
+      const listen = spyOnListen();
+      const callback = vi.fn();
+
+      fastifyAdapter.listen({ port: 3000, host: '' }, callback);
+
+      expect(listen).toHaveBeenCalledOnce();
+      expect(listen.mock.calls[0][0]).not.toHaveProperty('host', '');
+      expect(listen.mock.calls[0][1]).toBe(callback);
+    });
+
+    it('should listen on the host it is given', () => {
+      const listen = spyOnListen();
+
+      fastifyAdapter.listen(3000, '0.0.0.0');
+
+      expect(listen).toHaveBeenCalledWith(
+        { port: 3000, host: '0.0.0.0' },
+        undefined,
+      );
+    });
+
     it('should listen on a string that is not a number as a path', () => {
       const listen = spyOnListen();
 
@@ -3187,6 +3462,123 @@ describe('FastifyAdapter', () => {
       fastifyAdapter.setViewEngine({ engine: { handlebars: {} } });
 
       expect(register).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('enableCors', () => {
+    const serve = async (options: any) => {
+      fastifyAdapter.initHttpServer();
+      fastifyAdapter.enableCors(options);
+      fastifyAdapter.get('/', (_req, res) => {
+        res.send({ ok: true });
+      });
+      const instance = fastifyAdapter.getInstance();
+      await instance.ready();
+      return instance.inject({
+        method: 'GET',
+        url: '/',
+        headers: { origin: 'https://example.com' },
+      });
+    };
+
+    afterEach(async () => {
+      await fastifyAdapter.close();
+    });
+
+    it(
+      'should apply the options an async delegator calls back with',
+      async () => {
+        const response = await serve({
+          delegator: async (_req: any, callback: any) => {
+            callback(null, { origin: 'https://example.com' });
+          },
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(response.headers['access-control-allow-origin']).toBe(
+          'https://example.com',
+        );
+      },
+    );
+
+    it('should apply the options a promise delegator resolves with', async () => {
+      const res = await serve({
+        delegator: async _req => ({ origin: 'https://shop.example' }),
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['access-control-allow-origin']).toBe(
+        'https://shop.example',
+      );
+    });
+
+    it('should fail the request when a promise delegator rejects', async () => {
+      const res = await serve({
+        delegator: async _req => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+
+      expect(res.statusCode).toBe(500);
+      expect(res.body).toContain('Tenant lookup failed');
+    });
+
+    it('should fail the request when an async delegator rejects', async () => {
+      const response = await serve({
+        delegator: async (_req: any, _callback: any) => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+
+      expect(response.statusCode).toBe(500);
+      expect(response.body).toContain('Tenant lookup failed');
+    });
+
+    it(
+      'should fail the request when an async delegator passed as options rejects',
+      async () => {
+        const response = await serve(
+          async (_req: any, _callback: any) => {
+            throw new Error('Tenant lookup failed');
+          },
+        );
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body).toContain('Tenant lookup failed');
+      },
+    );
+
+    it(
+      'should fail the request when an async delegator rejects on a later hook',
+      async () => {
+        const response = await serve({
+          hook: 'preHandler',
+          delegator: async (_req: any, _callback: any) => {
+            throw new Error('Tenant lookup failed');
+          },
+        });
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body).toContain('Tenant lookup failed');
+      },
+    );
+
+    it('should log a rejection after the delegator called back', async () => {
+      const errorSpy = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      const response = await serve({
+        delegator: async (_req: any, callback: any) => {
+          callback(null, { origin: 'https://example.com' });
+          throw new Error('Tenant lookup failed');
+        },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(response.statusCode).toBe(200);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'Tenant lookup failed' }),
+      );
     });
   });
 });

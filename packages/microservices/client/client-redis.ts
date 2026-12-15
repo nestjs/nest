@@ -1,4 +1,9 @@
-import { REDIS_DEFAULT_HOST, REDIS_DEFAULT_PORT } from '../constants.js';
+import {
+  REDIS_DEFAULT_HOST,
+  REDIS_DEFAULT_MAX_MESSAGE_SIZE,
+  REDIS_DEFAULT_PORT,
+} from '../constants.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import {
   RedisEvents,
   RedisEventsMap,
@@ -21,9 +26,6 @@ import { isNumber, isString, loadPackage } from '@nestjs/common/internal';
 // type Redis = import('ioredis').Redis;
 type Redis = any;
 
-type RedisOutputOptions = {
-  returnBuffers?: boolean;
-};
 /**
  * @publicApi
  */
@@ -34,6 +36,7 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
   protected readonly pendingSubscriptions = new Set<string>();
   protected pubClient: Redis;
   protected subClient: Redis;
+  protected readonly maxMessageSize: number;
   protected connectionPromise: Promise<any> | null = null;
   protected isManuallyClosed = false;
   protected wasInitialConnectionSuccessful = false;
@@ -43,11 +46,15 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     callback: RedisEvents[keyof RedisEvents];
   }> = [];
 
-  constructor(
-    protected readonly options: Required<RedisOptions>['options'] &
-      RedisOutputOptions,
-  ) {
+  constructor(protected readonly options: Required<RedisOptions>['options']) {
     super();
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? REDIS_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -342,6 +349,14 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     buffer: string,
   ) => Promise<void> {
     return async (channel: string, buffer: string) => {
+      if (buffer.length > this.maxMessageSize) {
+        // Decoding it could exhaust the heap, which ends the process. The id
+        // is inside the reply, so the request fails when it times out.
+        this.logger.error(
+          `Dropped a response: ${new MaxPacketLengthExceededException(buffer.length).message}`,
+        );
+        return;
+      }
       let packet: any;
       try {
         packet = JSON.parse(buffer);
@@ -438,17 +453,19 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
             JSON.stringify(serializedPacket),
             err => {
               if (err && isCounted) {
-                undoBookkeeping();
+                cleanup();
                 callback({ err });
               }
             },
           );
         } catch (err) {
           // The broker can acknowledge the subscription later, so this runs
-          // outside the outer catch and has to undo its own work. Only the
-          // bookkeeping though, as in #17822: the next request on this
-          // pattern subscribes again.
-          undoBookkeeping();
+          // outside the outer catch and has to undo its own work. As in
+          // ClientMqtt, the subscription is part of that work, as long as no
+          // other request still counts on it: a pattern may be made of
+          // request data, in which case nothing would ever use the channel
+          // again.
+          cleanup();
           callback({ err });
         }
       };

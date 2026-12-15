@@ -88,6 +88,18 @@ function isNunjucksModule(module: any): boolean {
   );
 }
 
+/**
+ * Whether the engine module is ejs: its `__express()` is its `renderFile()`,
+ * and it exposes `resolveInclude()`.
+ */
+function isEjsModule(module: any): boolean {
+  return (
+    typeof module?.renderFile === 'function' &&
+    module.renderFile === module.__express &&
+    typeof module.resolveInclude === 'function'
+  );
+}
+
 function promisify(
   fn: (callback: (err: unknown, html?: string) => void) => unknown,
 ): Promise<string> {
@@ -203,6 +215,24 @@ export class ViewRenderer {
     if (typeof module === 'function') {
       return data =>
         promisify(callback => module(file, withOptions(data), callback));
+    }
+    // Called the way Express calls it, ejs also takes options ("delimiter",
+    // "strict", ...) from the top level of the data, and in production keeps
+    // the view compiled with the options of its first render. Given them as a
+    // separate argument, it reads none from the data; the templates see the
+    // same variables.
+    if (isEjsModule(module)) {
+      return data => {
+        const locals = withOptions(data);
+        const options = {
+          views: locals.settings.views,
+          ...this.engineOptions,
+          cache: this.production,
+        };
+        return promisify(callback =>
+          module.renderFile(file, locals, options, callback),
+        );
+      };
     }
     if (typeof module.__express === 'function') {
       return data =>

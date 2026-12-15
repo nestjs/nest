@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import {
   type RouteInfo,
+  type RouteMatchingOptions,
   addLeadingSlash,
   isFunction,
   isNil,
@@ -19,6 +20,7 @@ import { pathToRegexp } from 'path-to-regexp';
 import type { RouteInfoPathExtractor } from '../middleware/route-info-path-extractor.js';
 import {
   createRequestedVersionMatcher,
+  isLengthenedByRouter,
   stripEndSlashes,
 } from '../middleware/utils.js';
 import type { ExcludeRouteMetadata } from '../router/interfaces/exclude-route-metadata.interface.js';
@@ -216,7 +218,9 @@ const DENIED_MESSAGES: Record<CrossOriginDeniedReason, string> = {
  * (path delimiters for some routers), backslashes, empty segments, dot
  * segments, percent-encoded `.`, `/` and `\`, and line terminators (which a
  * parameter next to text in its segment does not match on find-my-way).
- * Such requests are checked like any other (fails closed).
+ * Such requests are checked like any other (fails closed), as are the ones
+ * whose path the router lower-cases into a longer one (see
+ * `isLengthenedByRouter()`).
  */
 const NON_CANONICAL_PATH =
   /[#;\\\n\r\u2028\u2029]|\/\/|%2e|%2f|%5c|%0[ad]|%e2%80%a[89]|\/\.\.?(?:\/|$)/i;
@@ -233,6 +237,7 @@ export class CrossOriginProtection<TRequest = any> {
   private readonly excludedRoutes: RouteInfo[] = [];
   private readonly excludePredicate?: (request: TRequest) => boolean;
   private resolvedExclusions: ExcludeRouteMetadata[] = [];
+  private routeMatchingOptions: Partial<RouteMatchingOptions> = {};
   private ignoreTrailingSlash = false;
   private versioningOptions?: VersioningOptions;
   private hasWarnedOfExcludeResult = false;
@@ -294,8 +299,9 @@ export class CrossOriginProtection<TRequest = any> {
    * excluded too, at the paths the router serves them at.
    */
   public resolveExclusions(pathExtractor: RouteInfoPathExtractor): void {
-    const { ignoreTrailingSlash, maxParamLength } =
+    const routeMatchingOptions: Partial<RouteMatchingOptions> =
       this.httpAdapter.getRouteMatchingOptions?.() ?? {};
+    const { ignoreTrailingSlash, maxParamLength } = routeMatchingOptions;
     this.resolvedExclusions = this.excludedRoutes.flatMap(route =>
       pathExtractor
         .extractExclusionsFrom(route, { caseSensitive: true })
@@ -312,6 +318,7 @@ export class CrossOriginProtection<TRequest = any> {
           return exclusion;
         }),
     );
+    this.routeMatchingOptions = routeMatchingOptions;
     this.ignoreTrailingSlash = !!ignoreTrailingSlash;
     this.versioningOptions = pathExtractor.getVersioningOptions();
   }
@@ -376,7 +383,11 @@ export class CrossOriginProtection<TRequest = any> {
     const url = this.httpAdapter.getRequestUrl!(request) ?? '';
     const queryIndex = url.indexOf('?');
     const pathname = queryIndex >= 0 ? url.slice(0, queryIndex) : url;
-    if (!pathname.startsWith('/') || NON_CANONICAL_PATH.test(pathname)) {
+    if (
+      !pathname.startsWith('/') ||
+      NON_CANONICAL_PATH.test(pathname) ||
+      isLengthenedByRouter(pathname, this.routeMatchingOptions)
+    ) {
       return false;
     }
     const method = this.httpAdapter.getRequestMethod!(request);

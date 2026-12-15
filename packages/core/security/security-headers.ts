@@ -161,6 +161,12 @@ export function serializeContentSecurityPolicy(
       fail(`Content-Security-Policy directive "${name}" is set twice.`);
     }
     seen.add(name);
+    // As for the other options, undefined is "not given": only null and
+    // false remove a directive, so a value missing from the configuration
+    // keeps the default
+    if (rawValue === undefined) {
+      continue;
+    }
 
     const values = normalizeDirectiveValue(name, rawValue);
     if (values === null) {
@@ -202,9 +208,9 @@ function normalizeDirectiveName(rawName: string): string {
 
 function normalizeDirectiveValue(
   name: string,
-  value: ContentSecurityPolicyDirectiveValue | undefined,
+  value: ContentSecurityPolicyDirectiveValue,
 ): readonly string[] | null {
-  if (value === null || value === false || value === undefined) {
+  if (value === null || value === false) {
     return null;
   }
   if (value === true) {

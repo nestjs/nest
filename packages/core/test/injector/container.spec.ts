@@ -1,5 +1,10 @@
 import { Module } from '../../../common/decorators/modules/module.decorator.js';
-import { Controller, Global, Injectable } from '../../../common/index.js';
+import {
+  Controller,
+  forwardRef,
+  Global,
+  Injectable,
+} from '../../../common/index.js';
 import { DiscoverableMetaHostCollection } from '../../discovery/discoverable-meta-host-collection.js';
 import { CircularDependencyException } from '../../errors/exceptions/circular-dependency.exception.js';
 import { UnknownModuleException } from '../../errors/exceptions/unknown-module.exception.js';
@@ -343,6 +348,22 @@ describe('NestContainer', () => {
         const addModuleSpy = vi.spyOn(container, 'addModule');
         await container.addDynamicModules([Test] as any, []);
         expect(addModuleSpy).toHaveBeenCalled();
+      });
+
+      it('should add a forward reference in its place among the modules', async () => {
+        @Module({})
+        class FirstModule {}
+
+        @Module({})
+        class SecondModule {}
+
+        await container.addDynamicModules(
+          [forwardRef(() => FirstModule), SecondModule],
+          [],
+        );
+        expect(
+          [...container.getModules().values()].map(({ metatype }) => metatype),
+        ).toEqual([FirstModule, SecondModule]);
       });
     });
   });

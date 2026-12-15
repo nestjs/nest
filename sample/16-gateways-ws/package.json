@@ -29,7 +29,7 @@
     "rimraf": "6.1.4",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2",
-    "ws": "8.21.0"
+    "ws": "8.23.0"
   },
   "devDependencies": {
     "@nestjs/cli": "12.0.15",

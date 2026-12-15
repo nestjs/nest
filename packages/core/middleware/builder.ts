@@ -172,6 +172,11 @@ export class MiddlewareBuilder implements MiddlewareConsumer {
      * The paths are compared as the router serves them, without a trailing
      * slash: the root route of a controller is mounted on "/cats/" and served
      * at "/cats", which "/:id/{*path}" matches only with the slash.
+     *
+     * The parameterized or wildcard route is compiled without the optional
+     * trailing slash as well. With it, a path that can be empty ("{/:lang}")
+     * would match "/", yet it is not mounted on "//", where the router serves
+     * the "/" route too, nor, with strict routing, on "/" itself.
      */
     private removeOverlappedRoutes(routes: RouteInfo[]) {
       const routesWithRegex = routes
@@ -216,7 +221,7 @@ export class MiddlewareBuilder implements MiddlewareConsumer {
               LegacyRouteConverter.tryConvert(toServedPath(path), {
                 logs: false,
               }),
-              { sensitive: true },
+              { sensitive: true, trailing: false },
             ).regexp,
         );
       } catch {

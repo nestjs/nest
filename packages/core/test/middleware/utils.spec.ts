@@ -8,6 +8,7 @@ import {
 import { EXCEPTION_FILTERS_METADATA } from '@nestjs/common/constants.js';
 import { addLeadingSlash } from '@nestjs/common/utils/shared.utils.js';
 import { pathToRegexp } from 'path-to-regexp';
+import { InvalidMiddlewareConfigurationException } from '../../errors/exceptions/invalid-middleware-configuration.exception.js';
 import {
   assignToken,
   filterMiddleware,
@@ -159,6 +160,29 @@ describe('middleware utils', () => {
     });
     it('should return filtered middleware', () => {
       expect(filterMiddleware(middleware, [], noopAdapter)).toHaveLength(2);
+    });
+    it('should leave out falsy entries', () => {
+      const isDev = false;
+      middleware = [isDev && Test, fnMiddleware, 0, ''];
+      expect(filterMiddleware(middleware, [], noopAdapter)).toHaveLength(1);
+    });
+    it('should throw when an entry is neither a class nor a function', () => {
+      const invalidMiddleware: [any, string][] = [
+        [new Test(), 'an instance of Test'],
+        [{ default: fnMiddleware }, 'an object'],
+        [{ use: fnMiddleware }, 'an object'],
+        [Promise.resolve(Test), 'a promise'],
+        [[fnMiddleware], 'an array'],
+        ['Test', 'Test'],
+      ];
+      for (const [item, description] of invalidMiddleware) {
+        const filter = () =>
+          filterMiddleware([fnMiddleware, item], [], noopAdapter);
+        expect(filter).toThrow(InvalidMiddlewareConfigurationException);
+        expect(filter).toThrow(
+          `apply() got ${description}, which is not a middleware class or function.`,
+        );
+      }
     });
     const expectSkippedOnlyForExactMatches = (adapter: NoopHttpAdapter) => {
       vi.spyOn(adapter, 'getRequestMethod').mockReturnValue('GET');
@@ -339,6 +363,20 @@ describe('middleware utils', () => {
         );
       });
     });
+    describe('when route is excluded (legacy mid-path syntax (.*))', () => {
+      it('should return true', () => {
+        const excludedRoutes = mapToExcludeRoute([
+          {
+            path: '/cats/(.*)/avatar',
+            method: RequestMethod.GET,
+          },
+        ]);
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue('/cats/3/avatar');
+        expect(isMiddlewareRouteExcluded({}, excludedRoutes, adapter)).toBe(
+          true,
+        );
+      });
+    });
     describe('when route is not excluded', () => {
       it('should return false', () => {
         expect(isMiddlewareRouteExcluded({}, [], adapter)).toBe(false);
@@ -368,6 +406,9 @@ describe('middleware utils', () => {
         '/cats/3%E2%80%A8/avatar',
         '/cats/3%e2%80%a9/avatar',
         '/cats/3\u2028/avatar',
+        '/cats//3/avatar',
+        '//prefix/admin',
+        '/prefix//admin',
       ])('should return false for %j', url => {
         vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
         expect(isMiddlewareRouteExcluded({}, excludedRoutes, adapter)).toBe(
@@ -490,6 +531,41 @@ describe('middleware utils', () => {
         );
       });
     });
+    describe('when a case-insensitive router lower-cases the path into a longer one', () => {
+      const lowerCasing = {
+        caseSensitive: false,
+        ignoreTrailingSlash: false,
+        caseSensitiveParamSuffix: true,
+      };
+      const isExcluded = (url: string, options = lowerCasing) => {
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
+        return isMiddlewareRouteExcluded(
+          {},
+          mapToExcludeRoute(['files/:id/thumbnail/:size'], options),
+          adapter,
+          options,
+        );
+      };
+
+      it('should not exclude a path with U+0130, which the router may serve with another route', () => {
+        expect(isExcluded('/files/7/thumbnail/64')).toBe(true);
+        expect(isExcluded('/files/%C4%B0/thumbnail/64')).toBe(false);
+        expect(isExcluded('/files/%c4%b0/thumbnail/64')).toBe(false);
+        expect(isExcluded('/files/a%C4%B0b/thumbnail/64')).toBe(false);
+        expect(isExcluded('/files/\u0130/thumbnail/64')).toBe(false);
+        expect(isExcluded('/files/7/thumbnail/64?name=%C4%B0')).toBe(true);
+      });
+
+      it('should exclude it when the router reads the whole path as written', () => {
+        const url = '/files/%C4%B0/thumbnail/64';
+        expect(isExcluded(url, { ...lowerCasing, caseSensitive: true })).toBe(
+          true,
+        );
+        expect(
+          isExcluded(url, { ...lowerCasing, caseSensitiveParamSuffix: false }),
+        ).toBe(true);
+      });
+    });
     describe('when the router serves "/x/" with the first route that matches it', () => {
       const matchingOptions = {
         caseSensitive: true,
@@ -536,6 +612,24 @@ describe('middleware utils', () => {
             '/accounts/42/',
           ),
         ).toBe(false);
+      });
+
+      it('should not exclude "/x/" with a percent-encoded character when the route of "/x" does not match it exactly', () => {
+        const filesRoutes = [
+          { path: '/files/private/{*path}', method: RequestMethod.GET },
+          { path: '/files/:name', method: RequestMethod.GET },
+        ];
+        // The node adapter decodes the path before it looks for a route,
+        // and serves it with "files/private/{*path}"
+        expect(
+          isExcluded(['files/:name'], filesRoutes, '/files/%70rivate/'),
+        ).toBe(false);
+        expect(
+          isExcluded(['files/:name'], filesRoutes, '/files/%70rivate'),
+        ).toBe(true);
+        expect(isExcluded(['files/:name'], filesRoutes, '/files/public/')).toBe(
+          true,
+        );
       });
 
       it('should still exclude "/x" and the paths only the excluded route serves', () => {

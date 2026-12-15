@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { EMPTY, from, lastValueFrom, of, Subject, toArray } from 'rxjs';
 import { setFlagsFromString } from 'v8';
 import { runInNewContext } from 'vm';
@@ -13,6 +14,30 @@ describe('mergeMapBounded', () => {
     );
 
     expect(result).toEqual([1, 10, 2, 20, 3, 30]);
+  });
+
+  it('should project a value that waited in the async context it arrived in', () => {
+    const storage = new AsyncLocalStorage<string>();
+    const source$ = new Subject<number>();
+    const inners: Subject<string>[] = [];
+    const projectedIn: (string | undefined)[] = [];
+
+    source$
+      .pipe(
+        mergeMapBounded(value => {
+          projectedIn.push(storage.getStore());
+          return (inners[value] = new Subject<string>());
+        }, 1),
+      )
+      .subscribe();
+
+    storage.run('first', () => source$.next(0));
+    storage.run('second', () => source$.next(1));
+    expect(projectedIn).toEqual(['first']);
+
+    // e.g. another client's handler completes the first one
+    storage.run('another', () => inners[0].complete());
+    expect(projectedIn).toEqual(['first', 'second']);
   });
 
   it('should keep at most "concurrent" inner observables active and start the waiting ones in arrival order', () => {

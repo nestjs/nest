@@ -233,6 +233,23 @@ describe('RouteTable', () => {
       expect(table.lookup('GET', '/docs//edit')).toBeNull();
     });
 
+    it('should not match a less specific route registered before when the most specific one leaves its wildcard empty in a path with an empty segment', () => {
+      table.add('GET', '/documents/*path', handler());
+      table.add('GET', '/documents/:section/:book{/*page}', handler());
+      table.add('GET', '/files/*path', handler());
+      table.add('GET', '/files/:id/*rest', handler());
+
+      expect(table.lookup('GET', '/documents/public/handbook//')?.seqs).toEqual(
+        [1],
+      );
+      expect(table.lookup('GET', '/files/a//')?.seqs).toEqual([3]);
+      // Without an empty segment, as before
+      expect(table.lookup('GET', '/documents/public/handbook/')?.seqs).toEqual([
+        1,
+      ]);
+      expect(table.lookup('GET', '/files/a/')?.seqs).toEqual([2]);
+    });
+
     it('should match "//" with a "/" route sharing its record with a root optional group', () => {
       const root = handler();
       // Not in the record of "/": "/*path" needs a character after the "/"
@@ -322,11 +339,18 @@ describe('RouteTable', () => {
       }
     });
 
-    it('should not include a trailing slash in a wildcard', () => {
+    it('should include a trailing slash in a wildcard, as path-to-regexp does', () => {
       table.add('GET', '/files/*path', handler());
+      table.add('GET', '/tags/v-*rest', handler());
 
       expect(table.lookup('GET', '/files/a/b/')?.params).toEqual({
-        path: ['a', 'b'],
+        path: ['a', 'b', ''],
+      });
+      expect(table.lookup('GET', '/files//')?.params).toEqual({
+        path: ['', ''],
+      });
+      expect(table.lookup('GET', '/tags/v-1/')?.params).toEqual({
+        rest: ['1', ''],
       });
     });
 
@@ -582,6 +606,150 @@ describe('RouteTable', () => {
   });
 
   describe('paths find-my-way cannot express', () => {
+    it.each([
+      ['registered after', false],
+      ['registered before', true],
+    ])(
+      'should prefer such a route to a parameter or wildcard taking its whole segment (%s)',
+      (_, preciseFirst) => {
+        const precise = handler();
+        const id = handler();
+        const rest = handler();
+        if (preciseFirst) {
+          table.add('GET', '/a/:name@:host', precise);
+        }
+        table.add('GET', '/a/:id', id);
+        table.add('GET', '/b/*path', rest);
+        table.add('GET', '/b/:from~:to', precise);
+        if (!preciseFirst) {
+          table.add('GET', '/a/:name@:host', precise);
+        }
+
+        expect(table.lookup('GET', '/a/team@x')).toMatchObject({
+          handlers: [precise],
+          params: { name: 'team', host: 'x' },
+        });
+        expect(table.lookup('GET', '/a/5')?.handlers).toEqual([id]);
+        expect(table.lookup('GET', '/b/1~2')?.handlers).toEqual([precise]);
+        expect(table.lookup('GET', '/b/1/2')?.handlers).toEqual([rest]);
+      },
+    );
+
+    it('should not prefer such a route with a wildcard to the routes of the tree', () => {
+      const id = handler();
+      const raw = handler();
+      table.add('GET', '{*any}', handler());
+      table.add('GET', '/a/*path/raw', handler());
+      table.add('GET', '/users/:id', id);
+      table.add('GET', '/a/:id/raw', raw);
+
+      expect(table.lookup('GET', '/users/5')?.handlers).toEqual([id]);
+      expect(table.lookup('GET', '/a/5/raw')?.handlers).toEqual([raw]);
+    });
+
+    describe('onShadowedRoute', () => {
+      let onShadowedRoute: ReturnType<typeof vi.fn>;
+
+      beforeEach(() => {
+        onShadowedRoute = vi.fn();
+        table = new RouteTable({ onShadowedRoute });
+      });
+
+      it.each([
+        ['registered after', false],
+        ['registered before', true],
+      ])(
+        'should report such a route another one keeps from some of its paths (%s)',
+        (_, preciseFirst) => {
+          if (preciseFirst) {
+            table.add('GET', '/a/:name@:host/:tab', handler());
+          }
+          table.add('GET', '/a/:id/settings', handler());
+          if (!preciseFirst) {
+            table.add('GET', '/a/:name@:host/:tab', handler());
+          }
+
+          expect(onShadowedRoute).toHaveBeenCalledExactlyOnceWith({
+            method: 'GET',
+            path: '/a/:name@:host/:tab',
+            by: { method: 'GET', path: '/a/:id/settings' },
+          });
+        },
+      );
+
+      it('should report it for a route of every method', () => {
+        table.add(null, '/f/:id/raw', handler());
+        table.add('GET', '/f/:from~:to/raw', handler());
+
+        expect(onShadowedRoute).toHaveBeenCalledExactlyOnceWith({
+          method: 'GET',
+          path: '/f/:from~:to/raw',
+          by: { method: null, path: '/f/:id/raw' },
+        });
+      });
+
+      it.each([
+        ['a route it is preferred to', '/a/:id'],
+        ['a route ending with a wildcard it is preferred to', '/a/*path'],
+        ['a wildcard over several segments', '/*path'],
+        ['a more specific route', '/a/team@home'],
+        ['a route that matches none of its paths', '/a/:id/settings/x'],
+        ['a route of another method', ['POST', '/a/:id']],
+      ])('should not report it for %s', (_, other) => {
+        const [method, path] = Array.isArray(other) ? other : ['GET', other];
+        table.add('GET', '/a/:name@:host', handler());
+        table.add(method, path, handler());
+
+        expect(onShadowedRoute).not.toHaveBeenCalled();
+      });
+
+      it('should report it once for routes registered once per version', () => {
+        table.add('GET', '/a/:name@:host/:tab', handler());
+        table.add('GET', '/a/:name@:host/:tab', handler());
+        table.add('GET', '/a/:id/settings', handler());
+        table.add('GET', '/a/:id/settings', handler());
+
+        expect(onShadowedRoute).toHaveBeenCalledOnce();
+      });
+
+      it('should report it after a catch-all registered before it, which serves its paths', () => {
+        table.add('GET', '{*any}', handler());
+        table.add('GET', '/a/:name@:host', handler());
+
+        expect(onShadowedRoute).toHaveBeenCalledExactlyOnceWith({
+          method: 'GET',
+          path: '/a/:name@:host',
+          by: { method: 'GET', path: '{*any}' },
+        });
+        expect(table.lookup('GET', '/a/team@x')?.seqs).toEqual([0]);
+      });
+
+      it('should not report it before a catch-all registered after it', () => {
+        table.add('GET', '/a/:name@:host', handler());
+        table.add('GET', '{*any}', handler());
+
+        expect(onShadowedRoute).not.toHaveBeenCalled();
+        expect(table.lookup('GET', '/a/team@x')?.seqs).toEqual([0]);
+      });
+
+      it('should not throw for a path with an invalid escape', () => {
+        table.add('GET', '/a/:id', handler());
+        table.add('GET', '/a/%zz@:host/:tab', handler());
+
+        expect(() =>
+          table.add('GET', '/a/:id/settings', handler()),
+        ).not.toThrow();
+      });
+
+      it('should not look for such routes in a table without one', () => {
+        table.add('GET', '/a/:id', handler());
+        table.add('GET', '/a/:id/settings', handler());
+        table.add('GET', '/a/*path', handler());
+
+        expect(onShadowedRoute).not.toHaveBeenCalled();
+      });
+    });
+
     it('should match a route path without a leading "/" as Express does', () => {
       // How @nestjs/serve-static registers the fallback of a single-page app
       table.add('GET', '{*any}', handler());
@@ -719,15 +887,15 @@ describe('RouteTable', () => {
       ]);
     });
 
-    it('should still omit a trailing slash from a shared optional wildcard', () => {
+    it('should include a trailing slash in a shared optional wildcard', () => {
       table.add('GET', '/files/:name/*rest', handler());
       table.add('GET', '/files/:name{/*remaining}', handler());
 
       expect(
         table.lookup('GET', '/files/report/en/json/')?.paramsByHandler,
       ).toEqual([
-        { name: 'report', rest: ['en', 'json'] },
-        { name: 'report', remaining: ['en', 'json'] },
+        { name: 'report', rest: ['en', 'json', ''] },
+        { name: 'report', remaining: ['en', 'json', ''] },
       ]);
     });
 

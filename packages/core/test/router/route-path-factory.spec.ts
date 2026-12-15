@@ -1,6 +1,7 @@
 import { RequestMethod, VERSION_NEUTRAL, VersioningType } from '@nestjs/common';
 import { pathToRegexp } from 'path-to-regexp';
 import { ApplicationConfig } from '../../application-config.js';
+import { RouteInfoPathExtractor } from '../../middleware/route-info-path-extractor.js';
 import { mapToExcludeRoute } from '../../middleware/utils.js';
 import { RoutePathMetadata } from '../../router/interfaces/route-path-metadata.interface.js';
 import { RoutePathFactory } from '../../router/route-path-factory.js';
@@ -302,6 +303,52 @@ describe('RoutePathFactory', () => {
         ),
       ).toEqual(['/health']);
     });
+
+    it('should not double the slash of a URI version prefix or version that starts with one', () => {
+      const createWithVersion = (
+        controllerVersion: string,
+        prefix: string | false,
+        globalPrefix?: string,
+      ) =>
+        routePathFactory.create({
+          ctrlPath: 'cats',
+          globalPrefix,
+          controllerVersion,
+          versioningOptions: { type: VersioningType.URI, prefix },
+        });
+
+      expect(createWithVersion('1', 'v')).toEqual(['/v1/cats']);
+      expect(createWithVersion('1', '/v')).toEqual(['/v1/cats']);
+      expect(createWithVersion('/1', false)).toEqual(['/1/cats']);
+      expect(createWithVersion('1', '/v', '/api')).toEqual(['/api/v1/cats']);
+    });
+
+    it('should serve a URI versioned route at the path middleware is mounted on', () => {
+      const cases: [prefix: string | false, version: string][] = [
+        ['v', '1'],
+        ['/v', '1'],
+        [false, '1'],
+        [false, '/1'],
+      ];
+      for (const [prefix, version] of cases) {
+        const versioningOptions = { type: VersioningType.URI, prefix } as const;
+        applicationConfig.enableVersioning(versioningOptions);
+
+        expect(
+          routePathFactory.create({
+            ctrlPath: 'cats',
+            controllerVersion: version,
+            versioningOptions,
+          }),
+        ).toEqual(
+          new RouteInfoPathExtractor(applicationConfig).extractPathsFrom({
+            path: 'cats',
+            method: RequestMethod.GET,
+            version,
+          }),
+        );
+      }
+    });
   });
 
   describe('isExcludedFromGlobalPrefix', () => {
@@ -457,6 +504,16 @@ describe('RoutePathFactory', () => {
       expect(routePathFactory.getExcludedRoutePaths()).toEqual([
         { path: '/v1/hello', method: RequestMethod.ALL },
         { path: 'hello', method: RequestMethod.ALL },
+      ]);
+    });
+
+    it('should honour a URI version prefix that starts with a slash', () => {
+      exclude('hello');
+      expect(
+        createRoute('hello', '1', { type: VersioningType.URI, prefix: '/v' }),
+      ).toEqual(['/v1/hello']);
+      expect(routePathFactory.getExcludedRoutePaths()).toEqual([
+        { path: '/v1/hello', method: RequestMethod.ALL },
       ]);
     });
 

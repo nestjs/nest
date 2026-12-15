@@ -1396,6 +1396,24 @@ describe('Logger', () => {
         expect(json.params.errors[999]).toBe('[Truncated]');
       });
 
+      it('should not convert the values past the limit', () => {
+        const logger = new ConsoleLogger({ json: true });
+        const stringifyReplacer = vi.spyOn(logger as any, 'stringifyReplacer');
+        const error = new Error('x'.repeat(10_000));
+        const errors = new Array(1_000).fill(error);
+
+        logger.log('message', { errors });
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.params.errors[0]).toContain('x'.repeat(10_000));
+        expect(json.params.errors[999]).toBe('[Truncated]');
+        const inspected = stringifyReplacer.mock.calls.filter(
+          ([, value]) => value === error,
+        );
+        // about 100 of the 1,000 fit in the record
+        expect(inspected.length).toBeLessThan(200);
+      });
+
       it('should cut a record short when the repeated values are empty strings', () => {
         const logger = new ConsoleLogger({ json: true });
         const tags = new Array(10_000).fill('');
@@ -2119,6 +2137,28 @@ describe('Logger', () => {
         });
 
         logger.error('Call failed', { error });
+
+        const output = processStderrWriteSpy.mock.calls[0][0];
+        expect(output).toContain('Request failed');
+        expect(output).toContain("authorization: '[REDACTED]'");
+        expect(output).not.toContain('Bearer abc');
+      });
+
+      it('should mask the properties under symbol keys', () => {
+        const logger = new ConsoleLogger({
+          colors: false,
+          redact: ['authorization'],
+        });
+        // As an Axios error holds the Node.js request with its headers
+        const error = Object.assign(new Error('Request failed'), {
+          request: {
+            [Symbol('kOutHeaders')]: {
+              authorization: ['Authorization', 'Bearer abc'],
+            },
+          },
+        });
+
+        logger.error(error);
 
         const output = processStderrWriteSpy.mock.calls[0][0];
         expect(output).toContain('Request failed');

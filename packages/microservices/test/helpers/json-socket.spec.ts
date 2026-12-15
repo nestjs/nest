@@ -38,6 +38,22 @@ describe('JsonSocket', () => {
     socketStub.on('message', (msg: unknown) => received.push(msg));
   });
 
+  describe('sendMessage', () => {
+    it('refuses a packet longer than maxBufferSize without writing anything', () => {
+      const socket = makeSocketStub();
+      const jsonSocket = new JsonSocket(socket, { maxBufferSize: 20 });
+
+      expect(() => jsonSocket.sendMessage({ text: 'x'.repeat(20) })).toThrow(
+        MaxPacketLengthExceededException,
+      );
+      expect(socket.write).not.toHaveBeenCalled();
+      expect(socket.destroy).not.toHaveBeenCalled();
+
+      jsonSocket.sendMessage({ text: 'x' });
+      expect(socket.write).toHaveBeenCalledOnce();
+    });
+  });
+
   describe('handleData – basic framing', () => {
     it('emits a single message from one complete chunk', () => {
       (jsonSocket as any).handleData(frame({ hello: 'world' }));
@@ -569,6 +585,43 @@ describe('JsonSocket', () => {
       expect(received).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
     });
 
+    it('keeps what is read while frames wait apart from them, in order', () => {
+      const third = frame({ n: 3 });
+      jsonSocket.pauseMessages();
+      (jsonSocket as any).handleData(
+        frame({ n: 1 }) + frame({ n: 2 }) + third.slice(0, 4),
+      );
+      const waiting = (jsonSocket as any).buffer;
+
+      (jsonSocket as any).handleData(third.slice(4) + frame({ n: 4 }));
+      // Appending a read to the waiting frames would have the engine copy
+      // all of them each time one is taken off
+      expect((jsonSocket as any).buffer).toBe(waiting);
+      expect(received).toEqual([]);
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
+      expect((jsonSocket as any).heldData).toBe('');
+    });
+
+    it('keeps the order of what is read while held again before the rest is taken in', () => {
+      socketStub.on('message', (msg: { n: number }) => {
+        if (msg.n === 2) {
+          jsonSocket.pauseMessages();
+        }
+      });
+      jsonSocket.pauseMessages();
+      (jsonSocket as any).handleData(frame({ n: 1 }) + frame({ n: 2 }));
+      (jsonSocket as any).handleData(frame({ n: 3 }));
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }]);
+      (jsonSocket as any).handleData(frame({ n: 4 }));
+
+      jsonSocket.resumeMessages();
+      expect(received).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
+    });
+
     it('keeps reading until more than maxBufferSize characters wait', () => {
       const socket = makeSocketStub();
       const jsonSocket = new JsonSocket(socket, { maxBufferSize: 100 });
@@ -594,7 +647,8 @@ describe('JsonSocket', () => {
       vi.useFakeTimers();
       try {
         const socket = makeSocketStub();
-        const jsonSocket = new JsonSocket(socket);
+        // Only "drainTimeout" bounds how long they wait
+        const jsonSocket = new JsonSocket(socket, { drainTimeout: 0 });
         jsonSocket.pauseMessages();
         socket.emit('data', Buffer.from(frame({ n: 1 })));
 
@@ -662,6 +716,45 @@ describe('JsonSocket', () => {
         expect(errors).toEqual([
           new PendingMessagesTimeoutException(packet.length, 1000).message,
         ]);
+      });
+
+      it('drops a peer whose messages wait below maxBufferSize while none of the pending ones settles for drainTimeout', () => {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, { drainTimeout: 1000 });
+        jsonSocket.pauseMessages();
+        (jsonSocket as any).handleData(packet);
+        expect(socket.pause).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(999);
+        expect(socket.destroy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(socket.destroy).toHaveBeenCalledOnce();
+      });
+
+      it('keeps a held peer that has nothing waiting', () => {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, { drainTimeout: 1000 });
+        jsonSocket.pauseMessages();
+
+        vi.advanceTimersByTime(10_000);
+        expect(socket.destroy).not.toHaveBeenCalled();
+      });
+
+      it('restarts the timer whenever a message is resumed', () => {
+        const socket = makeSocketStub();
+        const jsonSocket = new JsonSocket(socket, { drainTimeout: 1000 });
+        socket.on('message', () => jsonSocket.pauseMessages());
+        jsonSocket.pauseMessages();
+        (jsonSocket as any).handleData(packet + packet + packet);
+
+        for (let i = 0; i < 2; i++) {
+          vi.advanceTimersByTime(900);
+          jsonSocket.resumeMessages();
+        }
+        vi.advanceTimersByTime(999);
+        expect(socket.destroy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(socket.destroy).toHaveBeenCalledOnce();
       });
 
       it('keeps a peer whose messages are resumed in time', () => {

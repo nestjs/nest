@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import {
   HttpException,
   type HttpServer,
@@ -9,7 +10,7 @@ import {
   SSE_ABORT_CONTROLLER,
   StreamableFile,
 } from '@nestjs/common';
-import { IncomingMessage, STATUS_CODES } from 'http';
+import { IncomingMessage, ServerResponse, STATUS_CODES } from 'http';
 import {
   EMPTY,
   lastValueFrom,
@@ -18,6 +19,7 @@ import {
   type OperatorFunction,
 } from 'rxjs';
 import { catchError, map, tap } from 'rxjs/operators';
+import { Socket } from 'net';
 import { Readable } from 'stream';
 import type { AbstractHttpAdapter } from '../adapters/http-adapter.js';
 import { MESSAGES } from '../constants.js';
@@ -40,7 +42,7 @@ import {
   toReadable,
   toResponseChunk,
 } from './streaming-body.js';
-import { isNil, isObject, isString } from '@nestjs/common/internal';
+import { isFunction, isNil, isObject, isString } from '@nestjs/common/internal';
 
 /**
  * Characters of events that may wait for an SSE client that is not
@@ -288,7 +290,7 @@ export class RouterResponseController {
     body: StreamingBody,
     response: TResponse,
     request: TRequest,
-    options: { statusCode?: number } = {},
+    options: { statusCode?: number; asyncScope?: AsyncResource } = {},
   ) {
     const webResponse = isWebResponse(body) ? body : undefined;
     const source = webResponse ? webResponse.body : (body as ReadableStream);
@@ -306,7 +308,8 @@ export class RouterResponseController {
       return reply();
     }
     const rawRequest = (request as any).raw ?? request;
-    // A HEAD response has no body, so a handler's generator is not even started.
+    // A HEAD response has no body, so a handler's generator is not even started
+    // (one wrapped in a web stream is, see `startReading`).
     // Fastify gets an empty stream rather than an empty body, which would reset
     // the Content-Length of the Response to 0.
     if (rawRequest.method === 'HEAD') {
@@ -315,7 +318,10 @@ export class RouterResponseController {
       return reply(new StreamableFile(Readable.from([])));
     }
 
-    const iterator = openStreamingBody(source);
+    const iterator = runIteratorInScope(
+      openStreamingBody(source),
+      options.asyncScope,
+    );
     const first = await this.readFirst(
       iterator,
       rawRequest,
@@ -453,6 +459,24 @@ export class RouterResponseController {
         typeof value === 'function' ? value() : value,
       ),
     );
+  }
+
+  /**
+   * Removes the type and length a route declared for its body from a response
+   * whose headers have not been sent, ahead of the exception filters.
+   */
+  public removeContentHeaders<TResponse = unknown>(response: TResponse) {
+    const res = response as {
+      removeHeader?: (name: string) => unknown;
+    };
+    if (
+      !isFunction(res?.removeHeader) ||
+      this.applicationRef.isHeadersSent(response)
+    ) {
+      return;
+    }
+    res.removeHeader('content-type');
+    res.removeHeader('content-length');
   }
 
   public setStatus<TResponse = unknown>(
@@ -644,106 +668,128 @@ export class RouterResponseController {
               onClose();
             }
           };
-          subscription = observableResult
-            .pipe(
-              map((message): MessageEvent => {
-                const event = isObject(message)
-                  ? (message as MessageEvent)
-                  : { data: message as object | string };
-                // The SseStream only receives string data. Serializing here
-                // turns a JSON.stringify error (BigInts, circular references)
-                // into an error of this pipeline, handled by catchError below,
-                // instead of a throw that leaves the stream stuck mid-write.
-                // Fields are copied one by one, as a spread would drop the
-                // getters of an event implemented as a class.
-                return isNil(event.data) || isString(event.data)
-                  ? event
-                  : {
-                      type: event.type,
-                      id: event.id,
-                      retry: event.retry,
-                      comment: event.comment,
-                      data: JSON.stringify(event.data),
-                    };
-              }),
-              tap(message => {
-                pendingDataLength += getDataLength(message);
-                dropIfNotReading();
-              }),
-              concatMapWrites(
-                message =>
-                  new Promise<void>((resolve, reject) => {
-                    stream.writeMessage(message, err => {
-                      pendingDataLength -= getDataLength(message);
-                      return err ? reject(err) : resolve();
-                    });
-                    // A synchronous producer emits all of its events before
-                    // the first write, while the stream is not backed up yet,
-                    // and none after it. They are checked again once a write
-                    // backs the stream up.
-                    dropIfNotReading();
-                  }),
-              ),
-              catchError(err => {
-                if (!stream.headersCommitted) {
-                  throw err;
-                }
-
-                // No exception filter can answer once the headers are out, so
-                // BaseExceptionFilter's rules apply here: the client is only
-                // sent the message of an HTTP error, unless it must not be
-                // exposed, and any error but an IntrinsicException is logged.
-                // An HttpException that wraps an Error, as in
-                // `new UnauthorizedException(err)`, has the message of that
-                // Error, which the adapters replace by the standard message
-                // of the status when they send the body of the exception.
-                const data =
-                  err instanceof HttpException
-                    ? err.getResponse() instanceof Error
-                      ? (STATUS_CODES[err.getStatus()] ?? 'Error')
-                      : err.message
-                    : this.exceptionFilter.isHttpError(err)
-                      ? this.exceptionFilter.getHttpErrorMessage(err)
-                      : MESSAGES.UNKNOWN_EXCEPTION_MESSAGE;
-                if (!(err instanceof IntrinsicException)) {
-                  this.logger.error(err);
-                }
-                stream.writeMessage({ type: 'error', data }, writeError => {
-                  if (writeError) {
-                    this.logger.error(writeError);
+          const subscribeProducer = () => {
+            subscription = observableResult
+              .pipe(
+                map((message): MessageEvent => {
+                  const event = isObject(message)
+                    ? (message as MessageEvent)
+                    : { data: message as object | string };
+                  // The SseStream only receives string data. Serializing here
+                  // turns a JSON.stringify error (BigInts, circular references)
+                  // into an error of this pipeline, handled by catchError below,
+                  // instead of a throw that leaves the stream stuck mid-write.
+                  // Fields are copied one by one, as a spread would drop the
+                  // getters of an event implemented as a class.
+                  return isNil(event.data) || isString(event.data)
+                    ? event
+                    : {
+                        type: event.type,
+                        id: event.id,
+                        retry: event.retry,
+                        comment: event.comment,
+                        data: JSON.stringify(event.data),
+                      };
+                }),
+                tap(message => {
+                  pendingDataLength += getDataLength(message);
+                  dropIfNotReading();
+                }),
+                concatMapWrites(
+                  message =>
+                    new Promise<void>((resolve, reject) => {
+                      stream.writeMessage(message, err => {
+                        pendingDataLength -= getDataLength(message);
+                        return err ? reject(err) : resolve();
+                      });
+                      // A synchronous producer emits all of its events before
+                      // the first write, while the stream is not backed up yet,
+                      // and none after it. They are checked again once a write
+                      // backs the stream up.
+                      dropIfNotReading();
+                    }),
+                ),
+                catchError(err => {
+                  if (!stream.headersCommitted) {
+                    throw err;
                   }
-                });
 
-                return EMPTY;
-              }),
-            )
-            .subscribe({
-              error: err => {
-                if (settled) {
-                  return;
-                }
-                fail(err);
-              },
-              complete: () => {
-                if (settled) {
-                  return;
-                }
-                // An empty producer is still a successful SSE response. Commit
-                // before ending, since the deferred header task will be skipped.
-                if (!commitHeaders()) {
-                  return;
-                }
-                settled = true;
-                finalize();
-                endStream();
-                resolve();
-              },
+                  // No exception filter can answer once the headers are out, so
+                  // BaseExceptionFilter's rules apply here: the client is only
+                  // sent the message of an HTTP error, unless it must not be
+                  // exposed, and any error but an IntrinsicException is logged.
+                  // An HttpException that wraps an Error, as in
+                  // `new UnauthorizedException(err)`, has the message of that
+                  // Error, which the adapters replace by the standard message
+                  // of the status when they send the body of the exception.
+                  const data =
+                    err instanceof HttpException
+                      ? err.getResponse() instanceof Error
+                        ? (STATUS_CODES[err.getStatus()] ?? 'Error')
+                        : err.message
+                      : this.exceptionFilter.isHttpError(err)
+                        ? this.exceptionFilter.getHttpErrorMessage(err)
+                        : MESSAGES.UNKNOWN_EXCEPTION_MESSAGE;
+                  if (!(err instanceof IntrinsicException)) {
+                    this.logger.error(err);
+                  }
+                  stream.writeMessage({ type: 'error', data }, writeError => {
+                    if (writeError) {
+                      this.logger.error(writeError);
+                    }
+                  });
+
+                  return EMPTY;
+                }),
+              )
+              .subscribe({
+                error: err => {
+                  if (settled) {
+                    return;
+                  }
+                  fail(err);
+                },
+                complete: () => {
+                  if (settled) {
+                    return;
+                  }
+                  // An empty producer is still a successful SSE response. Commit
+                  // before ending, since the deferred header task will be skipped.
+                  if (!commitHeaders()) {
+                    return;
+                  }
+                  settled = true;
+                  finalize();
+                  endStream();
+                  resolve();
+                },
+              });
+
+            // Guards against a "close" event emitted synchronously during
+            // subscribe, before the subscription is assigned for onClose to cancel.
+            if (settled) {
+              unsubscribe();
+            }
+          };
+
+          // An HTTP/1 response pipelined behind one that has not ended (e.g.
+          // another event stream) only gets the connection once that one
+          // ends, and nothing reaches the client before then. Its producer
+          // waits for it: its events would otherwise queue for every such
+          // request on one connection, past the limit of each. Runtimes that
+          // emulate "node:http" without a real socket never assign one.
+          if (
+            response instanceof ServerResponse &&
+            !response.socket &&
+            request.socket instanceof Socket
+          ) {
+            response.once('socket', () => {
+              if (!settled) {
+                subscribeProducer();
+              }
             });
-
-          // Guards against a "close" event emitted synchronously during
-          // subscribe, before the subscription is assigned for onClose to cancel.
-          if (settled) {
-            unsubscribe();
+          } else {
+            subscribeProducer();
           }
 
           // Commit SSE headers on the next macrotask. Pipe validation errors
@@ -796,4 +842,21 @@ export class RouterResponseController {
     }
     return carrier[SSE_ABORT_CONTROLLER];
   }
+}
+
+/**
+ * Reads the body in the async context the route handler returned it in, if
+ * known, rather than in the request's, which lacks what the interceptors set.
+ */
+function runIteratorInScope(
+  iterator: StreamingBodyIterator,
+  asyncScope: AsyncResource | undefined,
+): StreamingBodyIterator {
+  if (!asyncScope) {
+    return iterator;
+  }
+  return {
+    next: () => asyncScope.runInAsyncScope(() => iterator.next()),
+    return: () => asyncScope.runInAsyncScope(() => iterator.return()),
+  };
 }
