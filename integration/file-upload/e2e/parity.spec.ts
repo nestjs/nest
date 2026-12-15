@@ -532,12 +532,12 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
       const ok = await expectParity(http =>
         http
           .post('/none')
-          .field('a' + '[b]'.repeat(32), 'x')
+          .field('a' + '[b]'.repeat(5), 'x')
           .field('c[1000]', 'y'),
       );
       expect(ok.status).toBe(201);
       for (const [name, message] of [
-        ['a' + '[b]'.repeat(33), 'Field name nesting too deep'],
+        ['a' + '[b]'.repeat(6), 'Field name nesting too deep'],
         ['c[1001]', 'Field name array index too large'],
       ]) {
         const res = await expectParity(http =>

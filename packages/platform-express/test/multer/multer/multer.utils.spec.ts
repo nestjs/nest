@@ -140,7 +140,7 @@ describe('mergeMulterOptions', () => {
 
 describe('applyDefaultLimits', () => {
   const defaults = {
-    fieldNestingDepth: 32,
+    fieldNestingDepth: 5,
     fieldArrayIndexLimit: 1000,
     parts: 1000,
   };
@@ -505,11 +505,11 @@ describe('applyDefaultLimits', () => {
       return value;
     };
 
-    it('should reject names nested deeper than 32 levels by default', async () => {
-      expect(dig(await parseField({}, 'a' + '[b]'.repeat(32)), 32)).toBe('x');
-      await expect(
-        parseField({}, 'a' + '[b]'.repeat(33)),
-      ).rejects.toMatchObject({ code: 'LIMIT_FIELD_NESTING' });
+    it('should reject names nested deeper than 5 levels by default', async () => {
+      expect(dig(await parseField({}, 'a' + '[b]'.repeat(5)), 5)).toBe('x');
+      await expect(parseField({}, 'a' + '[b]'.repeat(6))).rejects.toMatchObject(
+        { code: 'LIMIT_FIELD_NESTING' },
+      );
     });
 
     it('should reject array indexes over 1000 by default', async () => {

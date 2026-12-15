@@ -326,12 +326,12 @@ describe('NoFilesInterceptor', () => {
     return { a: value };
   };
 
-  it('should limit nesting to 32 levels by default', async () => {
+  it('should limit nesting to 5 levels by default', async () => {
     const target = new (NoFilesInterceptor())();
-    expect(await intercept(target, 'a' + '[b]'.repeat(32))).toEqual(
-      nest(32, 'x'),
+    expect(await intercept(target, 'a' + '[b]'.repeat(5))).toEqual(
+      nest(5, 'x'),
     );
-    const name = 'a' + '[b]'.repeat(33);
+    const name = 'a' + '[b]'.repeat(6);
     await expect(intercept(target, name)).rejects.toEqual(
       new BadRequestException(`Field name nesting too deep - ${name}`, {
         cause: new MultipartError('LIMIT_FIELD_NESTING', name),

@@ -21,11 +21,14 @@ export const multerExceptions = {
  * Defaults of the field name limits that multer leaves at `Infinity`, which
  * let a single small request build an arbitrarily deep `req.body`
  * (`fieldNestingDepth`) or arrays of arbitrary length (`fieldArrayIndexLimit`).
- * `32` is the nesting depth `body-parser` allows in the urlencoded bodies the
- * ExpressAdapter parses; `1000` is the number of parameters it parses.
+ * `5` is the nesting depth `qs` allows by default: each level a field name
+ * adds makes another object or array for that field, so a deeper default
+ * lets a small form build a far larger `req.body`. `1000` is the number of
+ * parameters `body-parser` parses in the urlencoded bodies the
+ * ExpressAdapter parses.
  */
 export const DEFAULT_FIELD_NAME_LIMITS = {
-  fieldNestingDepth: 32,
+  fieldNestingDepth: 5,
   fieldArrayIndexLimit: 1000,
 } as const;
 
