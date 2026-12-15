@@ -186,6 +186,37 @@ describe('FastifyAdapter', () => {
       await adapter.close();
     });
 
+    // The router ends the first parameter at the last "-for-" of the
+    // segment as written, so the second one may hold "-FOR-"
+    describe('with text between two parameters of a segment', () => {
+      for (const [options, url] of [
+        [{}, '/invoices/17-for-acme'],
+        [{}, '/invoices/17-for-x-FOR-'],
+        [{}, '/invoices/17-for-x-FOR-y'],
+        [{}, '/invoices/1-for-2-for-3'],
+        [
+          { routerOptions: { caseSensitive: false } },
+          '/invoices/1-for-2-for-3',
+        ],
+      ] as const) {
+        it(`should run the middleware (options: ${JSON.stringify(options)}) for "${url}"`, async () => {
+          const adapter = new FastifyAdapter(options);
+          const middleware = sinon.spy((_req, _res, next: Function) => next());
+          const register = await adapter.createMiddlewareFactory(
+            RequestMethod.GET,
+          );
+          register('/invoices/:id-for-:customer', middleware);
+          adapter.get('/invoices/:id-for-:customer', () => 'route');
+
+          const res = await adapter.inject({ method: 'GET', url });
+
+          expect(res.body).to.equal('route');
+          expect(middleware.calledOnce).to.be.true;
+          await adapter.close();
+        });
+      }
+    });
+
     // The router decodes the reserved characters of a segment before it
     // matches the text that follows a parameter there, and stores "%" as "%25"
     describe('with a reserved character in the text of the path', () => {

@@ -175,6 +175,20 @@ function toEmptyParamsSource(tokens: Token[]): string {
   return source;
 }
 
+/**
+ * Whether the source of a path-to-regexp RegExp keeps some text with a cased
+ * letter out of a parameter or wildcard, in a negative lookahead or a negated
+ * character class, which then depends on the "i" flag of the RegExp.
+ */
+function hasCaseFoldedExclusion(source: string): boolean {
+  const exclusions = source.match(
+    /\(\?!(?:\\.|[^)\\])*\)|\[\^(?:\\.|[^\]\\])*\]/g,
+  );
+  return !!exclusions?.some(
+    exclusion => exclusion.toLowerCase() !== exclusion.toUpperCase(),
+  );
+}
+
 function hasParam(tokens: Token[]): boolean {
   return tokens.some(token =>
     token.type === 'group' ? hasParam(token.tokens) : token.type === 'param',
@@ -1168,6 +1182,16 @@ export class FastifyAdapter<
       caseSensitive ? path : path.toLowerCase(),
     );
     re = endsAtPath ? new RegExp(re.source + '$', re.flags) : re;
+    // The RegExp keeps the text that follows a parameter in a segment out of
+    // the next parameter ("/:id-for-:customer"). Its "i" flag keeps out the
+    // other cases of that text too, which a case-sensitive router does not
+    // ("/17-for-x-FOR-" is "x-FOR-" for "customer"), so the path is also
+    // matched case-sensitively. Such a path is not matched by @fastify/middie,
+    // whose RegExp has the "i" flag as well.
+    const sensitiveRe =
+      caseSensitive && hasCaseFoldedExclusion(re.source)
+        ? new RegExp(re.source, re.flags.replace('i', ''))
+        : undefined;
 
     // The router matches some text in a decoded form of the request path
     // (see `hasTextDecodedByRouter()`): such a path is also matched with the
@@ -1176,10 +1200,11 @@ export class FastifyAdapter<
     // for more requests.
     const { tokens } = parse(caseSensitive ? path : path.toLowerCase());
     const hasDecodedText = hasTextDecodedByRouter(parse(path).tokens);
-    const createMatcher = (regexp: RegExp) => {
-      const matchesForm = (pathname: string) =>
-        regexp.exec(pathname.endsWith('/') ? pathname : `${pathname}/`) !==
-        null;
+    const createMatcher = (regexp: RegExp, alternative?: RegExp) => {
+      const matchesForm = (pathname: string) => {
+        const form = pathname.endsWith('/') ? pathname : `${pathname}/`;
+        return regexp.test(form) || !!alternative?.test(form);
+      };
       return (pathname: string) => {
         if (matchesForm(pathname)) {
           return true;
@@ -1204,9 +1229,9 @@ export class FastifyAdapter<
         )
       : undefined;
     return {
-      matches: createMatcher(re),
+      matches: createMatcher(re, sensitiveRe),
       matchesWithEmptyParams,
-      isMatchedByMiddie: caseSensitive && !hasDecodedText,
+      isMatchedByMiddie: caseSensitive && !hasDecodedText && !sensitiveRe,
     };
   }
 
