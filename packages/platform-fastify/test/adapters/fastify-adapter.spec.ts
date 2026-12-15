@@ -1496,6 +1496,7 @@ describe('FastifyAdapter', () => {
           { routerOptions: { caseSensitive: false } },
           '/invoices/1-for-2-for-3',
         ],
+        [{ routerOptions: { caseSensitive: false } }, '/INVOICES/17-for-acme'],
       ])(
         'should run the middleware (options: %j) for "%s"',
         async (options, url) => {
@@ -1514,6 +1515,29 @@ describe('FastifyAdapter', () => {
           await adapter.close();
         },
       );
+    });
+
+    describe('with text between two parameters on a case-insensitive router', () => {
+      it('should not serve the route for a value its middleware does not match', async () => {
+        const adapter = new FastifyAdapter({
+          routerOptions: { caseSensitive: false },
+        });
+        const middleware = vi.fn((_req, _res, next: Function) => next());
+        const register = await adapter.createMiddlewareFactory(
+          RequestMethod.GET,
+        );
+        register('/invoices/:id-for-:customer', middleware);
+        adapter.get('/invoices/:id-for-:customer', () => 'route');
+
+        const res = await adapter.inject({
+          method: 'GET',
+          url: '/invoices/17-for-x-FOR-',
+        });
+
+        expect(res.statusCode).toBe(404);
+        expect(middleware).not.toHaveBeenCalled();
+        await adapter.close();
+      });
     });
 
     describe('on a case-insensitive router', () => {
