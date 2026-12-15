@@ -1219,6 +1219,25 @@ describe('NodeAdapter', () => {
         expect(logger).toHaveBeenCalledWith(handlerError);
       });
 
+      it('should destroy the response when an async error handler rejects', async () => {
+        const logger = vi
+          .spyOn((adapter as any).logger, 'error')
+          .mockImplementation(() => {});
+        const handlerError = new Error('Audit failed');
+        const source = new Readable({
+          read() {
+            this.destroy(new Error('ENOENT'));
+          },
+        });
+        const file = new StreamableFile(source).setErrorHandler(async () => {
+          await Promise.resolve();
+          throw handlerError;
+        });
+
+        await expect(replyWith(file)).rejects.toThrow('socket hang up');
+        expect(logger).toHaveBeenCalledWith(handlerError);
+      });
+
       it('should abort the response when the source fails after sending data', async () => {
         let reads = 0;
         const source = new Readable({

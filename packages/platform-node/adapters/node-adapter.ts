@@ -1125,13 +1125,23 @@ export class NodeAdapter extends AbstractHttpAdapter<
     err: Error,
     response: NodeResponse,
   ) {
-    try {
-      streamable.errorHandler(err, this.toStreamableHandlerResponse(response));
-    } catch (handlerError) {
+    const onHandlerError = (handlerError: unknown) => {
       this.logger.error(handlerError);
       if (!response.writableEnded) {
         response.destroy();
       }
+    };
+    try {
+      // Typed as returning nothing, but an async handler returns a promise
+      const result: unknown = streamable.errorHandler(
+        err,
+        this.toStreamableHandlerResponse(response),
+      );
+      if (result && typeof (result as Promise<void>).then === 'function') {
+        (result as Promise<void>).then(undefined, onHandlerError);
+      }
+    } catch (handlerError) {
+      onHandlerError(handlerError);
     }
   }
 
