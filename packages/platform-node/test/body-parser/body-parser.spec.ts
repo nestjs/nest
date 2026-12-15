@@ -1063,6 +1063,71 @@ describe('body parsers', () => {
       expectHttpError(overLimit.error, 413, 'parameters.too.many');
     });
 
+    describe('array indices', () => {
+      it('should accept a list with an index per element', async () => {
+        const body = Array.from(
+          { length: 1000 },
+          (_, i) => `items[${i}][name]=n${i}`,
+        ).join('&');
+
+        const { status, req } = await send(
+          urlencoded({ extended: true, limit: '1mb' }),
+          {
+            headers: FORM_TYPE,
+            body,
+          },
+        );
+
+        expect(status).toBe(200);
+        expect(req.body.items).toHaveLength(1000);
+        expect(req.body.items[999]).toEqual({ name: 'n999' });
+      });
+
+      it('should accept a two-dimensional list', async () => {
+        const body = Array.from({ length: 900 }, (_, i) => {
+          const [row, column] = [Math.floor(i / 30), i % 30];
+          return `m[${row}][${column}]=${i}`;
+        }).join('&');
+
+        const { status, req } = await send(urlencoded({ extended: true }), {
+          headers: FORM_TYPE,
+          body,
+        });
+
+        expect(status).toBe(200);
+        expect(req.body.m[29][29]).toBe('899');
+      });
+
+      it('should reject a form whose indices ask for too many array slots with 413', async () => {
+        const body = Array.from(
+          { length: 1000 },
+          (_, i) => `k${i}${'[999]'.repeat(10)}=1`,
+        ).join('&');
+
+        const { status, error } = await send(urlencoded({ extended: true }), {
+          headers: FORM_TYPE,
+          body,
+        });
+
+        expect(status).toBe(413);
+        expectHttpError(error, 413, 'parameters.too.many');
+      });
+
+      it('should count percent-encoded brackets', async () => {
+        const body = Array.from(
+          { length: 1000 },
+          (_, i) => `k${i}${'%5B999%5D'.repeat(10)}=1`,
+        ).join('&');
+
+        const { status } = await send(urlencoded({ extended: true }), {
+          headers: FORM_TYPE,
+          body,
+        });
+
+        expect(status).toBe(413);
+      });
+    });
+
     it('should default parameterLimit to 1000', async () => {
       const params = (count: number) =>
         Array.from({ length: count }, (_, i) => `p${i}=${i}`).join('&');

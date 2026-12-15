@@ -907,6 +907,8 @@ export function urlencoded(options?: NodeUrlencodedParserOptions): Middleware {
   // "qs" silently drops "__proto__" keys; with 'error', reject them as the
   // JSON parser does
   const rejectProtoKeys = poisoningActions.protoAction === 'error';
+  // The array slots of the body being parsed (see "countArraySlots()")
+  let arraySlots: ArraySlots | undefined;
   const decoder = (
     value: string,
     defaultDecoder: (value: string, ...args: any[]) => string,
@@ -925,6 +927,9 @@ export function urlencoded(options?: NodeUrlencodedParserOptions): Middleware {
       (extended ? PROTO_KEY.test(decoded) : decoded === '__proto__')
     ) {
       throw new SyntaxError('Object contains forbidden prototype property');
+    }
+    if (arraySlots && type === 'key') {
+      countArraySlots(decoded, arraySlots);
     }
     return decoded;
   };
@@ -948,6 +953,13 @@ export function urlencoded(options?: NodeUrlencodedParserOptions): Middleware {
             'parameters.too.many',
           );
         }
+      }
+      if (extended) {
+        arraySlots = {
+          maxIndexByPrefix: new Map(),
+          count: 0,
+          limit: ARRAY_SLOTS_PER_PARAMETER * Math.max(100, parameterCount),
+        };
       }
       try {
         const body = qs.parse(text, {
@@ -978,10 +990,68 @@ export function urlencoded(options?: NodeUrlencodedParserOptions): Middleware {
           );
         }
         throw error;
+      } finally {
+        arraySlots = undefined;
       }
     },
     'urlencodedParser',
   );
+}
+
+/**
+ * How many array slots a form may make "qs" allocate, per parameter (and for
+ * at least 100 parameters). An index such as `a[999]` makes an array of 1000
+ * slots, and each nested index (`a[999][999]`) another one, so a few short
+ * keys could otherwise allocate far more memory than the body takes.
+ */
+const ARRAY_SLOTS_PER_PARAMETER = 100;
+
+// Past this index V8 keeps the elements of an array or object sparse
+const SPARSE_INDEX = 1024;
+
+interface ArraySlots {
+  /** The highest index counted under each key prefix. */
+  maxIndexByPrefix: Map<string, number>;
+  count: number;
+  limit: number;
+}
+
+/**
+ * Counts the array slots the numeric segments of a decoded key make "qs"
+ * allocate: a container (the part of the key before a segment) holds as many
+ * slots as its highest index plus one, whichever keys name it. Throws a 413
+ * once the body asks for more than its limit.
+ */
+function countArraySlots(key: string, slots: ArraySlots) {
+  for (
+    let open = key.indexOf('[');
+    open !== -1;
+    open = key.indexOf('[', open + 1)
+  ) {
+    const close = key.indexOf(']', open);
+    if (close === -1) {
+      return;
+    }
+    const segment = key.slice(open + 1, close);
+    const index = parseInt(segment, 10);
+    if (Number.isNaN(index) || String(index) !== segment) {
+      continue;
+    }
+    const prefix = key.slice(0, open);
+    const counted = slots.maxIndexByPrefix.get(prefix) ?? -1;
+    const highest = Math.min(index, SPARSE_INDEX);
+    if (highest > counted) {
+      slots.count += highest - counted;
+      slots.maxIndexByPrefix.set(prefix, highest);
+      if (slots.count > slots.limit) {
+        throw createHttpError(
+          413,
+          'too many array elements',
+          'parameters.too.many',
+        );
+      }
+    }
+  }
 }
 
 /**
