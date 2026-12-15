@@ -117,6 +117,8 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
           rawResponse.destroy();
         }
       }, REPLACED_END_TIMEOUT);
+      // No "close" follows if the client has left already
+      timer.unref();
       rawResponse.once('close', () => clearTimeout(timer));
       return;
     }

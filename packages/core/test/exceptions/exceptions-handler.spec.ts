@@ -411,6 +411,7 @@ describe('ExceptionsHandler', () => {
           });
 
           afterEach(() => {
+            vi.restoreAllMocks();
             vi.useRealTimers();
           });
 
@@ -432,6 +433,15 @@ describe('ExceptionsHandler', () => {
             vi.runAllTimers();
 
             expect(res.destroy).toHaveBeenCalledOnce();
+          });
+
+          it('should not keep the process alive for it', () => {
+            const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+
+            handler.next(getException(), new ExecutionContextHost([0, res]));
+
+            expect(setTimeoutSpy).toHaveBeenCalledOnce();
+            expect(setTimeoutSpy.mock.results[0].value.hasRef()).toBe(false);
           });
         });
       });
