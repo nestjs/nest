@@ -54,6 +54,13 @@ function resolveLimit(value: number | undefined, defaultValue: number) {
   return value == null || isNaN(value) ? defaultValue : value;
 }
 
+// The paths of the servers attached to each HTTP server, as engine.io
+// matches them
+const attachedPaths = new WeakMap<object, string[]>();
+// The HTTP server and path of each server attached to an HTTP server, to
+// free the path when the server closes
+const attachments = new WeakMap<Server, { httpServer: object; path: string }>();
+
 /**
  * @publicApi
  */
@@ -123,9 +130,58 @@ export class IoAdapter extends AbstractWsAdapter {
     const serverOptions =
       options && this.guardCors(this.guardAllowRequest(options));
     if (this.httpServer && port === 0) {
-      return new Server(this.httpServer, serverOptions);
+      const path = this.ensurePathDoesNotNest(this.httpServer, serverOptions);
+      const server = new Server(this.httpServer, serverOptions);
+      attachments.set(server, { httpServer: this.httpServer, path });
+      return server;
     }
     return new Server(port, serverOptions);
+  }
+
+  /**
+   * engine.io takes every request whose URL starts with its path, so the
+   * servers of gateways on one HTTP server whose paths nest ("/ws" and
+   * "/ws/admin", or none and "/socket.io") would both take a WebSocket
+   * handshake for the inner path, and the second one throws on the socket the
+   * first one has taken. Such gateways are refused here, when the application
+   * starts.
+   */
+  private ensurePathDoesNotNest(
+    httpServer: object,
+    options: Partial<ServerOptions> | undefined,
+  ) {
+    // The prefix engine.io matches requests with
+    const path =
+      (options?.path ?? '/socket.io').replace(/\/$/, '') +
+      (options?.addTrailingSlash !== false ? '/' : '');
+    let paths = attachedPaths.get(httpServer);
+    if (!paths) {
+      paths = [];
+      attachedPaths.set(httpServer, paths);
+    }
+    const nested = paths.find(
+      other => other.startsWith(path) || path.startsWith(other),
+    );
+    if (nested !== undefined) {
+      throw new Error(
+        `A gateway on path "${path}" cannot share the HTTP server with a gateway on path "${nested}", as one path lies under the other. Use namespaces, or paths that do not nest (e.g. "/ws" and "/ws-admin").`,
+      );
+    }
+    paths.push(path);
+    return path;
+  }
+
+  private releasePath(server: Server) {
+    const attachment = attachments.get(server);
+    if (!attachment) {
+      return;
+    }
+    attachments.delete(server);
+    const paths = attachedPaths.get(attachment.httpServer);
+    const index = paths?.indexOf(attachment.path) ?? -1;
+    if (index !== -1) {
+      paths!.splice(index, 1);
+    }
   }
 
   /**
@@ -390,6 +446,10 @@ export class IoAdapter extends AbstractWsAdapter {
   }
 
   public async close(server: Server): Promise<void> {
+    if (server instanceof Server) {
+      // A gateway created on the same HTTP server later may take the path
+      this.releasePath(server);
+    }
     if (server instanceof Server && !server.engine) {
       // Not attached to any port (see createWithoutListener()), and close()
       // would fail on the engine it does not have, so only the adapters of

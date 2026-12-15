@@ -838,6 +838,44 @@ describe('IoAdapter', () => {
     });
   });
 
+  describe('gateways on the HTTP server', () => {
+    const attach = (httpServer: object, ...paths: (string | undefined)[]) => {
+      const nestedAdapter = new IoAdapter(httpServer);
+      return paths.map(path =>
+        nestedAdapter.createIOServer(0, path ? ({ path } as any) : undefined),
+      );
+    };
+
+    it('should refuse a path that lies under another one', () => {
+      expect(() => attach(createServer(), '/ws', '/ws/admin')).toThrow(
+        /cannot share the HTTP server/,
+      );
+      expect(() => attach(createServer(), '/ws/admin', '/ws')).toThrow(
+        /cannot share the HTTP server/,
+      );
+    });
+
+    it('should refuse "/socket.io" next to the default path', () => {
+      expect(() =>
+        attach(createServer(), undefined, '/socket.io/events'),
+      ).toThrow(/cannot share the HTTP server/);
+    });
+
+    it('should accept paths that do not nest', () => {
+      const servers = attach(createServer(), '/ws', '/ws-admin', undefined);
+      expect(servers).toHaveLength(3);
+    });
+
+    it('should accept the path again once the server on it is closed', async () => {
+      const httpServer = createServer();
+      const closingAdapter = new IoAdapter(httpServer);
+      const [first] = attach(httpServer, '/ws');
+      await closingAdapter.close(first);
+
+      expect(() => attach(httpServer, '/ws/admin')).not.toThrow();
+    });
+  });
+
   describe('createWithoutListener', () => {
     it('should create a server that is not attached to any port', async () => {
       const server = adapter.createWithoutListener() as Server;
