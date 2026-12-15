@@ -1,5 +1,6 @@
 import { HttpException, IntrinsicException } from '@nestjs/common';
 import { isNil, isObject } from '@nestjs/common/utils/shared.utils.js';
+import { EventEmitter } from 'events';
 import createHttpError from 'http-errors';
 import { of, throwError } from 'rxjs';
 import { PassThrough } from 'stream';
@@ -390,6 +391,48 @@ describe('ExceptionsHandler', () => {
 
           expect(res.destroy).not.toHaveBeenCalled();
           expect(endSpy).toHaveBeenCalledWith(res);
+        });
+
+        // e.g. "compression" and "express-session", which end the response
+        // once the body is compressed or the session is saved
+        describe('and a middleware has replaced the end() of the response', () => {
+          let res: EventEmitter & {
+            writableEnded: boolean;
+            destroy: ReturnType<typeof vi.fn>;
+          };
+
+          beforeEach(() => {
+            vi.useFakeTimers();
+            res = Object.assign(new EventEmitter(), {
+              writableEnded: false,
+              destroy: vi.fn(),
+              end: vi.fn(),
+            });
+          });
+
+          afterEach(() => {
+            vi.useRealTimers();
+          });
+
+          it('should leave the response to end a little later', () => {
+            const endSpy = vi.spyOn(adapter, 'end');
+
+            handler.next(getException(), new ExecutionContextHost([0, res]));
+            expect(res.destroy).not.toHaveBeenCalled();
+            expect(endSpy).not.toHaveBeenCalled();
+
+            res.writableEnded = true;
+            res.emit('close');
+            expect(vi.getTimerCount()).toBe(0);
+            expect(res.destroy).not.toHaveBeenCalled();
+          });
+
+          it('should destroy a response that does not end', () => {
+            handler.next(getException(), new ExecutionContextHost([0, res]));
+            vi.runAllTimers();
+
+            expect(res.destroy).toHaveBeenCalledOnce();
+          });
         });
       });
     });
