@@ -225,6 +225,33 @@ describe('FileStreamInterceptor', () => {
     );
   });
 
+  it('should reject a file whose name holds a NUL before fileFilter', async () => {
+    const fileFilter = vi.fn((_req, _file, cb) => cb(null, true));
+    const target = new (FileStreamInterceptor('upload', { fileFilter }))();
+    const req = createFakeRequest([file('upload', 'x', 'a.\0txt')]);
+    await expect(
+      target.intercept(createContext(req, createReply()), handler),
+    ).rejects.toEqual(
+      new BadRequestException('Invalid file name', {
+        cause: new MultipartError('INVALID_FILE_NAME'),
+      }),
+    );
+    expect(fileFilter).not.toHaveBeenCalled();
+    expect(req.file).toBeUndefined();
+  });
+
+  it('should still report an unexpected field before checking the file name for a NUL', async () => {
+    const target = new (FileStreamInterceptor('upload'))();
+    const req = createFakeRequest([file('other', 'x', 'a.\0txt')]);
+    await expect(
+      target.intercept(createContext(req, createReply()), handler),
+    ).rejects.toEqual(
+      new BadRequestException('Unexpected file field - other', {
+        cause: new MultipartError('LIMIT_UNEXPECTED_FILE', 'other'),
+      }),
+    );
+  });
+
   describe('when the parser never finishes the form', () => {
     it('should fail once the client disconnects', async () => {
       const target = new (FileStreamInterceptor('upload'))();

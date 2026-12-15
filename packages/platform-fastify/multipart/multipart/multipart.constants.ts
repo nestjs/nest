@@ -16,9 +16,8 @@ export const multerExceptions = {
   MISSING_FIELD_NAME: 'Field name missing',
   LIMIT_FIELD_NESTING: 'Field name nesting too deep',
   LIMIT_FIELD_ARRAY_INDEX: 'Field name array index too large',
-  // A multer 2.4 code that platform-express's table lacks. Raised here for
-  // field names that would pollute a prototype, which multer accepts.
   INVALID_FIELD_NAME: 'Invalid field name',
+  INVALID_FILE_NAME: 'Invalid file name',
   // Not a multer code: multer never parses the text fields it receives.
   // Raised when the fields `@fastify/multipart` parsed as JSON go over
   // `limits.jsonFieldsSize`.

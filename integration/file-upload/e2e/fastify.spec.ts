@@ -289,6 +289,26 @@ describe('File upload (Fastify)', () => {
       rmSync(join(uploadDir, 'custom-a.txt'));
     });
 
+    it('should reject a NUL file name with 400 before diskStorage uses it', async () => {
+      const boundary = '----nestboundary';
+      const res = await http()
+        .post('/custom-disk')
+        .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+        .send(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="doc"; filename*=utf-8''a.%00txt\r\n` +
+            'Content-Type: text/plain\r\n\r\nabc\r\n' +
+            `--${boundary}--\r\n`,
+        );
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid file name',
+      });
+      expect(readdirSync(uploadDir)).toEqual([]);
+    });
+
     it('should apply the plugin limits when the route sets none', async () => {
       await http()
         .post('/plugin-limits')
