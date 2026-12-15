@@ -5,8 +5,10 @@ import {
   Injectable,
   Module,
   Scope,
+  SetMetadata,
   UseGuards,
 } from '@nestjs/common';
+import { ENTRY_PROVIDER_WATERMARK } from '@nestjs/common/constants.js';
 import { APP_GUARD } from '@nestjs/core';
 import { ExternalContextCreator } from '@nestjs/core/helpers/external-context-creator.js';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -117,4 +119,35 @@ describe('ExternalContextCreator with a plain provider as the host', () => {
       await moduleRef.close();
     },
   );
+});
+
+describe('ExternalContextCreator with an aliased entry provider as the host', () => {
+  @SetMetadata(ENTRY_PROVIDER_WATERMARK, true)
+  abstract class BaseResolver {}
+
+  @SetMetadata(ENTRY_PROVIDER_WATERMARK, true)
+  @Injectable()
+  class OrdersResolver extends BaseResolver {
+    @UseGuards(TransientDenyGuard)
+    orders() {
+      return 'orders';
+    }
+  }
+
+  it('should apply the transient guards built for the provider, not its alias', async () => {
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        { provide: BaseResolver, useExisting: OrdersResolver },
+        OrdersResolver,
+      ],
+    }).compile();
+    await moduleRef.init();
+    const resolver = moduleRef.get(OrdersResolver);
+    const handler = moduleRef
+      .get(ExternalContextCreator)
+      .create(resolver, resolver.orders, 'orders');
+
+    await expect(handler()).rejects.toBeInstanceOf(ForbiddenException);
+    await moduleRef.close();
+  });
 });

@@ -121,11 +121,14 @@ export class ExternalContextCreator {
       this.getHostModuleKey(instance, classRef, inquirerId) ||
       this.getContextModuleKey(classRef);
     // Transient enhancers are created per host, so those of a static entry
-    // provider can only be found with that provider as the inquirer.
+    // provider can only be found with that provider as the inquirer (not with
+    // an alias of it, which holds the same instance).
     const hostModule = this.modulesContainer.get(moduleKey);
     inquirerId ??=
       hostModule?.entryProviders.find(
-        item => item.token === classRef || item.instance === instance,
+        item =>
+          !item.isAlias &&
+          (item.token === classRef || item.instance === instance),
       )?.id ?? this.getHostController(hostModule, classRef, instance)?.id;
     const { argsLength, paramtypes, getParamsMetadata } = this.getMetadata<
       TParamsMetadata,
