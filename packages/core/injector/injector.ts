@@ -93,6 +93,12 @@ interface ResolutionContext {
    * is resolved for all of its consumers concurrently.
    */
   rootInquirer?: InstanceWrapper;
+  /**
+   * The signal of the load of a transient `inquirer` that this resolution
+   * belongs to. The wrapper's `settlementSignal` is the one of its latest load,
+   * which may belong to another resolution of the same provider.
+   */
+  inquirerSignal?: SettlementSignal;
 }
 
 /**
@@ -255,11 +261,14 @@ export class Injector {
     }
     try {
       const t0 = this.getNowTimestamp();
-      const localResolutionContext = this.createResolutionContext(
-        resolutionContext.contextId,
-        wrapper,
-        inquirerId,
-      );
+      const localResolutionContext: ResolutionContext = {
+        ...this.createResolutionContext(
+          resolutionContext.contextId,
+          wrapper,
+          inquirerId,
+        ),
+        inquirerSignal: settlementSignal,
+      };
       const callback = async (instances: unknown[], depth = 0) => {
         const properties = await this.resolveProperties(
           wrapper,
@@ -448,6 +457,7 @@ export class Injector {
         resolutionContext.inquirer,
         parentInquirer,
         resolutionContext.effectiveInquirerId,
+        resolutionContext.inquirerSignal,
       );
       return callback(deps);
     }
@@ -1110,6 +1120,7 @@ export class Injector {
         resolutionContext.inquirer,
         parentInquirer,
         resolutionContext.effectiveInquirerId,
+        resolutionContext.inquirerSignal,
       );
     }
     const properties = this.reflectProperties(wrapper.metatype as Type<any>);
@@ -1369,6 +1380,7 @@ export class Injector {
     inquirer?: InstanceWrapper,
     parentInquirer?: InstanceWrapper,
     inquirerId?: string,
+    inquirerSignal?: SettlementSignal,
   ): Promise<any[]> {
     const loads = metadata.map(async item =>
       this.resolveScopedComponentHost(
@@ -1377,6 +1389,7 @@ export class Injector {
         inquirer,
         parentInquirer,
         inquirerId,
+        inquirerSignal,
       ),
     );
     let hosts: Array<InstanceWrapper<any> | undefined>;
@@ -1418,6 +1431,7 @@ export class Injector {
     inquirer?: InstanceWrapper,
     parentInquirer?: InstanceWrapper,
     inquirerId?: string,
+    inquirerSignal?: SettlementSignal,
   ): Promise<PropertyDependency[]> {
     const loads = metadata.map(async ({ wrapper: item, key }) => ({
       key,
@@ -1427,6 +1441,7 @@ export class Injector {
         inquirer,
         parentInquirer,
         inquirerId,
+        inquirerSignal,
       ),
     }));
     let dependenciesHosts: Array<{
@@ -1683,12 +1698,14 @@ export class Injector {
    * Records that the load of the inquirer waits on the given host.
    */
   private insertSettlementRef(
-    { contextId, inquirer }: ResolutionContext,
+    { contextId, inquirer, inquirerSignal: loadSignal }: ResolutionContext,
     wrapper: InstanceWrapper,
     instanceHost: InstancePerContext<unknown>,
   ) {
+    // A transient inquirer is loaded once per consumer and context, possibly
+    // at the same time, so the edge belongs to the load of this resolution
     const inquirerSignal = inquirer?.isTransient
-      ? inquirer.settlementSignal
+      ? (loadSignal ?? inquirer.settlementSignal)
       : inquirer?.getInstanceByContextId(this.getContextId(contextId, inquirer))
           .settlementSignal;
     inquirerSignal?.insertRef(new HostSettlementRef(wrapper.id, instanceHost));
@@ -1973,19 +1990,24 @@ export class Injector {
       resolutionContext,
       parentInquirer,
     );
-    return this.createResolutionContext(
-      resolutionContext.contextId,
-      effectiveInquirer,
-      this.getEffectiveInquirerId(
-        dependency,
-        resolutionContext,
-        parentInquirer,
+    const isSameInquirer = effectiveInquirer === resolutionContext.inquirer;
+    return {
+      ...this.createResolutionContext(
+        resolutionContext.contextId,
+        effectiveInquirer,
+        this.getEffectiveInquirerId(
+          dependency,
+          resolutionContext,
+          parentInquirer,
+        ),
+        // The root inquirer is the one of `inquirer`
+        isSameInquirer ? resolutionContext.rootInquirer : undefined,
       ),
-      // The root inquirer is the one of `inquirer`
-      effectiveInquirer === resolutionContext.inquirer
-        ? resolutionContext.rootInquirer
+      // So is the load the resolution belongs to
+      inquirerSignal: isSameInquirer
+        ? resolutionContext.inquirerSignal
         : undefined,
-    );
+    };
   }
 
   private hasDenseCtorMetadata<T>(
@@ -2045,6 +2067,7 @@ export class Injector {
     inquirer?: InstanceWrapper,
     parentInquirer?: InstanceWrapper,
     inquirerId?: string,
+    inquirerSignal?: SettlementSignal,
   ) {
     return this.isInquirerRequest(item, parentInquirer)
       ? parentInquirer
@@ -2053,7 +2076,10 @@ export class Injector {
           item,
           this.getEffectiveResolutionContext(
             item,
-            this.createResolutionContext(contextId, inquirer, inquirerId),
+            {
+              ...this.createResolutionContext(contextId, inquirer, inquirerId),
+              inquirerSignal,
+            },
             parentInquirer,
           ),
         );
