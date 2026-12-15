@@ -447,6 +447,7 @@ export class Injector {
         resolutionContext.contextId,
         resolutionContext.inquirer,
         parentInquirer,
+        resolutionContext.effectiveInquirerId,
       );
       return callback(deps);
     }
@@ -1108,6 +1109,7 @@ export class Injector {
         resolutionContext.contextId,
         resolutionContext.inquirer,
         parentInquirer,
+        resolutionContext.effectiveInquirerId,
       );
     }
     const properties = this.reflectProperties(wrapper.metatype as Type<any>);
@@ -1366,6 +1368,7 @@ export class Injector {
     contextId: ContextId,
     inquirer?: InstanceWrapper,
     parentInquirer?: InstanceWrapper,
+    inquirerId?: string,
   ): Promise<any[]> {
     const loads = metadata.map(async item =>
       this.resolveScopedComponentHost(
@@ -1373,6 +1376,7 @@ export class Injector {
         contextId,
         inquirer,
         parentInquirer,
+        inquirerId,
       ),
     );
     let hosts: Array<InstanceWrapper<any> | undefined>;
@@ -1387,7 +1391,7 @@ export class Injector {
       const dependency = metadata[index];
       const effectiveInquirerId = this.getEffectiveInquirerId(
         dependency,
-        this.createResolutionContext(contextId, inquirer),
+        this.createResolutionContext(contextId, inquirer, inquirerId),
         parentInquirer,
       );
 
@@ -1413,6 +1417,7 @@ export class Injector {
     contextId: ContextId,
     inquirer?: InstanceWrapper,
     parentInquirer?: InstanceWrapper,
+    inquirerId?: string,
   ): Promise<PropertyDependency[]> {
     const loads = metadata.map(async ({ wrapper: item, key }) => ({
       key,
@@ -1421,6 +1426,7 @@ export class Injector {
         contextId,
         inquirer,
         parentInquirer,
+        inquirerId,
       ),
     }));
     let dependenciesHosts: Array<{
@@ -1437,7 +1443,7 @@ export class Injector {
     return dependenciesHosts.map(({ key, host }, index) => {
       const effectiveInquirerId = this.getEffectiveInquirerId(
         metadata[index].wrapper,
-        this.createResolutionContext(contextId, inquirer),
+        this.createResolutionContext(contextId, inquirer, inquirerId),
         parentInquirer,
       );
 
@@ -1893,16 +1899,20 @@ export class Injector {
     resolutionContext: ResolutionContext,
     parentInquirer: InstanceWrapper | undefined,
   ): string | undefined {
-    const { contextId, inquirer, effectiveInquirerId } = resolutionContext;
+    const { inquirer, effectiveInquirerId } = resolutionContext;
     if (
-      contextId === STATIC_CONTEXT &&
       dependency?.isTransient &&
       inquirer?.isTransient &&
-      parentInquirer
+      parentInquirer &&
+      // `INQUIRER` resolves to the parent inquirer, looked up by its own id
+      !this.isInquirerRequest(dependency, parentInquirer)
     ) {
       const baseInquirerId =
         effectiveInquirerId ?? this.getInquirerId(parentInquirer);
-      return `${baseInquirerId}:${inquirer.id}`;
+      return this.getTransientChainId(
+        `${baseInquirerId}:${inquirer.id}`,
+        dependency,
+      );
     }
 
     const effectiveInquirer = this.getEffectiveInquirer(
@@ -1911,6 +1921,25 @@ export class Injector {
       parentInquirer,
     );
     return this.getInquirerId(effectiveInquirer);
+  }
+
+  /**
+   * Whatever the context, a nested transient instance is stored under the
+   * ids of its consumers, outermost first (`<inquirer id>:<transient id>:...`),
+   * which gives every transient consumer an instance of its own. When the
+   * dependency is already one of those consumers, the providers are circular
+   * and the instance meant is the one being created further out: it is stored
+   * under the links that precede its own (a leading link under its own id).
+   */
+  private getTransientChainId(
+    chainId: string,
+    dependency: InstanceWrapper,
+  ): string {
+    const chain = chainId.split(':');
+    const index = chain.indexOf(dependency.id);
+    return index === -1
+      ? chainId
+      : chain.slice(0, Math.max(index, 1)).join(':');
   }
 
   private getStaticTransientResolutionContext(
@@ -2015,6 +2044,7 @@ export class Injector {
     contextId: ContextId,
     inquirer?: InstanceWrapper,
     parentInquirer?: InstanceWrapper,
+    inquirerId?: string,
   ) {
     return this.isInquirerRequest(item, parentInquirer)
       ? parentInquirer
@@ -2023,7 +2053,7 @@ export class Injector {
           item,
           this.getEffectiveResolutionContext(
             item,
-            this.createResolutionContext(contextId, inquirer),
+            this.createResolutionContext(contextId, inquirer, inquirerId),
             parentInquirer,
           ),
         );
