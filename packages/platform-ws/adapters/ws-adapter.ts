@@ -58,6 +58,12 @@ export type WsAdapterOptions = {
    * How many bytes may be queued for a client that does not read what it is
    * sent before it is disconnected. Set it to `0` to lift the limit.
    *
+   * The queue is measured when the client sends a message and when a handler
+   * replies to it. What a gateway sends by itself, e.g. a broadcast over
+   * `server.clients` or a push from `handleConnection()`, goes to `ws`
+   * directly and is not measured for a client that sends nothing: check
+   * `client.bufferedAmount` before sending to such clients.
+   *
    * @default 134217728 (128 MB)
    */
   maxSendBufferSize?: number;
