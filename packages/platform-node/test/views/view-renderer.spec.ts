@@ -132,6 +132,32 @@ describe('ViewRenderer', () => {
       );
     });
 
+    it('should not take ejs options from the data of a view', async () => {
+      write('views/index.ejs', 'Hello <%= name %>!');
+      renderer.setEngine({ engine: { ejs }, root: views, production: true });
+
+      await expect(
+        renderer.render('index', { name: 'Nest', delimiter: '?' }),
+      ).resolves.toBe('Hello Nest!');
+      // Neither for that render nor for the next, from the cache
+      await expect(renderer.render('index', { name: 'Nest' })).resolves.toBe(
+        'Hello Nest!',
+      );
+    });
+
+    it('should still give ejs the options of the engine', async () => {
+      write('views/index.ejs', 'Hello <?= name ?>!');
+      renderer.setEngine({
+        engine: { ejs },
+        root: views,
+        options: { delimiter: '?' },
+      });
+
+      await expect(renderer.render('index', { name: 'Nest' })).resolves.toBe(
+        'Hello Nest!',
+      );
+    });
+
     it('should render with handlebars, through its compile() function', async () => {
       write('views/index.hbs', 'Hello {{name}}!');
       renderer.setEngine({ engine: { handlebars }, root: views });
