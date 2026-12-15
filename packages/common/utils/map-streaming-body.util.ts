@@ -64,6 +64,18 @@ export function mapStreamingBody(
 
 const ignoreError = () => undefined;
 
+/**
+ * Starts to read a web stream that is about to be cancelled unread, as the
+ * router does: one that Node.js builds over a Node.js stream (e.g.
+ * `ReadableStream.from(readable)`) neither destroys that stream nor listens for
+ * its 'error' when it is cancelled before that. A turn of the event loop is
+ * enough, so a stream that went quiet is not waited for.
+ */
+async function startReading(reader: ReadableStreamDefaultReader) {
+  reader.read().catch(ignoreError);
+  await new Promise(resolve => setImmediate(resolve));
+}
+
 function listenForStreamError(body: any) {
   if (
     isFunction(body.on) &&
@@ -87,9 +99,16 @@ function isBinary(value: unknown): boolean {
 function openStreamingBody(body: any): BodyIterator {
   if (isFunction(body.getReader)) {
     const reader = body.getReader();
+    let isRead = false;
     return {
-      next: () => reader.read(),
+      next: () => {
+        isRead = true;
+        return reader.read();
+      },
       return: async value => {
+        if (!isRead) {
+          await startReading(reader);
+        }
         await reader.cancel();
         return { done: true, value };
       },

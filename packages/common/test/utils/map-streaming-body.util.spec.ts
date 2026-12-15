@@ -141,6 +141,23 @@ describe('mapStreamingBody', () => {
     expect(body.errored).toBeInstanceOf(Error);
   });
 
+  it('should release a Node.js stream wrapped in a ReadableStream that it stops unread', async () => {
+    // As `fs.createReadStream()` does for a file that does not exist
+    const error = new Error('ENOENT');
+    const stream = new Readable({
+      objectMode: true,
+      construct: callback => setImmediate(callback, error),
+      read() {},
+    });
+    const mapped = mapStreamingBody(ReadableStream.from(stream), project);
+
+    // The router, which stops it, ignores a failure to stop it
+    await mapped.return().catch(() => undefined);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(stream.errored).toBe(error);
+  });
+
   it('should still fail a read of a Readable that fails', async () => {
     const body = new Readable({ objectMode: true, read() {} });
     const mapped = mapStreamingBody(body, project);

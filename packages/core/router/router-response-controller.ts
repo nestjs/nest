@@ -308,7 +308,8 @@ export class RouterResponseController {
       return reply();
     }
     const rawRequest = (request as any).raw ?? request;
-    // A HEAD response has no body, so a handler's generator is not even started.
+    // A HEAD response has no body, so a handler's generator is not even started
+    // (one wrapped in a web stream is, see `startReading`).
     // Fastify gets an empty stream rather than an empty body, which would reset
     // the Content-Length of the Response to 0.
     if (rawRequest.method === 'HEAD') {
