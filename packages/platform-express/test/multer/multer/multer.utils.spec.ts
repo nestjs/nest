@@ -23,6 +23,7 @@ import {
 import { MulterOptions } from '../../../multer/interfaces/multer-options.interface';
 import { markRejectedByPipes } from '@nestjs/core/router/rejected-by-pipes';
 import { lastValueFrom, throwError } from 'rxjs';
+import { tmpdir } from 'os';
 import * as sinon from 'sinon';
 import { PassThrough, Readable, Writable } from 'stream';
 
@@ -196,6 +197,116 @@ describe('applyDefaultLimits', () => {
           ),
         ),
       ).to.be.rejectedWith(error);
+    });
+  });
+
+  describe('storage', () => {
+    const file: any = { fieldname: 'f' };
+    const handleFileWith = (_handleFile: Function) =>
+      new Promise<unknown[]>(resolve =>
+        applyDefaultLimits({
+          storage: { _handleFile, _removeFile: sinon.spy() },
+        }).storage._handleFile({}, file, (...args: unknown[]) => resolve(args)),
+      );
+
+    it('should keep what the engine calls back with', async () => {
+      const info = { path: '/tmp/f' };
+      expect(
+        await handleFileWith((_req: any, _file: any, cb: Function) =>
+          cb(null, info),
+        ),
+      ).to.deep.equal([null, info]);
+    });
+
+    it('should pass what the engine throws to its callback', async () => {
+      const error = new Error('nope');
+      expect(
+        await handleFileWith(() => {
+          throw error;
+        }),
+      ).to.deep.equal([error]);
+    });
+
+    it('should pass what an async engine rejects with to its callback', async () => {
+      const error = new Error('nope');
+      expect(
+        await handleFileWith(async () => {
+          throw error;
+        }),
+      ).to.deep.equal([error]);
+    });
+
+    it('should call back once', () => {
+      const callback = sinon.spy();
+      applyDefaultLimits({
+        storage: {
+          _handleFile: (_req: any, _file: any, cb: Function) => {
+            cb(null, {});
+            cb(new Error('again'));
+          },
+        },
+      }).storage._handleFile({}, file, callback);
+      expect(callback.callCount).to.equal(1);
+      expect(callback.calledWith(null, {})).to.be.true;
+    });
+
+    it("should call the engine's methods on the engine", () => {
+      class Engine {
+        #files: unknown[] = [];
+        _handleFile(_req: any, file: any, cb: Function) {
+          this.#files.push(file);
+          cb(null, {});
+        }
+        _removeFile(_req: any, file: any, cb: Function) {
+          this.#files.splice(this.#files.indexOf(file), 1);
+          cb(null);
+        }
+        get count() {
+          return this.#files.length;
+        }
+      }
+      const engine = new Engine();
+      const { storage } = applyDefaultLimits({ storage: engine });
+      const callback = sinon.spy();
+      storage._handleFile({}, file, callback);
+      expect(engine.count).to.equal(1);
+      storage._removeFile({}, file, callback);
+      expect(engine.count).to.equal(0);
+      expect(callback.callCount).to.equal(2);
+    });
+
+    it('should fail the request when disk storage cannot create the file, with multer', async () => {
+      const boundary = 'nestjs';
+      const body =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="f"; filename="a.txt"\r\n` +
+        `Content-Type: text/plain\r\n\r\n` +
+        `x\r\n` +
+        `--${boundary}--\r\n`;
+      const req = Object.assign(Readable.from([Buffer.from(body)]), {
+        headers: {
+          'content-type': `multipart/form-data; boundary=${boundary}`,
+          'content-length': String(Buffer.byteLength(body)),
+        },
+      });
+      const options = applyDefaultLimits({
+        storage: multer.diskStorage({
+          destination: tmpdir(),
+          // A name the file system refuses.
+          filename: (_req, _file, cb) => cb(null, 'a\0.txt'),
+        }),
+      });
+      await expect(
+        new Promise<void>((resolve, reject) =>
+          (multer as any)(options).single('f')(
+            req as any,
+            {} as any,
+            (err?: any) => (err ? reject(err) : resolve()),
+          ),
+        ),
+      ).to.eventually.be.rejected.and.include({
+        code: 'ERR_INVALID_ARG_VALUE',
+      });
     });
   });
 
