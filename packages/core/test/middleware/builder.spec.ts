@@ -14,6 +14,7 @@ import {
 } from '../../../common/index.js';
 import { MiddlewareConfigProxy } from '../../../common/interfaces/index.js';
 import { ApplicationConfig } from '../../application-config.js';
+import { InvalidMiddlewareConfigurationException } from '../../errors/exceptions/invalid-middleware-configuration.exception.js';
 import { NestContainer } from '../../injector/container.js';
 import { MiddlewareBuilder } from '../../middleware/builder.js';
 import { RouteInfoPathExtractor } from '../../middleware/route-info-path-extractor.js';
@@ -80,6 +81,28 @@ describe('MiddlewareBuilder', () => {
                 },
               ],
             },
+          ]);
+        });
+
+        it('should throw when a middleware is neither a class nor a function', () => {
+          class AuthMiddleware {
+            use(req: unknown, res: unknown, next: () => void) {}
+          }
+          const invalidMiddleware: any[] = [
+            new AuthMiddleware(),
+            { default: (req: unknown, res: unknown, next: () => void) => {} },
+            [[AuthMiddleware]],
+          ];
+          for (const middleware of invalidMiddleware) {
+            expect(() => builder.apply(middleware).forRoutes(Test)).toThrow(
+              InvalidMiddlewareConfigurationException,
+            );
+          }
+          expect(builder.build()).toEqual([]);
+
+          builder.apply(AuthMiddleware, undefined!, [null!]).forRoutes(route);
+          expect(builder.build()).toEqual([
+            { middleware: [AuthMiddleware], forRoutes: [route] },
           ]);
         });
 

@@ -8,6 +8,7 @@ import {
 import { EXCEPTION_FILTERS_METADATA } from '@nestjs/common/constants.js';
 import { addLeadingSlash } from '@nestjs/common/utils/shared.utils.js';
 import { pathToRegexp } from 'path-to-regexp';
+import { InvalidMiddlewareConfigurationException } from '../../errors/exceptions/invalid-middleware-configuration.exception.js';
 import {
   assignToken,
   filterMiddleware,
@@ -159,6 +160,29 @@ describe('middleware utils', () => {
     });
     it('should return filtered middleware', () => {
       expect(filterMiddleware(middleware, [], noopAdapter)).toHaveLength(2);
+    });
+    it('should leave out falsy entries', () => {
+      const isDev = false;
+      middleware = [isDev && Test, fnMiddleware, 0, ''];
+      expect(filterMiddleware(middleware, [], noopAdapter)).toHaveLength(1);
+    });
+    it('should throw when an entry is neither a class nor a function', () => {
+      const invalidMiddleware: [any, string][] = [
+        [new Test(), 'an instance of Test'],
+        [{ default: fnMiddleware }, 'an object'],
+        [{ use: fnMiddleware }, 'an object'],
+        [Promise.resolve(Test), 'a promise'],
+        [[fnMiddleware], 'an array'],
+        ['Test', 'Test'],
+      ];
+      for (const [item, description] of invalidMiddleware) {
+        const filter = () =>
+          filterMiddleware([fnMiddleware, item], [], noopAdapter);
+        expect(filter).toThrow(InvalidMiddlewareConfigurationException);
+        expect(filter).toThrow(
+          `apply() got ${description}, which is not a middleware class or function.`,
+        );
+      }
     });
     const expectSkippedOnlyForExactMatches = (adapter: NoopHttpAdapter) => {
       vi.spyOn(adapter, 'getRequestMethod').mockReturnValue('GET');

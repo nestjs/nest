@@ -7,6 +7,8 @@ import {
 import { iterate } from 'iterare';
 import { type Token, parse, pathToRegexp } from 'path-to-regexp';
 import { uid } from 'uid';
+import { InvalidMiddlewareConfigurationException } from '../errors/exceptions/invalid-middleware-configuration.exception.js';
+import { describeEnhancer } from '../helpers/assert-enhancer.js';
 import { ExcludeRouteMetadata } from '../router/interfaces/exclude-route-metadata.interface.js';
 import { LegacyRouteConverter } from '../router/legacy-route-converter.js';
 import {
@@ -256,7 +258,7 @@ export const filterMiddleware = <T extends Function | Type<any> = any>(
       : undefined;
   return iterate([])
     .concat(middleware)
-    .filter(isFunction)
+    .filter(isMiddlewareToApply)
     .map((item: T) =>
       mapToClass(
         item,
@@ -268,6 +270,26 @@ export const filterMiddleware = <T extends Function | Type<any> = any>(
       ),
     )
     .toArray();
+};
+
+/**
+ * Decides what happens to one entry given to `apply()`. A class or function
+ * is kept as the middleware to bind, and a falsy entry is skipped (as in
+ * `isDev && DevMiddleware`). Every other value, such as an instance of a
+ * middleware class or the `{ default: fn }` object an ES module gets when it
+ * imports a CommonJS module, throws: skipping it would serve the routes it
+ * was bound to without the middleware, without a word.
+ */
+const isMiddlewareToApply = (middleware: unknown): middleware is Function => {
+  if (!middleware) {
+    return false;
+  }
+  if (isFunction(middleware)) {
+    return true;
+  }
+  throw new InvalidMiddlewareConfigurationException(
+    `apply() got ${describeEnhancer(middleware)}, which is not a middleware class or function.`,
+  );
 };
 
 export const mapToClass = <T extends Function | Type<any>>(
