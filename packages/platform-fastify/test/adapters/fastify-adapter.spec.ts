@@ -3463,6 +3463,28 @@ describe('FastifyAdapter', () => {
       },
     );
 
+    it('should apply the options a promise delegator resolves with', async () => {
+      const res = await serve({
+        delegator: async _req => ({ origin: 'https://shop.example' }),
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['access-control-allow-origin']).toBe(
+        'https://shop.example',
+      );
+    });
+
+    it('should fail the request when a promise delegator rejects', async () => {
+      const res = await serve({
+        delegator: async _req => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+
+      expect(res.statusCode).toBe(500);
+      expect(res.body).toContain('Tenant lookup failed');
+    });
+
     it('should fail the request when an async delegator rejects', async () => {
       const response = await serve({
         delegator: async (_req: any, _callback: any) => {
