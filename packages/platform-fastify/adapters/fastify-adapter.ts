@@ -1459,12 +1459,13 @@ export class FastifyAdapter<
     this.instance.register(registerCors as any);
   }
 
-  // `@fastify/cors` drops the promise an async delegator returns, so a
-  // rejection before it calls back (e.g. a tenant lookup that fails) would
-  // hang the request and escape as an unhandled rejection. Forward it to
-  // the callback instead, as the Express adapter does; a rejection after
-  // the callback can only be logged. The wrapper keeps two parameters,
-  // which is how the plugin tells a callback delegator from a promise one.
+  // `@fastify/cors` drops the promise an async callback delegator returns,
+  // so a rejection before it calls back (e.g. a tenant lookup that fails)
+  // would hang the request and escape as an unhandled rejection. Forward it
+  // to the callback instead, as the Express adapter does; a rejection after
+  // the callback can only be logged. Only callback delegators are wrapped:
+  // the plugin tells them from promise delegators by arity, and it already
+  // forwards a promise delegator's resolved options and rejection itself.
   private observeCorsDelegator(options?: FastifyCorsOptions) {
     const logger = this.logger;
     const observe = (delegator: Function) =>
@@ -1494,7 +1495,11 @@ export class FastifyAdapter<
         ? (observe(options as Function) as FastifyCorsOptions)
         : options;
     }
-    if (options && isFunction(options.delegator)) {
+    if (
+      options &&
+      isFunction(options.delegator) &&
+      (options.delegator as Function).length >= 2
+    ) {
       return { ...options, delegator: observe(options.delegator) };
     }
     return options;
