@@ -1015,6 +1015,17 @@ describe('ServerRedis', () => {
         expect(result).toEqual(untypedServer.options.retryDelay);
       });
     });
+    describe('when the options are numeric strings', () => {
+      it('should use them as numbers', () => {
+        untypedServer.options = {};
+        untypedServer.isManuallyClosed = false;
+        untypedServer.options.retryAttempts = '3';
+        untypedServer.options.retryDelay = '1000';
+
+        expect(server.createRetryStrategy(2)).toBe(1000);
+        expect(server.createRetryStrategy(4)).toBeUndefined();
+      });
+    });
   });
   describe('handleEvent', () => {
     const channel = 'test';

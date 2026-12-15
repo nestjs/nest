@@ -30,6 +30,7 @@ import {
 import { MqttRecord } from '../record-builders/mqtt.record-builder.js';
 import { MqttRecordSerializer } from '../serializers/mqtt-record.serializer.js';
 import { Server } from './server.js';
+import { toNumericOption } from '../utils/numeric-option.utils.js';
 import { isObject, isString, isUndefined } from '@nestjs/common/internal';
 
 const INFINITE_CONNECTION_ATTEMPTS = -1;
@@ -456,10 +457,12 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     client.on(MqttEventsMap.ERROR, (err: unknown) => {
       this.logger.error(err);
 
-      const maxConnectionAttempts = this.getOptionsProp(
-        this.options,
-        'maxConnectionAttempts',
-        INFINITE_CONNECTION_ATTEMPTS,
+      const maxConnectionAttempts = toNumericOption(
+        this.getOptionsProp(
+          this.options,
+          'maxConnectionAttempts',
+          INFINITE_CONNECTION_ATTEMPTS,
+        ),
       );
       // The limit bounds the initial connection only. Once the server has
       // connected, mqtt.js reconnects indefinitely and errors are just logged,

@@ -42,6 +42,7 @@ import {
 } from '../interfaces/packet.interface.js';
 import { RmqRecordSerializer } from '../serializers/rmq-record.serializer.js';
 import { Server } from './server.js';
+import { toNumericOption } from '../utils/numeric-option.utils.js';
 import {
   isFunction,
   isNil,
@@ -235,10 +236,12 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
       });
     });
 
-    const maxConnectionAttempts = this.getOptionsProp(
-      this.options,
-      'maxConnectionAttempts',
-      INFINITE_CONNECTION_ATTEMPTS,
+    const maxConnectionAttempts = toNumericOption(
+      this.getOptionsProp(
+        this.options,
+        'maxConnectionAttempts',
+        INFINITE_CONNECTION_ATTEMPTS,
+      ),
     );
 
     this.registerConnectListener();

@@ -16,6 +16,7 @@ import {
   WritePacket,
 } from '../interfaces/index.js';
 import { ClientProxy } from './client-proxy.js';
+import { toNumericOption } from '../utils/numeric-option.utils.js';
 import { Logger } from '@nestjs/common';
 import { isNumber, isString, loadPackage } from '@nestjs/common/internal';
 
@@ -331,17 +332,22 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     if (this.isManuallyClosed) {
       return undefined;
     }
-    if (!this.getOptionsProp(this.options, 'retryAttempts')) {
+    const retryAttempts = toNumericOption(
+      this.getOptionsProp(this.options, 'retryAttempts'),
+    );
+    if (!retryAttempts) {
       this.logger.error(
         'Redis connection closed and retry attempts not specified',
       );
       return;
     }
-    if (times > this.getOptionsProp(this.options, 'retryAttempts', 0)) {
+    if (times > retryAttempts) {
       this.logger.error('Retry time exhausted');
       return;
     }
-    return this.getOptionsProp(this.options, 'retryDelay', 5000);
+    return toNumericOption(
+      this.getOptionsProp(this.options, 'retryDelay', 5000),
+    );
   }
 
   public createResponseCallback(): (

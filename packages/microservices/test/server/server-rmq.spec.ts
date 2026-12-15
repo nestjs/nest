@@ -197,6 +197,18 @@ describe('ServerRMQ', () => {
         await new Promise(resolve => setImmediate(resolve));
         expect(listenCallback).toHaveBeenCalledExactlyOnceWith(connectionError);
       });
+      it('should apply a limit that is a numeric string', async () => {
+        untypedServer.options = { maxConnectionAttempts: '2' };
+
+        await server.listen(listenCallback);
+        client.emit('connectFailed', { err: new Error('first attempt') });
+        await new Promise(resolve => setImmediate(resolve));
+        expect(listenCallback).not.toHaveBeenCalled();
+
+        client.emit('connectFailed', { err: connectionError });
+        await new Promise(resolve => setImmediate(resolve));
+        expect(listenCallback).toHaveBeenCalledExactlyOnceWith(connectionError);
+      });
       it('should count the attempts of a later listen() from zero', async () => {
         untypedServer.options = { maxConnectionAttempts: 2 };
         await server.listen(listenCallback);

@@ -1495,6 +1495,17 @@ describe('ClientRedis', () => {
         expect(result).toEqual(untypedClient.options.retryDelay);
       });
     });
+    describe('when the options are numeric strings', () => {
+      it('should use them as numbers', () => {
+        untypedClient.options = {};
+        untypedClient.isManuallyClosed = false;
+        untypedClient.options.retryAttempts = '3';
+        untypedClient.options.retryDelay = '1000';
+
+        expect(client.createRetryStrategy(2)).toBe(1000);
+        expect(client.createRetryStrategy(4)).toBeUndefined();
+      });
+    });
   });
   describe('dispatchEvent', () => {
     const msg = { pattern: 'pattern', data: 'data' };

@@ -19,6 +19,7 @@ import {
   TransportId,
 } from '../interfaces/index.js';
 import { Server } from './server.js';
+import { toNumericOption } from '../utils/numeric-option.utils.js';
 import { isNil, isUndefined } from '@nestjs/common/internal';
 
 // To enable type safety for Redis. This cant be uncommented by default
@@ -426,17 +427,22 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
     if (this.isManuallyClosed) {
       return undefined;
     }
-    if (!this.getOptionsProp(this.options, 'retryAttempts')) {
+    const retryAttempts = toNumericOption(
+      this.getOptionsProp(this.options, 'retryAttempts'),
+    );
+    if (!retryAttempts) {
       this.logger.error(
         'Redis connection closed and retry attempts not specified',
       );
       return;
     }
-    if (times > this.getOptionsProp(this.options, 'retryAttempts', 0)) {
+    if (times > retryAttempts) {
       this.logger.error(`Retry time exhausted`);
       return;
     }
-    return this.getOptionsProp(this.options, 'retryDelay', 5000);
+    return toNumericOption(
+      this.getOptionsProp(this.options, 'retryDelay', 5000),
+    );
   }
 
   public unwrap<T>(): T {

@@ -154,6 +154,24 @@ describe('ServerMqtt', () => {
         expect(callbackSpy).toHaveBeenCalledExactlyOnceWith(error);
       });
 
+      it('should apply a limit that is a numeric string', async () => {
+        const error = new Error('second failure');
+        const serverWithStringLimit = new ServerMqtt({
+          maxConnectionAttempts: '2',
+        } as any);
+        vi.spyOn(serverWithStringLimit, 'createMqttClient').mockImplementation(
+          () => emitter,
+        );
+
+        await serverWithStringLimit.listen(callbackSpy);
+        emitter.emit('error', new Error('first failure'));
+        expect(callbackSpy).not.toHaveBeenCalled();
+
+        emitter.emit('error', error);
+        expect(endAsyncSpy).toHaveBeenCalledOnce();
+        expect(callbackSpy).toHaveBeenCalledExactlyOnceWith(error);
+      });
+
       it('should not call the callback twice when the connection succeeds first', async () => {
         await serverWithOptions.listen(callbackSpy);
         emitter.emit('connect');
