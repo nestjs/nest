@@ -1,6 +1,8 @@
 import { StreamableFile } from '@nestjs/common';
 import { expect } from 'chai';
 import { createReadStream } from 'fs';
+import * as net from 'net';
+import type { AddressInfo } from 'net';
 import { join } from 'path';
 import { Readable } from 'stream';
 import { FastifyAdapter } from '../../adapters/fastify-adapter';
@@ -185,6 +187,50 @@ describe('FastifyAdapter HEAD requests', () => {
       expect(response.statusCode).to.equal(200);
       expect(response.headers.trailer).to.equal('Content-MD5');
       expect(response.payload).to.equal('data');
+    });
+
+    for (const [name, createBody] of [
+      ['a stream', () => Readable.from([Buffer.from('data')])],
+      ['a web Response', () => new Response('data')],
+    ] as const) {
+      it(`should keep the header of ${name}`, async () => {
+        serve(reply => adapter.reply(reply, createBody()));
+
+        const response = await adapter.inject({ method: 'GET', url: '/' });
+
+        expect(response.statusCode).to.equal(200);
+        expect(response.headers.trailer).to.equal('Content-MD5');
+        expect(response.payload).to.equal('data');
+      });
+    }
+
+    it('should send a file to an HTTP/1.0 client without the header', async () => {
+      serve(reply =>
+        adapter.reply(
+          reply,
+          new StreamableFile(Readable.from([Buffer.from('data')])),
+        ),
+      );
+      await new Promise<void>(resolve =>
+        adapter.listen(0, '127.0.0.1', () => resolve()),
+      );
+      const { port } = adapter.getHttpServer().address() as AddressInfo;
+
+      const raw = await new Promise<string>((resolve, reject) => {
+        let data = '';
+        net
+          .connect(port, '127.0.0.1', function () {
+            this.write('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n');
+          })
+          .setEncoding('utf8')
+          .on('data', (chunk: string) => (data += chunk))
+          .on('end', () => resolve(data))
+          .on('error', reject);
+      });
+
+      expect(raw).to.match(/^HTTP\/1\.1 200 OK\r\n/);
+      expect(raw).to.not.match(/^Trailer:/im);
+      expect(raw.endsWith('\r\n\r\ndata')).to.be.true;
     });
   });
 });

@@ -8,6 +8,7 @@ import { expect } from 'chai';
 import { EventEmitter } from 'events';
 import * as express from 'express';
 import * as http from 'http';
+import * as net from 'net';
 import type { AddressInfo } from 'net';
 import * as sinon from 'sinon';
 import { PassThrough, Readable, Writable } from 'stream';
@@ -187,6 +188,38 @@ describe('ExpressAdapter', () => {
         );
         expect(response.headers.trailer).to.equal('Content-MD5');
         expect(response.trailers).to.deep.equal({ 'content-md5': 'abc' });
+      });
+
+      it('should send a file to an HTTP/1.0 client without the header', async () => {
+        serve(res =>
+          expressAdapter.reply(
+            res,
+            new StreamableFile(Readable.from([Buffer.from('data')])),
+          ),
+        );
+
+        const raw = await new Promise<string>((resolve, reject) => {
+          const server = expressAdapter
+            .getInstance()
+            .listen(0, '127.0.0.1', () => {
+              const { port } = server.address() as AddressInfo;
+              let data = '';
+              net
+                .connect(port, '127.0.0.1', function () {
+                  this.write('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n');
+                })
+                .setEncoding('utf8')
+                .on('data', (chunk: string) => (data += chunk))
+                .on('end', () => {
+                  server.close();
+                  resolve(data);
+                })
+                .on('error', reject);
+            });
+        });
+        expect(raw).to.match(/^HTTP\/1\.1 200 OK\r\n/);
+        expect(raw).to.not.match(/^Trailer:/im);
+        expect(raw.endsWith('\r\n\r\ndata')).to.be.true;
       });
     });
 
