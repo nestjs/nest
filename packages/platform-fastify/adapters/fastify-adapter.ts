@@ -1408,7 +1408,7 @@ export class FastifyAdapter<
         import('@fastify/cors') as unknown as Parameters<
           TInstance['register']
         >[0],
-        options,
+        this.observeCorsDelegator(options),
       );
       return;
     }
@@ -1438,10 +1438,11 @@ export class FastifyAdapter<
       // As `register()` would, call a function that takes the instance for
       // the options; one that takes `(request, callback)` is the options
       // delegate of `@fastify/cors` (and the `cors` option)
-      const corsOptions =
+      const corsOptions = this.observeCorsDelegator(
         isFunction(options) && (options as Function).length < 2
           ? (options as Function)(instance)
-          : options;
+          : options,
+      );
       await new Promise<void>((resolve, reject) =>
         (fastifyCors as unknown as FastifyPluginCallback<FastifyCorsOptions>)(
           corsInstance as unknown as FastifyInstance,
@@ -1456,6 +1457,52 @@ export class FastifyAdapter<
       [Symbol.for('fastify.display-name')]: 'nestjs-cors',
     });
     this.instance.register(registerCors as any);
+  }
+
+  // `@fastify/cors` drops the promise an async callback delegator returns,
+  // so a rejection before it calls back (e.g. a tenant lookup that fails)
+  // would hang the request and escape as an unhandled rejection. Forward it
+  // to the callback instead, as the Express adapter does; a rejection after
+  // the callback can only be logged. Only callback delegators are wrapped:
+  // the plugin tells them from promise delegators by arity, and it already
+  // forwards a promise delegator's resolved options and rejection itself.
+  private observeCorsDelegator(options?: FastifyCorsOptions) {
+    const logger = this.logger;
+    const observe = (delegator: Function) =>
+      function (this: unknown, req: unknown, callback: Function) {
+        let completed = false;
+        const callbackOnce = (err: Error | null, value?: unknown) => {
+          if (completed) {
+            if (err) {
+              logger.error(err);
+            }
+            return;
+          }
+          completed = true;
+          callback(err, value);
+        };
+        const result = delegator.call(this, req, callbackOnce);
+        if (result && typeof result.then === 'function') {
+          result.then(undefined, (err: unknown) =>
+            callbackOnce(
+              err instanceof Error ? err : new Error('CORS delegator failed'),
+            ),
+          );
+        }
+      };
+    if (isFunction(options)) {
+      return (options as Function).length >= 2
+        ? (observe(options as Function) as FastifyCorsOptions)
+        : options;
+    }
+    if (
+      options &&
+      isFunction(options.delegator) &&
+      (options.delegator as Function).length >= 2
+    ) {
+      return { ...options, delegator: observe(options.delegator) };
+    }
+    return options;
   }
 
   /**

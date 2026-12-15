@@ -3464,4 +3464,121 @@ describe('FastifyAdapter', () => {
       expect(register).toHaveBeenCalledOnce();
     });
   });
+
+  describe('enableCors', () => {
+    const serve = async (options: any) => {
+      fastifyAdapter.initHttpServer();
+      fastifyAdapter.enableCors(options);
+      fastifyAdapter.get('/', (_req, res) => {
+        res.send({ ok: true });
+      });
+      const instance = fastifyAdapter.getInstance();
+      await instance.ready();
+      return instance.inject({
+        method: 'GET',
+        url: '/',
+        headers: { origin: 'https://example.com' },
+      });
+    };
+
+    afterEach(async () => {
+      await fastifyAdapter.close();
+    });
+
+    it(
+      'should apply the options an async delegator calls back with',
+      async () => {
+        const response = await serve({
+          delegator: async (_req: any, callback: any) => {
+            callback(null, { origin: 'https://example.com' });
+          },
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(response.headers['access-control-allow-origin']).toBe(
+          'https://example.com',
+        );
+      },
+    );
+
+    it('should apply the options a promise delegator resolves with', async () => {
+      const res = await serve({
+        delegator: async _req => ({ origin: 'https://shop.example' }),
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['access-control-allow-origin']).toBe(
+        'https://shop.example',
+      );
+    });
+
+    it('should fail the request when a promise delegator rejects', async () => {
+      const res = await serve({
+        delegator: async _req => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+
+      expect(res.statusCode).toBe(500);
+      expect(res.body).toContain('Tenant lookup failed');
+    });
+
+    it('should fail the request when an async delegator rejects', async () => {
+      const response = await serve({
+        delegator: async (_req: any, _callback: any) => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+
+      expect(response.statusCode).toBe(500);
+      expect(response.body).toContain('Tenant lookup failed');
+    });
+
+    it(
+      'should fail the request when an async delegator passed as options rejects',
+      async () => {
+        const response = await serve(
+          async (_req: any, _callback: any) => {
+            throw new Error('Tenant lookup failed');
+          },
+        );
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body).toContain('Tenant lookup failed');
+      },
+    );
+
+    it(
+      'should fail the request when an async delegator rejects on a later hook',
+      async () => {
+        const response = await serve({
+          hook: 'preHandler',
+          delegator: async (_req: any, _callback: any) => {
+            throw new Error('Tenant lookup failed');
+          },
+        });
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body).toContain('Tenant lookup failed');
+      },
+    );
+
+    it('should log a rejection after the delegator called back', async () => {
+      const errorSpy = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      const response = await serve({
+        delegator: async (_req: any, callback: any) => {
+          callback(null, { origin: 'https://example.com' });
+          throw new Error('Tenant lookup failed');
+        },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(response.statusCode).toBe(200);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'Tenant lookup failed' }),
+      );
+    });
+  });
 });
