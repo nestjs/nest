@@ -175,11 +175,13 @@ describe('WsAdapter allowRequest', () => {
     return { adapter, warn };
   };
 
-  it('should warn that a gateway with only "allowRequest" checks no client', async () => {
-    const { adapter, warn } = create({ allowRequest: () => undefined });
+  it('should refuse a gateway with only "allowRequest"', async () => {
+    const adapter = new WsAdapter(createServer());
+    vi.spyOn(adapter['logger'], 'error').mockImplementation(() => undefined);
 
-    expect(warn).toHaveBeenCalledOnce();
-    expect(warn.mock.calls[0][0]).toMatch(/does not call "allowRequest"/);
+    expect(() =>
+      adapter.create(0, { path: '/live', allowRequest: () => undefined }),
+    ).toThrow(/does not call "allowRequest"/);
     await adapter.dispose();
   });
 

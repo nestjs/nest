@@ -60,7 +60,8 @@ export interface GatewayMetadata {
    * and can decide whether to continue or not. The second argument is a function that needs
    * to be called with the decided information: fn(err, success), where success is a boolean
    * value where false means that the request is rejected, and err is an error code.
-   * Socket.IO only: `WsAdapter` does not call it, use `verifyClient` there.
+   * Socket.IO only: `WsAdapter` does not call it, and refuses a gateway that sets it
+   * without `verifyClient`, its own check of a client.
    */
   allowRequest?: (
     req: any,
