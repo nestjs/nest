@@ -40,11 +40,9 @@ describe('WebSocketGateway (WsAdapter) - Error Handling', () => {
           data: {
             status: 'error',
             message: 'test',
+            // A stream's error does not carry the message data
             cause: {
               pattern: 'push',
-              data: {
-                test: 'test',
-              },
             },
           },
         });
