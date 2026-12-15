@@ -315,7 +315,9 @@ export class NodeResponse<
     if ((this.socket as { server?: any } | null)?.server?.[SHUTTING_DOWN]) {
       this.shouldKeepAlive = false;
     }
-    return super.writeHead(statusCode, reasonOrHeaders as string, headers);
+    return omitInvalidTrailer(this, () =>
+      super.writeHead(statusCode, reasonOrHeaders as string, headers),
+    );
   }
 
   /**
@@ -889,6 +891,34 @@ function escapeHtml(text: string) {
         char
       ]!,
   );
+}
+
+/**
+ * Commits the headers of a response with `writeHead`, without its "Trailer"
+ * header when the body is not chunked (a HEAD response, or one of known
+ * length): such a response has no trailers, and Node throws for the header.
+ * A route that declares trailers sets it for its error replies as well.
+ *
+ * @internal
+ */
+export function omitInvalidTrailer<T>(
+  response: ServerResponse,
+  writeHead: () => T,
+): T {
+  try {
+    return writeHead();
+  } catch (err) {
+    // Thrown before anything is written, so the headers can be committed again
+    if (
+      (err as NodeJS.ErrnoException | undefined)?.code !==
+        'ERR_HTTP_TRAILER_INVALID' ||
+      !response.hasHeader('Trailer')
+    ) {
+      throw err;
+    }
+    response.removeHeader('Trailer');
+    return writeHead();
+  }
 }
 
 /**

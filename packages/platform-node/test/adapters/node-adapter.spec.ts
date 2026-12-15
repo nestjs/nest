@@ -30,6 +30,7 @@ import {
 import * as http from 'http';
 import createHttpError from 'http-errors';
 import * as https from 'https';
+import * as net from 'net';
 import type { AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -1627,6 +1628,174 @@ describe('NodeAdapter', () => {
           expect(res.text).toBe('');
         });
       });
+    });
+
+    // Node only sends a "Trailer" header with a chunked body
+    describe('on a route that declares trailers', () => {
+      const serve = async (answer: (res: NodeResponse) => unknown) => {
+        adapter.get('/', (_req: NodeRequest, res: NodeResponse) => {
+          res.setHeader('Trailer', 'Content-MD5');
+          answer(res);
+        });
+        return startServer();
+      };
+      const file = () => new StreamableFile(Buffer.from('data'));
+      const chunkedFile = () =>
+        new StreamableFile(Readable.from([Buffer.from('data')]));
+
+      it.each<[string, (res: NodeResponse) => unknown, number, string]>([
+        [
+          'an error body',
+          res => adapter.reply(res, { message: 'Bad' }, 400),
+          400,
+          '{"message":"Bad"}',
+        ],
+        ['text', res => adapter.reply(res, 'text'), 200, 'text'],
+        [
+          'a file of known length',
+          res => adapter.reply(res, file()),
+          200,
+          'data',
+        ],
+        ['a file with a 204', res => adapter.reply(res, file(), 204), 204, ''],
+        ['res.send()', res => res.send('text'), 200, 'text'],
+        [
+          'res.redirect()',
+          res => res.redirect('/x'),
+          302,
+          'Found. Redirecting to /x',
+        ],
+      ])(
+        'should send %s without the header',
+        async (_, answer, status, text) => {
+          const res = await request(await serve(answer));
+
+          expect(res.status).toBe(status);
+          expect(res.text).toBe(text);
+          expect(res.headers.trailer).toBeUndefined();
+        },
+      );
+
+      it('should answer a file that failed before the reply', async () => {
+        const source = new PassThrough();
+        const failed = new StreamableFile(source).setErrorLogger(() => {});
+        source.destroy(new Error('ENOENT'));
+        await new Promise(resolve => source.once('close', resolve));
+
+        const res = await request(
+          await serve(res => adapter.reply(res, failed)),
+        );
+
+        expect(res.status).toBe(400);
+        expect(res.headers.trailer).toBeUndefined();
+      });
+
+      it.each([
+        ['a file', file, '4'],
+        ['a file of unknown length', chunkedFile, undefined],
+      ])('should answer HEAD for %s', async (_, body, length) => {
+        const port = await serve(res => adapter.reply(res, body()));
+
+        const res = await request(port, { method: 'HEAD' });
+
+        expect(res.status).toBe(200);
+        expect(res.headers.trailer).toBeUndefined();
+        expect(res.headers['content-length']).toBe(length);
+      });
+
+      it('should answer HEAD for res.send() with a stream', async () => {
+        const port = await serve(res =>
+          res.send(Readable.from([Buffer.from('data')])),
+        );
+
+        const get = await request(port);
+        const head = await request(port, { method: 'HEAD' });
+
+        expect(get.text).toBe('data');
+        expect(get.headers.trailer).toBe('Content-MD5');
+        expect(head.status).toBe(200);
+        expect(head.headers.trailer).toBeUndefined();
+      });
+
+      it('should send res.sendFile() without the header', async () => {
+        const path = join(import.meta.dirname, 'node-adapter.spec.ts');
+        const port = await serve(res => res.sendFile(path));
+
+        const res = await request(port);
+
+        expect(res.status).toBe(200);
+        expect(res.body.equals(readFileSync(path))).toBe(true);
+        expect(res.headers.trailer).toBeUndefined();
+      });
+
+      it('should answer an injected request without the header', async () => {
+        await serve(res => adapter.reply(res, file()));
+
+        const res = await adapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.payload).toBe('data');
+      });
+
+      it('should keep the header and the trailers of a chunked file', async () => {
+        const port = await serve(res => {
+          const source = Readable.from([Buffer.from('data')]);
+          source.once('end', () => res.addTrailers({ 'Content-MD5': 'abc' }));
+          adapter.reply(res, new StreamableFile(source));
+        });
+
+        const res = await new Promise<http.IncomingMessage>(
+          (resolve, reject) => {
+            http
+              .get({ host: '127.0.0.1', port, agent: false }, res => {
+                res.resume();
+                res.once('end', () => resolve(res));
+              })
+              .on('error', reject);
+          },
+        );
+
+        expect(res.headers.trailer).toBe('Content-MD5');
+        expect(res.trailers).toEqual({ 'content-md5': 'abc' });
+      });
+
+      it('should send a file to an HTTP/1.0 client without the header', async () => {
+        const port = await serve(res => adapter.reply(res, chunkedFile()));
+
+        const raw = await new Promise<string>((resolve, reject) => {
+          let data = '';
+          net
+            .connect(port, '127.0.0.1', function (this: net.Socket) {
+              this.write('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n');
+            })
+            .setEncoding('utf8')
+            .on('data', chunk => (data += chunk))
+            .on('end', () => resolve(data))
+            .on('error', reject);
+        });
+
+        expect(raw).toMatch(/^HTTP\/1\.1 200 OK\r\n/);
+        expect(raw).not.toMatch(/^Trailer:/im);
+        expect(raw.endsWith('\r\n\r\ndata')).toBe(true);
+      });
+    });
+
+    it('should pass an error ending a HEAD response to the error handler', async () => {
+      const endError = new Error('Invalid status message');
+      const errorHandler = vi.fn((_err: Error, res: any) => res.destroy());
+      adapter.get('/', (_req: NodeRequest, res: NodeResponse) => {
+        vi.spyOn(res, 'end').mockImplementation(() => {
+          throw endError;
+        });
+        adapter.reply(
+          res,
+          new StreamableFile(Buffer.from('data')).setErrorHandler(errorHandler),
+        );
+      });
+      const port = await startServer();
+
+      await expect(request(port, { method: 'HEAD' })).rejects.toThrow();
+      expect(errorHandler).toHaveBeenCalledWith(endError, expect.anything());
     });
   });
 

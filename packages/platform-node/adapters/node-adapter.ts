@@ -67,6 +67,7 @@ import {
   isBinaryBody,
   NodeRequest,
   NodeResponse,
+  omitInvalidTrailer,
   ROUTE_ERROR_HANDLER,
   SHUTTING_DOWN,
   toBytes,
@@ -296,7 +297,15 @@ export class NodeAdapter extends AbstractHttpAdapter<
       // ends once the source is readable or has ended instead, which still
       // leaves an error opening it (e.g. a missing file) to the error handler.
       if (response.req?.method === 'HEAD') {
-        const end = () => response.end();
+        // Called from a stream listener, where nothing else would catch a
+        // throw from committing the headers (e.g. an invalid status message)
+        const end = () => {
+          try {
+            response.end();
+          } catch (err) {
+            this.handleStreamError(body, err, response);
+          }
+        };
         if (stream.readableEnded) {
           end();
         } else {
@@ -990,6 +999,17 @@ export class NodeAdapter extends AbstractHttpAdapter<
     if (!prototype) {
       const { constructor: _, ...methods } =
         Object.getOwnPropertyDescriptors(own);
+      const writeHead: ((...args: unknown[]) => unknown) | undefined =
+        methods.writeHead?.value;
+      if (writeHead) {
+        // It calls the one of ServerResponse, past NodeResponse.writeHead()
+        methods.writeHead.value = function (
+          this: http.ServerResponse,
+          ...args: unknown[]
+        ) {
+          return omitInvalidTrailer(this, () => writeHead.apply(this, args));
+        };
+      }
       prototype = Object.create(base, methods) as object;
       this.injectedPrototypes.set(own, prototype);
     }
