@@ -286,6 +286,36 @@ describe('NestApplication', () => {
     });
   });
   describe('close', () => {
+    it('should close the connected microservices while the HTTP server waits for its requests', async () => {
+      const httpAdapter = new NoopHttpAdapter({});
+      let finishRequests!: () => void;
+      httpAdapter.close = () =>
+        new Promise<void>(resolve => (finishRequests = resolve));
+
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      const microservice = instance.connectMicroservice<MicroserviceOptions>(
+        {},
+      );
+      const closeMicroservice = vi
+        .spyOn(microservice, 'close')
+        .mockResolvedValue(undefined);
+
+      const closed = (instance as any).dispose();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(closeMicroservice).toHaveBeenCalledOnce();
+      finishRequests();
+      await closed;
+    });
+
     it('should reset the listening state', async () => {
       const server = createServer();
       const httpAdapter = new NoopHttpAdapter(server);

@@ -107,16 +107,18 @@ export class NestApplication
   protected async dispose(): Promise<void> {
     await this.socketModule?.close();
     await this.microservicesModule?.close();
-    await this.httpAdapter?.close();
-    this.isListening = false;
-    this.container.getHttpAdapterHostRef().listening = false;
-
-    await Promise.all(
+    // The HTTP server waits for the requests still running, so the connected
+    // microservices are closed meanwhile rather than after it: their
+    // providers have already been through their shutdown hooks
+    const microservicesClosed = Promise.all(
       iterate(this.microservices).map(async microservice => {
         microservice.setIsTerminated(true);
         await microservice.close();
       }),
     );
+    await Promise.all([this.httpAdapter?.close(), microservicesClosed]);
+    this.isListening = false;
+    this.container.getHttpAdapterHostRef().listening = false;
   }
 
   public getHttpAdapter(): AbstractHttpAdapter {
