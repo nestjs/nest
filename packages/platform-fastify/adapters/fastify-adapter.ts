@@ -1717,7 +1717,14 @@ export class FastifyAdapter<
         }
       };
       visit(parse(path).tokens);
-      if (!hasRepeatedName && misreadName === undefined) {
+      // A case-insensitive router matches the text that follows a parameter
+      // in its segment as written, so the next parameter may hold another
+      // case of it ("/17-for-x-FOR-"), which the lower-cased path of the
+      // middleware does not match
+      const hasCaseFoldedText =
+        this.getRouteMatchingOptions().caseSensitive === false &&
+        hasCaseFoldedExclusion(pathToRegexp(path).regexp.source);
+      if (!hasRepeatedName && misreadName === undefined && !hasCaseFoldedText) {
         return undefined;
       }
       ({ matches } = this.createPathMatcher(path));

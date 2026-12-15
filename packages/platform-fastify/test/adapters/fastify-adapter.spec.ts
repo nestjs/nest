@@ -198,6 +198,7 @@ describe('FastifyAdapter', () => {
           { routerOptions: { caseSensitive: false } },
           '/invoices/1-for-2-for-3',
         ],
+        [{ routerOptions: { caseSensitive: false } }, '/INVOICES/17-for-acme'],
       ] as const) {
         it(`should run the middleware (options: ${JSON.stringify(options)}) for "${url}"`, async () => {
           const adapter = new FastifyAdapter(options);
@@ -244,6 +245,29 @@ describe('FastifyAdapter', () => {
           await adapter.close();
         });
       }
+    });
+
+    describe('with text between two parameters on a case-insensitive router', () => {
+      it('should not serve the route for a value its middleware does not match', async () => {
+        const adapter = new FastifyAdapter({
+          routerOptions: { caseSensitive: false },
+        });
+        const middleware = sinon.spy((_req, _res, next: Function) => next());
+        const register = await adapter.createMiddlewareFactory(
+          RequestMethod.GET,
+        );
+        register('/invoices/:id-for-:customer', middleware);
+        adapter.get('/invoices/:id-for-:customer', () => 'route');
+
+        const res = await adapter.inject({
+          method: 'GET',
+          url: '/invoices/17-for-x-FOR-',
+        });
+
+        expect(res.statusCode).to.equal(404);
+        expect(middleware.called).to.be.false;
+        await adapter.close();
+      });
     });
 
     // The router decodes the reserved characters of a segment before it
