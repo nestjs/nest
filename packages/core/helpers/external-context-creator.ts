@@ -16,6 +16,7 @@ import { GuardsConsumer, GuardsContextCreator } from '../guards/index.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
 import { NestContainer } from '../injector/container.js';
 import { ContextId, InstanceWrapper } from '../injector/instance-wrapper.js';
+import type { Module } from '../injector/module.js';
 import { ModulesContainer } from '../injector/modules-container.js';
 import {
   InterceptorsConsumer,
@@ -121,11 +122,11 @@ export class ExternalContextCreator {
       this.getContextModuleKey(classRef);
     // Transient enhancers are created per host, so those of a static entry
     // provider can only be found with that provider as the inquirer.
-    inquirerId ??= this.modulesContainer
-      .get(moduleKey)
-      ?.entryProviders.find(
+    const hostModule = this.modulesContainer.get(moduleKey);
+    inquirerId ??=
+      hostModule?.entryProviders.find(
         item => item.token === classRef || item.instance === instance,
-      )?.id;
+      )?.id ?? this.getHostController(hostModule, classRef, instance)?.id;
     const { argsLength, paramtypes, getParamsMetadata } = this.getMetadata<
       TParamsMetadata,
       TContext
@@ -280,7 +281,25 @@ export class ExternalContextCreator {
         return key;
       }
     }
+    for (const [key, moduleRef] of this.modulesContainer.entries()) {
+      if (moduleRef.controllers.has(moduleCtor)) {
+        return key;
+      }
+    }
     return emptyModuleKey;
+  }
+
+  /**
+   * Returns the controller wrapper of the given module that holds the host,
+   * as the enhancers of a controller are registered with it as the host.
+   */
+  private getHostController(
+    moduleRef: Module | undefined,
+    classRef: Function,
+    instance: object,
+  ): InstanceWrapper | undefined {
+    const wrapper = moduleRef?.controllers.get(classRef);
+    return wrapper?.instance === instance ? wrapper : undefined;
   }
 
   /**
@@ -307,6 +326,12 @@ export class ExternalContextCreator {
     for (const [key, moduleRef] of this.modulesContainer.entries()) {
       const wrapper = moduleRef.providers.get(classRef);
       if (isHost(wrapper) && !wrapper.isNotMetatype) {
+        return key;
+      }
+    }
+    // A controller is registered under its class as well
+    for (const [key, moduleRef] of this.modulesContainer.entries()) {
+      if (isHost(moduleRef.controllers.get(classRef))) {
         return key;
       }
     }
