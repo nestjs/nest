@@ -43,6 +43,12 @@ export interface MiddlewareConfigProxy {
    * If you pass a controller class, Nest will attach the current middleware to every path
    * defined within it.
    *
+   * With routes excluded from the global prefix, a path is mounted on one
+   * side of the prefix, and covers the routes on the other side only where
+   * it matches their declared path: a path narrower than such a route
+   * (`webhooks/stripe` for `webhooks/:provider`) does not reach it. Pass the
+   * controller class, or a wildcard, to cover every route of a controller.
+   *
    * @param {(string | Type | RouteInfo)[]} routes
    * @returns {MiddlewareConsumer}
    */
