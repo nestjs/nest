@@ -149,6 +149,37 @@ const RESERVED_ESCAPES = /%(?:2[3-6bc]|3[abdf]|40)/gi;
 // find-my-way reads a parameter name up to the next "(", "-", "." or "/",
 // path-to-regexp only as long as it is an identifier
 const FIND_MY_WAY_NAME_ENDS = '(-./';
+
+// Marks, in the route config, the routes whose handler
+// `requireNonEmptyParams()` wraps.
+const EMPTY_PARAMS_GUARD = Symbol('nest.fastify.emptyParamsGuard');
+
+/**
+ * The source of a RegExp for path-to-regexp tokens that also matches the
+ * paths in which a parameter is empty, as "find-my-way" does. The wildcard
+ * is left as path-to-regexp reads it.
+ */
+function toEmptyParamsSource(tokens: Token[]): string {
+  let source = '';
+  for (const token of tokens) {
+    if (token.type === 'text') {
+      source += token.value.replace(/[.+*?^${}()[\]|/\\]/g, '\\$&');
+    } else if (token.type === 'group') {
+      source += `(?:${toEmptyParamsSource(token.tokens)})?`;
+    } else if (token.type === 'wildcard') {
+      source += '[^]+';
+    } else {
+      source += '[^/]*';
+    }
+  }
+  return source;
+}
+
+function hasParam(tokens: Token[]): boolean {
+  return tokens.some(token =>
+    token.type === 'group' ? hasParam(token.tokens) : token.type === 'param',
+  );
+}
 const PATH_TO_REGEXP_NAME =
   /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
 
@@ -269,6 +300,10 @@ export class FastifyAdapter<
   private versioningOptions?: VersioningOptions;
   // Exceptions thrown by the extractor of custom versioning, by raw request
   private readonly versionExtractorErrors = new WeakMap<object, unknown>();
+  // The raw requests the router matched with an empty route parameter, for a
+  // route `requireNonEmptyParams()` does not guard (see
+  // `hasUnguardedEmptyRouteParam()`).
+  private readonly emptyParamRequests = new WeakSet<object>();
   private readonly versionConstraint = {
     name: 'version',
     validate(value: unknown) {
@@ -391,6 +426,10 @@ export class FastifyAdapter<
     }
 
     this.instance.addHook('onRequest', (request, reply, done) => {
+      // Before middleware runs (see `createMiddlewareFactory()`).
+      if (this.hasUnguardedEmptyRouteParam(request as TRequest)) {
+        this.emptyParamRequests.add(request.raw);
+      }
       if (this.onRequestHook) {
         this.onRequestHook(request as TRequest, reply as TReply, done);
       } else {
@@ -590,6 +629,9 @@ export class FastifyAdapter<
     NON_DEFAULT_HTTP_METHODS.forEach(method => this.addHttpMethod(method));
     const handlerRef = args[args.length - 1];
     args[args.length - 1] = this.requireNonEmptyParams(args[0], handlerRef);
+    if (args.length === 2) {
+      args.splice(1, 0, { config: { [EMPTY_PARAMS_GUARD]: true } });
+    }
     return (this.instance.all as any)(...args);
   }
 
@@ -1018,10 +1060,8 @@ export class FastifyAdapter<
       }
 
       try {
-        const { matches, isMatchedByMiddie } = this.createPathMatcher(
-          normalizedPath,
-          hasEndOfStringCharacter,
-        );
+        const { matches, matchesWithEmptyParams, isMatchedByMiddie } =
+          this.createPathMatcher(normalizedPath, hasEndOfStringCharacter);
 
         // The middleware is added to the root and to the contexts created
         // since middie was registered (see below), and @fastify/middie
@@ -1043,7 +1083,14 @@ export class FastifyAdapter<
             pathname = this.sanitizeUrl(pathname);
 
             if (normalizedPath) {
-              if (!matches(pathname)) {
+              if (
+                !matches(pathname) &&
+                !(
+                  matchesWithEmptyParams &&
+                  this.emptyParamRequests.has(req) &&
+                  matchesWithEmptyParams(pathname)
+                )
+              ) {
                 return next();
               }
               if (stripsPath) {
@@ -1066,6 +1113,19 @@ export class FastifyAdapter<
           isMatchedByMiddie ? normalizedPath : '/',
           createMiddleware(!isMatchedByMiddie),
         );
+        // The RegExp of @fastify/middie does not match an empty parameter
+        // either, so the requests matched that way get the middleware from a
+        // copy that matches the path itself.
+        if (isMatchedByMiddie && matchesWithEmptyParams) {
+          const middleware = createMiddleware(true);
+          this.instance.use(
+            '/',
+            (req: any, res: any, next: (err?: Error) => void) =>
+              this.emptyParamRequests.has(req)
+                ? middleware(req, res, next)
+                : next(),
+          );
+        }
         // The contexts created since middie was registered have a copy of the
         // middleware of their parent without this one (see `registerMiddie()`).
         // It is registered there without its path, which middie would prefix
@@ -1114,22 +1174,40 @@ export class FastifyAdapter<
     // reserved characters but "/" decoded, then with "%25" folded as well.
     // Where that decodes more than the router does, the middleware only runs
     // for more requests.
+    const { tokens } = parse(caseSensitive ? path : path.toLowerCase());
     const hasDecodedText = hasTextDecodedByRouter(parse(path).tokens);
-    const matchesForm = (pathname: string) =>
-      re.exec(pathname.endsWith('/') ? pathname : `${pathname}/`) !== null;
-    const matches = (pathname: string) => {
-      if (matchesForm(pathname)) {
-        return true;
-      }
-      if (!hasDecodedText) {
-        return false;
-      }
-      const decoded = pathname.replace(RESERVED_ESCAPES, decodeURIComponent);
-      return (
-        matchesForm(decoded) || matchesForm(decoded.replaceAll('%25', '%'))
-      );
+    const createMatcher = (regexp: RegExp) => {
+      const matchesForm = (pathname: string) =>
+        regexp.exec(pathname.endsWith('/') ? pathname : `${pathname}/`) !==
+        null;
+      return (pathname: string) => {
+        if (matchesForm(pathname)) {
+          return true;
+        }
+        if (!hasDecodedText) {
+          return false;
+        }
+        const decoded = pathname.replace(RESERVED_ESCAPES, decodeURIComponent);
+        return (
+          matchesForm(decoded) || matchesForm(decoded.replaceAll('%25', '%'))
+        );
+      };
     };
-    return { matches, isMatchedByMiddie: caseSensitive && !hasDecodedText };
+    // The router matches an empty path segment for a route parameter, which
+    // path-to-regexp does not. For the requests it matched that way (see
+    // `hasUnguardedEmptyRouteParam()`), the path is matched with the
+    // parameters allowed to be empty, so that the middleware of a path runs
+    // for every request the route of that path answers.
+    const matchesWithEmptyParams = hasParam(tokens)
+      ? createMatcher(
+          new RegExp(`^(?:${toEmptyParamsSource(tokens)})\\/?$`, re.flags),
+        )
+      : undefined;
+    return {
+      matches: createMatcher(re),
+      matchesWithEmptyParams,
+      isMatchedByMiddie: caseSensitive && !hasDecodedText,
+    };
   }
 
   private runMiddleware(
@@ -1466,6 +1544,7 @@ export class FastifyAdapter<
       method: routerMethodKey,
       url: args[0],
       handler: this.requireNonEmptyParams(args[0], handlerRef),
+      config: { [EMPTY_PARAMS_GUARD]: true } as object,
     };
 
     this.addHttpMethod(routerMethodKey);
@@ -1485,6 +1564,7 @@ export class FastifyAdapter<
           ...(hasConfig && {
             config: {
               ...routeConfig,
+              [EMPTY_PARAMS_GUARD]: true,
             },
           }),
           ...(hasSchema && {
@@ -1504,6 +1584,25 @@ export class FastifyAdapter<
     if (!this.instance.supportedMethods.includes(method)) {
       this.instance.addHttpMethod(method, { hasBody: true });
     }
+  }
+
+  /**
+   * Whether the router matched the request with an empty route parameter for
+   * a route the application added to the Fastify instance itself. Such a
+   * route answers the request, unlike the routes Nest registers (see
+   * `requireNonEmptyParams()`), so middleware has to match it as well.
+   */
+  private hasUnguardedEmptyRouteParam(request: TRequest): boolean {
+    const params = request.params as Record<string, string> | undefined;
+    for (const name in params) {
+      if (params[name] === '' && name !== '*') {
+        const config = request.routeOptions?.config as unknown as
+          | Record<symbol, unknown>
+          | undefined;
+        return !config?.[EMPTY_PARAMS_GUARD];
+      }
+    }
+    return false;
   }
 
   /**

@@ -21,7 +21,7 @@ import {
 } from '@nestjs/platform-fastify';
 import { Test } from '@nestjs/testing';
 import { expect } from 'chai';
-import { FastifyRequest } from 'fastify';
+import fastify, { FastifyRequest } from 'fastify';
 import { AddressInfo, connect } from 'net';
 import * as request from 'supertest';
 import { AppModule } from '../src/app.module';
@@ -1654,6 +1654,79 @@ describe('Middleware (FastifyAdapter)', () => {
       expect(response.payload).to.equal(MIDDLEWARE_RETURN_VALUE);
 
       await expectNotFound('GET', '/users//');
+    });
+
+    it('runs middleware for an empty route parameter of routes the application added to the Fastify instance itself', async () => {
+      @Module({})
+      class InstanceRoutesModule implements NestModule {
+        configure(consumer: MiddlewareConsumer) {
+          consumer
+            .apply((req, res, next) => res.end(MIDDLEWARE_RETURN_VALUE))
+            .forRoutes(
+              'orders/:id',
+              'plugin/:id',
+              'loaded/:id',
+              'late/:id',
+              'ranges/:from-:to',
+              { path: 'posts/:id', method: RequestMethod.POST },
+            );
+        }
+      }
+      const handler = async (req: FastifyRequest) => {
+        handlerCalls.push(req.url);
+        return 'handler';
+      };
+      const instance = fastify();
+      instance.get('/orders', handler);
+      instance.get('/orders/:id', handler);
+      instance.get('/ranges/:from-:to', handler);
+      instance.get('/posts/:id', handler);
+      instance.get('/open/:id', handler);
+      instance.register(async plugin => plugin.get('/:id', handler), {
+        prefix: '/plugin',
+      });
+      // A plugin that is already loaded when the adapter gets the instance.
+      await instance.register(async plugin => plugin.get('/:id', handler), {
+        prefix: '/loaded',
+      });
+
+      app = (
+        await Test.createTestingModule({
+          imports: [InstanceRoutesModule],
+        }).compile()
+      ).createNestApplication<NestFastifyApplication>(
+        new FastifyAdapter(instance as any),
+      );
+      app.getHttpAdapter().getInstance().get('/late/:id', handler);
+      await app.listen(0, '127.0.0.1');
+
+      for (const url of [
+        '/orders/1',
+        '/orders/',
+        '/plugin/1',
+        '/plugin/',
+        '/loaded/1',
+        '/loaded/',
+        '/late/1',
+        '/late/',
+        '/ranges/1-2',
+        '/ranges/-',
+        '/ranges/1-',
+      ]) {
+        const response = await app.inject({ method: 'GET', url });
+        expect(response.payload, url).to.equal(MIDDLEWARE_RETURN_VALUE);
+
+        // The reply to a HEAD request has no body: the handler must not run.
+        await app.inject({ method: 'HEAD', url });
+        expect(handlerCalls, `HEAD ${url}`).to.deep.equal([]);
+      }
+
+      // The routes answer as before where no middleware is bound: to another
+      // route, to another method and to another path.
+      for (const url of ['/orders', '/posts/', '/open/']) {
+        const response = await app.inject({ method: 'GET', url });
+        expect(response.payload, url).to.equal('handler');
+      }
     });
   });
 });
