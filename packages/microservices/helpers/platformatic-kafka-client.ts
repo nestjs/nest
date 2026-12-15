@@ -104,6 +104,7 @@ export class PlatformaticConsumer extends EventEmitter {
   public readonly native: Platformatic.Consumer;
   private topics: (string | RegExp)[] = [];
   private fallbackMode: Platformatic.MessagesStreamFallbackMode = 'latest';
+  private fallbackDuration: number | undefined;
   private consumeLoop: Promise<void> | null = null;
   private readonly stopController = new AbortController();
 
@@ -160,12 +161,14 @@ export class PlatformaticConsumer extends EventEmitter {
     topics,
     fromBeginning,
     fallbackMode,
-  }: Pick<Platformatic.StreamOptions, 'fallbackMode'> & {
+    fallbackDuration,
+  }: Pick<Platformatic.StreamOptions, 'fallbackMode' | 'fallbackDuration'> & {
     topics: (string | RegExp)[];
     fromBeginning?: boolean;
   }): Promise<void> {
     this.topics.push(...topics);
     this.fallbackMode = fallbackMode ?? (fromBeginning ? 'earliest' : 'latest');
+    this.fallbackDuration = fallbackDuration;
   }
 
   /**
@@ -243,6 +246,7 @@ export class PlatformaticConsumer extends EventEmitter {
     const stream = await this.native.consume({
       mode: 'committed',
       fallbackMode: this.fallbackMode,
+      fallbackDuration: this.fallbackDuration,
       topics,
       autocommit: false,
     });

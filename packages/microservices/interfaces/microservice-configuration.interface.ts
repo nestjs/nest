@@ -657,9 +657,14 @@ export interface PlatformaticKafkaTransportOptions extends KafkaTransportOptions
   };
   /**
    * The consumer starts from the committed offsets. `fallbackMode`, for a
-   * partition without a committed offset, defaults to `'latest'`.
+   * partition without a committed offset, defaults to `'latest'`. Set it to
+   * `'duration'`, together with `fallbackDuration` in milliseconds, to start
+   * such a partition that long back.
    */
-  subscribe?: Pick<Platformatic.StreamOptions, 'fallbackMode'>;
+  subscribe?: Pick<
+    Platformatic.StreamOptions,
+    'fallbackMode' | 'fallbackDuration'
+  >;
   /**
    * Options of the producer: how it batches messages (`linger`...), and the
    * defaults of every send.

@@ -10,7 +10,8 @@
  */
 
 /// <reference types="node" />
-import type { Readable } from 'stream';
+import type { Socket } from 'net';
+import type { Duplex, Readable } from 'stream';
 import type { ConnectionOptions as TlsConnectionOptions } from 'tls';
 
 export interface Broker {
@@ -41,9 +42,22 @@ export interface KeepAliveOptions {
   count?: number;
 }
 
+export interface SocketFactoryOptions {
+  host: string;
+  port: number;
+  timeout: number;
+  signal: AbortSignal;
+}
+
+export type SocketFactory = (
+  options: SocketFactoryOptions,
+) => Socket | Duplex | Promise<Socket | Duplex>;
+
 export interface ConnectionOptions {
+  socketFactory?: SocketFactory;
   connectTimeout?: number;
   requestTimeout?: number;
+  maxResponseBytes?: number;
   maxInflights?: number;
   keepAlive?: KeepAliveOptions;
   connectionsMaxIdle?: number;
@@ -184,6 +198,8 @@ export interface ConsumeBaseOptions {
   maxBytes?: number;
   maxBytesPerPartition?: number;
   maxWaitTime?: number;
+  fetchErrorBackoff?: number;
+  recoverFetchErrors?: boolean;
   isolationLevel?: number;
   highWaterMark?: number;
 }
@@ -192,6 +208,7 @@ export interface ConsumeBaseOptions {
 export type ConsumerOwnOptions = {
   groupId: string;
   leaveGroupTimeout?: number;
+  groupLostRejoinDelay?: number;
 } & (GroupOptions | ConsumerGroupOptions) &
   ConsumeBaseOptions;
 
@@ -199,12 +216,14 @@ export type ConsumerOptions = BaseOptions & ConsumerOwnOptions;
 
 export type MessagesStreamMode = 'latest' | 'earliest' | 'committed';
 
-export type MessagesStreamFallbackMode = 'latest' | 'earliest' | 'fail';
+export type MessagesStreamFallbackMode =
+  'latest' | 'earliest' | 'duration' | 'fail';
 
 export interface StreamOptions {
   topics: string[];
   mode?: MessagesStreamMode;
   fallbackMode?: MessagesStreamFallbackMode;
+  fallbackDuration?: number;
 }
 
 export interface ConsumeOptions extends StreamOptions {
@@ -262,12 +281,15 @@ export interface ProduceOptions {
   partitioner?: Partitioner;
   autocreateTopics?: boolean;
   repeatOnStaleMetadata?: boolean;
+  sendTimeout?: number;
 }
 
 /** The options of a producer, besides those of the base client. */
 export interface ProducerOwnOptions extends ProduceOptions {
   linger?: number;
   batchMaxBytes?: number;
+  maxBufferedMessages?: number;
+  maxBufferedBytes?: number;
   orderedSends?: boolean;
 }
 

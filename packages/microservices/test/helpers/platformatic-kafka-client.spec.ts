@@ -188,6 +188,23 @@ describe('PlatformaticKafkaClient', () => {
       );
     });
 
+    it('should start "fallbackDuration" back with the "duration" fallback mode', async () => {
+      await consumer.subscribe({
+        topics: ['topic'],
+        fallbackMode: 'duration',
+        fallbackDuration: 60_000,
+      });
+      await consumer.run({ eachMessage: async () => undefined });
+
+      expect(native.consume).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'committed',
+          fallbackMode: 'duration',
+          fallbackDuration: 60_000,
+        }),
+      );
+    });
+
     it('should consume the existing topics that a regex matches', async () => {
       listTopics.mockResolvedValue(['orders.created', 'orders.paid', 'users']);
 
