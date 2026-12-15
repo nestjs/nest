@@ -931,6 +931,41 @@ describe('ParseArrayPipe', () => {
           );
         });
 
+        it('should limit the validation errors that a custom factory hands back', async () => {
+          class Line {
+            @IsString()
+            sku: string;
+          }
+          class Order {
+            @ValidateNested({ each: true })
+            @Type(() => Line)
+            lines: Line[];
+          }
+          const exceptionFactory = vi.fn(
+            (errors: any) => new BadRequestException(errors),
+          );
+          const pipe = new ParseArrayPipe({
+            items: Order,
+            stopAtFirstError: false,
+            maxErrorMessagesLength: 200,
+            exceptionFactory,
+          });
+
+          const error = await pipe
+            .transform(
+              new Array(10).fill({ lines: new Array(5).fill({}) }),
+              {} as ArgumentMetadata,
+            )
+            .catch(err => err);
+
+          const messages: string[] = exceptionFactory.mock.lastCall![0];
+          expect(messages.at(-1)).toBe(
+            'Further validation errors were omitted',
+          );
+          expect(messages.length).toBeLessThan(10);
+          expect(error.getResponse().message).toBe(messages);
+        });
+
         it('should collect every error when "maxErrorMessagesLength" is Infinity', async () => {
           const pipe = new ParseArrayPipe({
             items: Contact,
