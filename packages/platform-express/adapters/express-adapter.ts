@@ -448,10 +448,11 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     if (isFunction(options?.setHeaders)) {
       options = { ...options, setHeaders: this.guardSetHeaders(options) };
     }
+    const serve = serveFiles(express.static(path, options));
     if (options && options.prefix) {
-      return this.use(options.prefix, express.static(path, options));
+      return this.use(options.prefix, serve);
     }
-    return this.use(express.static(path, options));
+    return this.use(serve);
   }
 
   public setBaseViewsDir(path: string | string[]) {
@@ -1061,5 +1062,77 @@ function isHttpError(
     typeof (err as any).expose === 'boolean' &&
     typeof (err as any).statusCode === 'number' &&
     (err as any).status === (err as any).statusCode
+  );
+}
+
+/**
+ * Serves files only for a path that names them the way the router matched it
+ * against `app.use()` mounts: as sent, without decoding it. A path that names
+ * a file only once serve-static has decoded and normalized it (an empty or
+ * dot segment, an encoded "/" or "\", a backslash, or an encoded letter,
+ * digit or "-._~", which no client needs to encode) is passed on, so that it
+ * is not served past the middleware of the directory it is in.
+ */
+function serveFiles(serve: express.RequestHandler): express.RequestHandler {
+  return (req, res, next) => {
+    if (!isCanonicalFilePath(getPathname(req.url))) {
+      return next();
+    }
+    return serve(req, res, next);
+  };
+}
+
+function getPathname(url: string): string {
+  let start = 0;
+  if (url.charCodeAt(0) !== 47 /* / */) {
+    // Absolute-form target, "scheme://authority/path"
+    const schemeEnd = url.indexOf('://');
+    start = schemeEnd === -1 ? 0 : url.indexOf('/', schemeEnd + 3);
+    if (start === -1) {
+      return '/';
+    }
+  }
+  const query = url.indexOf('?', start);
+  return url.slice(start, query === -1 ? undefined : query);
+}
+
+function isCanonicalFilePath(path: string): boolean {
+  if (path.indexOf('\\') !== -1) {
+    return false;
+  }
+  for (let i = path.indexOf('%'); i !== -1; i = path.indexOf('%', i + 1)) {
+    const hex = path.slice(i + 1, i + 3);
+    if (!/^[0-9a-f]{2}$/i.test(hex)) {
+      continue;
+    }
+    const code = parseInt(hex, 16);
+    if (code === 0x2f || code === 0x5c || isUnreservedCharCode(code)) {
+      return false;
+    }
+  }
+  const segments = path.split('/');
+  // The first is before the leading "/", the last may be empty (a directory)
+  for (let i = 1; i < segments.length; i++) {
+    const segment = segments[i];
+    if (
+      (segment === '' && i < segments.length - 1) ||
+      segment === '.' ||
+      segment === '..'
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isUnreservedCharCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5a) || // A-Z
+    (code >= 0x61 && code <= 0x7a) || // a-z
+    code === 0x2d || // -
+    code === 0x2e || // .
+    code === 0x5f || // _
+    code === 0x7e // ~
   );
 }

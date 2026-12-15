@@ -8,7 +8,7 @@ import {
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { EventEmitter } from 'events';
 import express from 'express';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
 import * as http from 'http';
 import createHttpError from 'http-errors';
 import * as net from 'net';
@@ -1210,6 +1210,84 @@ describe('ExpressAdapter', () => {
       );
       // send's SendStream
       expect(setHeaders.mock.contexts[0]).toBeInstanceOf(EventEmitter);
+    });
+
+    describe('with middleware mounted on a subdirectory', () => {
+      let server: http.Server;
+
+      beforeEach(async () => {
+        await mkdir(join(root, 'payroll'));
+        await mkdir(join(root, 'docs'));
+        await writeFile(join(root, 'payroll', 'a.csv'), 'salaries');
+        await writeFile(join(root, 'my file.txt'), 'spaced');
+        await writeFile(join(root, 'café.txt'), 'accented');
+        expressAdapter.use('/files/payroll', (req: any, res: any) => {
+          res.status(401).end();
+        });
+        expressAdapter.useStaticAssets(root, { prefix: '/files' });
+        server = expressAdapter.getInstance().listen(0, '127.0.0.1');
+        await new Promise(resolve => server.once('listening', resolve));
+      });
+
+      afterEach(
+        () => new Promise<void>(resolve => server.close(() => resolve())),
+      );
+
+      // A raw request, so that the path reaches the server as written
+      const get = (path: string) =>
+        new Promise<{ status: number; text: string; location?: string }>(
+          (resolve, reject) => {
+            const { port } = server.address() as AddressInfo;
+            http
+              .get({ host: '127.0.0.1', port, path, agent: false }, res => {
+                let text = '';
+                res.setEncoding('utf8');
+                res.on('data', chunk => (text += chunk));
+                res.on('end', () =>
+                  resolve({
+                    status: res.statusCode!,
+                    text,
+                    location: res.headers.location,
+                  }),
+                );
+              })
+              .on('error', reject);
+          },
+        );
+
+      it.each([
+        '/files/payroll/a.csv',
+        '/files/%70ayroll/a.csv',
+        '/files//payroll/a.csv',
+        '/files/payroll%2Fa.csv',
+        '/files/./payroll/a.csv',
+        '/files/x/../payroll/a.csv',
+        '/files/%2e/payroll/a.csv',
+        '/files/payroll%5Ca.csv',
+      ])('should not serve %s past that middleware', async path => {
+        const res = await get(path);
+
+        expect(res.status).not.toBe(200);
+        expect(res.text).not.toContain('salaries');
+      });
+
+      it.each([
+        ['/files/report.txt?v=2', 'report'],
+        ['/files/my%20file.txt', 'spaced'],
+        ['/files/caf%C3%A9.txt', 'accented'],
+      ])('should still serve %s', async (path, text) => {
+        const res = await get(path);
+
+        expect(res.status).toBe(200);
+        expect(res.text).toBe(text);
+      });
+
+      it('should still redirect a directory to its path with a "/"', async () => {
+        const res = await get('/files/docs');
+
+        expect(res.status).toBe(301);
+        expect(res.location).toBe('/files/docs/');
+      });
     });
   });
 
