@@ -180,6 +180,20 @@ describe('Middleware - routes on both sides of the global prefix', () => {
           .get('/users/me')
           .expect(200, MIDDLEWARE_VALUE);
       });
+
+      for (const route of ['users/', '/']) {
+        it(`forRoutes('${route}') should run on the excluded routes below it`, async () => {
+          await createApp(createAdapter(), [UsersController], route, {
+            exclude: ['users/me'],
+          });
+          await request(app.getHttpServer())
+            .get('/api/users/42')
+            .expect(200, MIDDLEWARE_VALUE);
+          await request(app.getHttpServer())
+            .get('/users/me')
+            .expect(200, MIDDLEWARE_VALUE);
+        });
+      }
     });
   }
 });

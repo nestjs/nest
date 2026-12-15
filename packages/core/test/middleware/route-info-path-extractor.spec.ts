@@ -786,6 +786,62 @@ describe('RouteInfoPathExtractor - controller routes on the other side of the gl
     ).to.deep.equal([]);
   });
 
+  it('should match a route written with a trailing slash like the one without it', () => {
+    const extractor = createExtractor(
+      ['admin/metrics'],
+      [
+        { path: '/admin/users', method: RequestMethod.GET },
+        { path: '/admin/metrics', method: RequestMethod.GET },
+        { path: '/admin/metrics/history', method: RequestMethod.GET },
+      ],
+    );
+    const excludedRoute = { path: '/admin/metrics', method: RequestMethod.GET };
+
+    for (const path of ['/admin', '/admin/', '/admin//', '', '/']) {
+      expect(
+        extractor.extractControllerRoutesCoveredBy({
+          path,
+          method: -1 as RequestMethod,
+        }),
+      ).to.deep.equal([excludedRoute]);
+    }
+    for (const path of ['/admin/:section', '/admin/:section/']) {
+      expect(
+        extractor.extractControllerRoutesCoveredBy({
+          path,
+          method: RequestMethod.GET,
+        }),
+      ).to.deep.equal([excludedRoute]);
+    }
+    // Excluded itself, so it covers the route below it under the prefix
+    expect(
+      extractor.extractControllerRoutesCoveredBy({
+        path: '/admin/metrics/',
+        method: -1 as RequestMethod,
+      }),
+    ).to.deep.equal([
+      { path: '/admin/metrics/history', method: RequestMethod.GET },
+    ]);
+  });
+
+  it('should not return the prefixed routes for "/" mounted out of the prefix', () => {
+    const extractor = createExtractor(
+      ['/'],
+      [
+        { path: '/', method: RequestMethod.GET },
+        { path: '/users', method: RequestMethod.GET },
+      ],
+    );
+
+    // "use()" on "/" reaches the paths under the prefix by itself
+    expect(
+      extractor.extractControllerRoutesCoveredBy({
+        path: '/',
+        method: -1 as RequestMethod,
+      }),
+    ).to.deep.equal([]);
+  });
+
   it('should only return the routes of the versions a route is mounted under', () => {
     const extractor = createExtractor(
       ['files/:name/versions'],
