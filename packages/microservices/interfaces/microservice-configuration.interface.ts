@@ -207,7 +207,9 @@ export interface TcpOptions {
      * A client that unsubscribes does not end the stream on the server, so a
      * stream that never completes on its own (e.g. "interval()") keeps its
      * slot until the connection closes. A client shared by many callers of
-     * such a pattern needs a higher limit or a connection of its own.
+     * such a pattern needs a higher limit or a connection of its own. Each
+     * pending message also keeps its parsed request in memory until it
+     * settles, so a long-lived stream should limit what its request may hold.
      */
     maxConcurrentMessages?: number;
     /**
