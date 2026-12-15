@@ -674,6 +674,22 @@ export class FastifyAdapter<
     if (statusCode) {
       fastifyReply.status(statusCode);
     }
+    // Node sends a "Trailer" header only with a chunked body, and throws when
+    // it commits the headers of any other response (e.g. an error reply on a
+    // route that declares trailers, or a HEAD response). Of the responses sent
+    // here, only a stream without a length is chunked. Fastify sets the header
+    // of its own trailers (reply.trailer()) when it sends the response.
+    const removeTrailerHeader = () => {
+      if (
+        isFunction(fastifyReply.removeHeader) &&
+        fastifyReply.getHeader('Trailer') !== undefined
+      ) {
+        fastifyReply.removeHeader('Trailer');
+      }
+    };
+    if (!(body instanceof StreamableFile)) {
+      removeTrailerHeader();
+    }
     if (body instanceof StreamableFile) {
       const file = body;
       const stream = file.getStream();
@@ -700,6 +716,17 @@ export class FastifyAdapter<
         streamHeaders.length !== undefined
       ) {
         fastifyReply.header('Content-Length', streamHeaders.length);
+      }
+      if (
+        fastifyReply.raw?.req?.method === 'HEAD' ||
+        fastifyReply.getHeader('Content-Length') !== undefined ||
+        // Node sends no body with these
+        [204, 304].includes(fastifyReply.statusCode) ||
+        // HTTP/1.0 without "TE: chunked" (HTTP/2 has no such property)
+        (fastifyReply.raw as http.ServerResponse | undefined)
+          ?.useChunkedEncodingByDefault === false
+      ) {
+        removeTrailerHeader();
       }
       body = stream;
       // Fastify's HEAD route handler resumes a stream payload, and a route

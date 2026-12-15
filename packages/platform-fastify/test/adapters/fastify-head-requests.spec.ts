@@ -105,5 +105,86 @@ describe('FastifyAdapter HEAD requests', () => {
       );
       expect(missing.errored).to.include({ code: 'ENOENT' });
     });
+
+    for (const [name, method, isRaw] of [
+      ['a GET route', 'get', false],
+      ['a HEAD route', 'head', false],
+      ['a raw response', 'get', true],
+    ] as const) {
+      it(`should answer a route that declares trailers (${name})`, async () => {
+        adapter[method]('/file', (_req, reply) => {
+          reply.header('Trailer', 'Content-MD5');
+          return adapter.reply(isRaw ? reply.raw : reply, fileWithHeaders());
+        });
+
+        const response = await adapter.inject({ method: 'HEAD', url: '/file' });
+
+        expect(response.statusCode).to.equal(200);
+        expect(response.headers.trailer).to.be.undefined;
+        expect(response.headers['content-length']).to.equal(`${length}`);
+      });
+    }
+  });
+
+  // Node only sends a "Trailer" header with a chunked body
+  describe('on a route that declares trailers', () => {
+    const serve = (answer: (reply: any) => unknown) =>
+      adapter.get('/', (_req, reply) => {
+        reply.header('Trailer', 'Content-MD5');
+        return answer(reply);
+      });
+
+    it('should send an error body without the header', async () => {
+      serve(reply =>
+        adapter.reply(reply, { statusCode: 400, message: 'Bad' }, 400),
+      );
+
+      const response = await adapter.inject({ method: 'GET', url: '/' });
+
+      expect(response.statusCode).to.equal(400);
+      expect(response.headers.trailer).to.be.undefined;
+      expect(response.json()).to.deep.equal({
+        statusCode: 400,
+        message: 'Bad',
+      });
+    });
+
+    it('should send a file of known length without the header', async () => {
+      serve(reply =>
+        adapter.reply(reply, new StreamableFile(Buffer.from('data'))),
+      );
+
+      const response = await adapter.inject({ method: 'GET', url: '/' });
+
+      expect(response.statusCode).to.equal(200);
+      expect(response.headers.trailer).to.be.undefined;
+      expect(response.payload).to.equal('data');
+    });
+
+    it('should answer a file with a 204 without the header', async () => {
+      serve(reply =>
+        adapter.reply(reply, new StreamableFile(Buffer.from('x')), 204),
+      );
+
+      const response = await adapter.inject({ method: 'GET', url: '/' });
+
+      expect(response.statusCode).to.equal(204);
+      expect(response.headers.trailer).to.be.undefined;
+    });
+
+    it('should keep the header of a file without a length', async () => {
+      serve(reply =>
+        adapter.reply(
+          reply,
+          new StreamableFile(Readable.from([Buffer.from('data')])),
+        ),
+      );
+
+      const response = await adapter.inject({ method: 'GET', url: '/' });
+
+      expect(response.statusCode).to.equal(200);
+      expect(response.headers.trailer).to.equal('Content-MD5');
+      expect(response.payload).to.equal('data');
+    });
   });
 });

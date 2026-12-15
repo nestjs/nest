@@ -7,6 +7,8 @@ import { ExpressAdapter } from '@nestjs/platform-express';
 import { expect } from 'chai';
 import { EventEmitter } from 'events';
 import * as express from 'express';
+import * as http from 'http';
+import type { AddressInfo } from 'net';
 import * as sinon from 'sinon';
 import { PassThrough, Readable, Writable } from 'stream';
 import * as request from 'supertest';
@@ -27,6 +29,21 @@ describe('ExpressAdapter', () => {
 
     beforeEach(() => {
       expressAdapter = new ExpressAdapter(express());
+    });
+
+    // supertest would listen on every interface, where a request to
+    // 127.0.0.1 may reach another process that has the same port there
+    let servers: http.Server[] = [];
+    const loopbackServer = () => {
+      const server = http
+        .createServer(expressAdapter.getInstance())
+        .listen(0, '127.0.0.1');
+      servers.push(server);
+      return server;
+    };
+    afterEach(() => {
+      servers.forEach(server => server.close());
+      servers = [];
     });
 
     it('should force a JSON content type for error bodies sent with a non-JSON content type', () => {
@@ -83,6 +100,94 @@ describe('ExpressAdapter', () => {
 
       expect(response.setHeader.called).to.be.false;
       expect(response.send.calledWith('<h1>Not found</h1>')).to.be.true;
+    });
+
+    describe('on a route that declares trailers', () => {
+      // Node only sends a "Trailer" header with a chunked body
+      const serve = (answer: (res: express.Response) => void) =>
+        expressAdapter.getInstance().get('/', (_req, res) => {
+          res.setHeader('Trailer', 'Content-MD5');
+          answer(res);
+        });
+
+      it('should send an error body without the header', async () => {
+        serve(res =>
+          expressAdapter.reply(res, { statusCode: 400, message: 'Bad' }, 400),
+        );
+
+        const { headers } = await request(loopbackServer())
+          .get('/')
+          .timeout(2000)
+          .expect(400, { statusCode: 400, message: 'Bad' });
+        expect(headers.trailer).to.be.undefined;
+      });
+
+      it('should send a file of known length without the header', async () => {
+        serve(res =>
+          expressAdapter.reply(res, new StreamableFile(Buffer.from('data'))),
+        );
+
+        const { headers } = await request(loopbackServer())
+          .get('/')
+          .timeout(2000)
+          .expect(200);
+        expect(headers.trailer).to.be.undefined;
+        expect(headers['content-length']).to.equal('4');
+      });
+
+      it('should answer a file that failed before the reply', async () => {
+        const source = new PassThrough();
+        const file = new StreamableFile(source).setErrorLogger(() => {});
+        source.destroy(new Error('ENOENT'));
+        await new Promise(resolve => source.once('close', resolve));
+        serve(res => expressAdapter.reply(res, file));
+
+        await request(loopbackServer())
+          .get('/')
+          .timeout(2000)
+          .expect(400, 'Bad Request');
+      });
+
+      it('should answer a file with a 204 without the header', async () => {
+        serve(res =>
+          expressAdapter.reply(res, new StreamableFile(Buffer.from('x')), 204),
+        );
+
+        const { headers } = await request(loopbackServer())
+          .get('/')
+          .timeout(2000)
+          .expect(204);
+        expect(headers.trailer).to.be.undefined;
+      });
+
+      it('should keep the header and the trailers of a chunked file', async () => {
+        serve(res => {
+          const source = Readable.from([Buffer.from('data')]);
+          source.once('end', () => res.addTrailers({ 'Content-MD5': 'abc' }));
+          expressAdapter.reply(res, new StreamableFile(source));
+        });
+
+        const response = await new Promise<http.IncomingMessage>(
+          (resolve, reject) => {
+            const server = expressAdapter
+              .getInstance()
+              .listen(0, '127.0.0.1', () => {
+                const { port } = server.address() as AddressInfo;
+                http
+                  .get({ port, host: '127.0.0.1', path: '/' }, res => {
+                    res.resume();
+                    res.once('end', () => {
+                      server.close();
+                      resolve(res);
+                    });
+                  })
+                  .on('error', reject);
+              });
+          },
+        );
+        expect(response.headers.trailer).to.equal('Content-MD5');
+        expect(response.trailers).to.deep.equal({ 'content-md5': 'abc' });
+      });
     });
 
     describe('when the body is a StreamableFile', () => {
@@ -415,6 +520,42 @@ describe('ExpressAdapter', () => {
           expect(errorHandler.firstCall.args[0].message).to.equal('ENOENT');
           expect(errorHandler.firstCall.args[1]).to.equal(response);
           expect(response.writableEnded).to.be.false;
+        });
+
+        it('should answer a route that declares trailers', async () => {
+          expressAdapter.getInstance().get('/', (_req, res) => {
+            res.setHeader('Trailer', 'Content-MD5');
+            expressAdapter.reply(res, new StreamableFile(Buffer.from('data')));
+          });
+
+          const { headers } = await request(loopbackServer())
+            .head('/')
+            .timeout(2000)
+            .expect(200);
+          expect(headers.trailer).to.be.undefined;
+          expect(headers['content-length']).to.equal('4');
+        });
+
+        it('should pass an error ending the response to the error handler', async () => {
+          const errorHandler = sinon.spy();
+          const response = createHeadResponse();
+          const endError = new Error('Invalid status message');
+          const ended = new Promise<void>(resolve =>
+            sinon.stub(response, 'end').callsFake(() => {
+              setImmediate(resolve);
+              throw endError;
+            }),
+          );
+
+          expressAdapter.reply(
+            response,
+            new StreamableFile(Buffer.from('data')).setErrorHandler(
+              errorHandler,
+            ),
+          );
+
+          await ended;
+          expect(errorHandler.calledWith(endError, response)).to.be.true;
         });
       });
     });
