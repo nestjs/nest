@@ -61,8 +61,10 @@ describe('applyDefaultLimits', () => {
   const defaults = { parts: 1000 };
 
   it('should set the parts limit when no limits are set', () => {
-    const options = applyDefaultLimits({ dest: '/uploads' });
-    expect(options).to.deep.equal({ dest: '/uploads', limits: defaults });
+    const options: MulterOptions = applyDefaultLimits({ dest: '/uploads' });
+    expect(options).to.have.all.keys('dest', 'fileFilter', 'limits');
+    expect(options.dest).to.equal('/uploads');
+    expect(options.limits).to.deep.equal(defaults);
   });
 
   it('should keep the other limits and the parts limit that is set', () => {
@@ -273,6 +275,44 @@ describe('applyDefaultLimits', () => {
       storage._removeFile({}, file, callback);
       expect(engine.count).to.equal(0);
       expect(callback.callCount).to.equal(2);
+    });
+
+    it('should fail a file whose name holds a NUL with a 400, before the filter and the engine', async () => {
+      const boundary = 'nestjs';
+      const body =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="f"; filename*=utf-8''a.%00txt\r\n` +
+        `Content-Type: text/plain\r\n\r\n` +
+        `x\r\n` +
+        `--${boundary}--\r\n`;
+      const req = Object.assign(Readable.from([Buffer.from(body)]), {
+        headers: {
+          'content-type': `multipart/form-data; boundary=${boundary}`,
+          'content-length': String(Buffer.byteLength(body)),
+        },
+      });
+      const fileFilter = sinon.spy((_req: any, _file: any, cb: any) =>
+        cb(null, true),
+      );
+      const filename = sinon.spy();
+      const options = applyDefaultLimits({
+        fileFilter,
+        storage: multer.diskStorage({ destination: tmpdir(), filename }),
+      });
+      await expect(
+        new Promise<void>((resolve, reject) =>
+          (multer as any)(options).single('f')(
+            req as any,
+            {} as any,
+            (err?: any) => (err ? reject(err) : resolve()),
+          ),
+        ),
+      ).to.eventually.be.rejected.and.include({
+        status: 400,
+        message: 'Invalid file name',
+      });
+      expect(fileFilter.called).to.be.false;
+      expect(filename.called).to.be.false;
     });
 
     it('should fail the request when disk storage cannot create the file, with multer', async () => {

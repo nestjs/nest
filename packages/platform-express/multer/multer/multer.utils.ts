@@ -52,9 +52,9 @@ export function applyDefaultLimits<T extends MulterOptions>(options: T): T {
   const storage: any = options.storage;
   return {
     ...options,
-    ...(isFunction(fileFilter) && {
-      fileFilter: passErrorToCallback(fileFilter),
-    }),
+    fileFilter: refuseNulInFileName(
+      isFunction(fileFilter) ? passErrorToCallback(fileFilter) : undefined,
+    ),
     ...(isFunction(storage?._handleFile) && {
       storage: passStorageErrorToCallback(storage),
     }),
@@ -104,6 +104,28 @@ function passErrorToCallback(fileFilter: FileFilter): FileFilter {
     if (isFunction((result as PromiseLike<unknown> | undefined)?.then)) {
       (result as PromiseLike<unknown>).then(undefined, fail);
     }
+  };
+}
+
+/**
+ * Fails a file whose name holds a NUL character with a 400, before the
+ * filter and the storage engine see it: no file system accepts such a
+ * name, and a storage engine that builds its path from the client's file
+ * name (e.g. keeping its extension) would otherwise throw where nothing
+ * catches it, once a `filename` function calls back later than at once.
+ */
+function refuseNulInFileName(fileFilter: FileFilter | undefined): FileFilter {
+  return (req, file, callback) => {
+    if (file.originalname?.includes('\0')) {
+      return callback(
+        new BadRequestException(multerExceptions.INVALID_FILE_NAME) as any,
+        false,
+      );
+    }
+    if (fileFilter) {
+      return fileFilter(req, file, callback);
+    }
+    callback(null, true);
   };
 }
 
