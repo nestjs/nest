@@ -224,6 +224,28 @@ describe('Middleware - URI versioning with a default version', () => {
     await request(app.getHttpServer()).get('/v1/dogs').expect(200, '1');
   });
 
+  it(`forRoutes({ path: '{:name}', method: RequestMethod.GET }) should run on "/v1/dogs"`, async () => {
+    // "/{:name}" holds an optional parameter, not a wildcard, and so does
+    // not match "/v1/dogs" by itself
+    await createApp({ path: '{:name}', method: RequestMethod.GET });
+    await request(app.getHttpServer()).get('/v1/dogs').expect(200, '1');
+  });
+
+  it(`forRoutes('{:name}/multiple') should run once on "/v1/dogs/multiple"`, async () => {
+    await createApp('{:name}/multiple');
+    await request(app.getHttpServer()).get('/dogs/multiple').expect(200, '1');
+    await request(app.getHttpServer())
+      .get('/v1/dogs/multiple')
+      .expect(200, '1');
+  });
+
+  it(`forRoutes('*path/multiple') should run once on "/v1/dogs/multiple"`, async () => {
+    await createApp('*path/multiple');
+    await request(app.getHttpServer())
+      .get('/v1/dogs/multiple')
+      .expect(200, '1');
+  });
+
   it(`forRoutes(NeutralDogsController) should only run on its own routes`, async () => {
     await createApp(NeutralDogsController);
     await request(app.getHttpServer()).get('/dogs/neutral').expect(200, '1');

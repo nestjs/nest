@@ -204,6 +204,35 @@ describe('RouteInfoPathExtractor', () => {
         ).to.eql(['/api/bar', '/api/v1/bar']);
       });
 
+      it(`should also add it to a route that only starts with a wildcard or an optional group`, () => {
+        withDefaultVersion('1');
+        for (const path of [
+          '/{:slug}',
+          '/{:lang}/news',
+          '/{:lang/}account',
+          '/*tenant/status',
+        ]) {
+          expect(
+            routeInfoPathExtractor.extractPathsFrom({
+              path,
+              method: RequestMethod.GET,
+            }),
+          ).to.eql([path, '/v1' + path]);
+        }
+      });
+
+      it(`should not add it to a path that is a single wildcard`, () => {
+        withDefaultVersion('1');
+        for (const path of ['/*', '/*path', '/{*path}', '/{*path}/']) {
+          expect(
+            routeInfoPathExtractor.extractPathsFrom({
+              path,
+              method: RequestMethod.GET,
+            }),
+          ).to.have.lengthOf(1);
+        }
+      });
+
       it(`should not add it to an excluded route`, () => {
         withDefaultVersion('1');
         expect(

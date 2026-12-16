@@ -8,7 +8,7 @@ import {
   addLeadingSlash,
   stripEndSlash,
 } from '@nestjs/common/utils/shared.utils';
-import { pathToRegexp } from 'path-to-regexp';
+import { parse, pathToRegexp, Token } from 'path-to-regexp';
 import { ApplicationConfig } from '../application-config';
 import { ExcludeRouteMetadata } from '../router/interfaces/exclude-route-metadata.interface';
 import { LegacyRouteConverter } from '../router/legacy-route-converter';
@@ -18,6 +18,8 @@ import { isStaticPath, stripEndSlashes } from './utils';
 
 // Named so that it does not clash with a parameter of an excluded route
 const URI_VERSION_PARAM = 'nestUriVersion';
+
+const SIMPLE_WILDCARDS = ['*', '/*', '/*/', '(.*)', '/(.*)'];
 
 /**
  * A route of a controller, as the router serves it: on which side of the
@@ -85,6 +87,20 @@ export class RouteInfoPathExtractor {
           : this.prefixPath
             ? [this.prefixPath + '$', this.prefixPath + addLeadingSlash(path)]
             : [addLeadingSlash(path)];
+
+      if (wildcardVersionPaths.length === 0 && !this.isACatchAll(path)) {
+        // Only a catch-all reaches the versioned paths on its own: "/{:slug}"
+        // does not match "/v1/cats", so the routes of the default version
+        // need a mount under each version segment
+        entries.push(
+          ...versionPaths
+            .filter(versionPath => versionPath !== '')
+            .map(
+              versionPath =>
+                this.prefixPath + versionPath + addLeadingSlash(path),
+            ),
+        );
+      }
 
       if (!Array.isArray(this.excludedGlobalPrefixRoutes)) {
         return entries;
@@ -432,9 +448,40 @@ export class RouteInfoPathExtractor {
     return this.extractNonWildcardPathsFrom(route);
   }
 
+  /**
+   * Tells whether the path consists of a single wildcard ("*", "/*path",
+   * "/{*path}"), so that it matches the paths under any prefix and version.
+   */
+  private isACatchAll(path: string): boolean {
+    if (SIMPLE_WILDCARDS.includes(path)) {
+      return true;
+    }
+    let tokens: Token[];
+    try {
+      ({ tokens } = parse(stripEndSlash(path)));
+    } catch {
+      // Legacy or Fastify syntax, which "path-to-regexp" does not read
+      return false;
+    }
+    const [slash, segment, ...rest] = tokens;
+    const wildcard =
+      segment?.type === 'group' && segment.tokens.length === 1
+        ? segment.tokens[0]
+        : segment;
+    return (
+      slash?.type === 'text' &&
+      slash.value === '/' &&
+      wildcard?.type === 'wildcard' &&
+      rest.length === 0
+    );
+  }
+
+  /**
+   * Tells whether the path begins with a wildcard or an optional group,
+   * whatever comes after it.
+   */
   private isAWildcard(path: string): boolean {
-    const isSimpleWildcard = ['*', '/*', '/*/', '(.*)', '/(.*)'];
-    if (isSimpleWildcard.includes(path)) {
+    if (SIMPLE_WILDCARDS.includes(path)) {
       return true;
     }
 
