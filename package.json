@@ -144,7 +144,7 @@
     "multer": "2.5.0",
     "mysql2": "3.26.1",
     "nats": "2.29.3",
-    "oxlint": "1.95.0",
+    "oxlint": "1.97.0",
     "prettier": "^3.7.4",
     "redis": "6.4.0",
     "rxjs-compat": "6.6.7",
