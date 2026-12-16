@@ -315,7 +315,51 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   }
 
   public enableCors(options: CorsOptions | CorsOptionsDelegate<any>) {
-    return this.use(cors(options as any));
+    // The cors package drops what the options delegate and the origin
+    // function return, so the rejection of an async one would go unhandled.
+    // It fails the request through the function's callback instead.
+    const withOrigin = (corsOptions: CorsOptions | undefined) =>
+      isFunction(corsOptions?.origin)
+        ? {
+            ...corsOptions,
+            origin: this.observeCorsCallback(corsOptions.origin),
+          }
+        : corsOptions;
+    if (isFunction(options)) {
+      const delegate = this.observeCorsCallback(options);
+      return this.use(
+        cors((req: any, callback: Function) =>
+          delegate(req, (err: Error | null, corsOptions?: CorsOptions) =>
+            callback(err, withOrigin(corsOptions)),
+          ),
+        ),
+      );
+    }
+    return this.use(cors(withOrigin(options) as any));
+  }
+
+  private observeCorsCallback(fn: Function) {
+    return (arg: unknown, callback: Function) => {
+      let completed = false;
+      const callbackOnce = (err: Error | null, value?: unknown) => {
+        if (completed) {
+          if (err) {
+            this.logger.error(err);
+          }
+          return;
+        }
+        completed = true;
+        callback(err, value);
+      };
+      const result = fn(arg, callbackOnce);
+      if (result && typeof result.then === 'function') {
+        result.then(undefined, (err: unknown) =>
+          callbackOnce(
+            err instanceof Error ? err : new Error('CORS callback failed'),
+          ),
+        );
+      }
+    };
   }
 
   public createMiddlewareFactory(

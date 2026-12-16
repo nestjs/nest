@@ -17,6 +17,12 @@ import * as request from 'supertest';
 describe('ExpressAdapter', () => {
   afterEach(() => sinon.restore());
 
+  const waitFor = async (condition: () => boolean) => {
+    for (let i = 0; i < 100 && !condition(); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+
   describe('reply', () => {
     let expressAdapter: ExpressAdapter;
 
@@ -591,6 +597,88 @@ describe('ExpressAdapter', () => {
           expect(errorHandler.calledWith(endError, response)).to.be.true;
         });
       });
+    });
+  });
+
+  describe('enableCors', () => {
+    let expressAdapter: ExpressAdapter;
+    let server: http.Server;
+
+    beforeEach(() => {
+      expressAdapter = new ExpressAdapter(express());
+      // supertest would listen on every interface, where a request to
+      // 127.0.0.1 may reach another process that has the same port there
+      server = http.createServer(expressAdapter.getInstance());
+      return new Promise<void>(resolve =>
+        server.listen(0, '127.0.0.1', () => resolve()),
+      );
+    });
+
+    afterEach(() => server.close());
+
+    const lookupError = new Error('Tenant lookup failed');
+    const rejecting = async () => {
+      throw lookupError;
+    };
+    // The route and an error handler, after the CORS middleware
+    const get = () => {
+      expressAdapter
+        .getInstance()
+        .get('/', (_req, res) => res.send('ok'))
+        .use(
+          (
+            err: Error,
+            _req: express.Request,
+            res: express.Response,
+            _next: express.NextFunction,
+          ) => res.status(500).send(err.message),
+        );
+      return request(server)
+        .get('/')
+        .set('Origin', 'https://shop.example')
+        .timeout(2000);
+    };
+
+    it('should fail the request when an async origin function rejects', async () => {
+      expressAdapter.enableCors({ origin: rejecting });
+      await get().expect(500, 'Tenant lookup failed');
+    });
+
+    it('should fail the request when an async options delegate rejects', async () => {
+      expressAdapter.enableCors(rejecting);
+      await get().expect(500, 'Tenant lookup failed');
+    });
+
+    it('should fail the request when the origin function of delegated options rejects', async () => {
+      expressAdapter.enableCors((_req: any, callback) =>
+        callback(null as any, { origin: rejecting }),
+      );
+      await get().expect(500, 'Tenant lookup failed');
+    });
+
+    it('should apply the origin an async origin function passes on', async () => {
+      expressAdapter.enableCors({
+        origin: async (origin: any, callback: any) => {
+          await Promise.resolve();
+          callback(null, origin);
+        },
+      });
+      await get()
+        .expect('Access-Control-Allow-Origin', 'https://shop.example')
+        .expect(200, 'ok');
+    });
+
+    it('should log a rejection after the origin was passed on', async () => {
+      const logError = sinon.stub((expressAdapter as any).logger, 'error');
+      expressAdapter.enableCors({
+        origin: async (origin: any, callback: any) => {
+          callback(null, origin);
+          throw lookupError;
+        },
+      });
+      await get().expect(200, 'ok');
+      await waitFor(() => logError.called);
+      expect(logError.calledWith(lookupError)).to.be.true;
     });
   });
 
