@@ -7,9 +7,12 @@ import { ExpressAdapter } from '@nestjs/platform-express';
 import { expect } from 'chai';
 import { EventEmitter } from 'events';
 import * as express from 'express';
+import { mkdtemp, rm, writeFile } from 'fs/promises';
 import * as http from 'http';
 import * as net from 'net';
 import type { AddressInfo } from 'net';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import * as sinon from 'sinon';
 import { PassThrough, Readable, Writable } from 'stream';
 import * as request from 'supertest';
@@ -679,6 +682,82 @@ describe('ExpressAdapter', () => {
       await get().expect(200, 'ok');
       await waitFor(() => logError.called);
       expect(logError.calledWith(lookupError)).to.be.true;
+    });
+  });
+
+  describe('useStaticAssets', () => {
+    let expressAdapter: ExpressAdapter;
+    let server: http.Server;
+    let root: string;
+
+    beforeEach(() => {
+      expressAdapter = new ExpressAdapter(express());
+      // supertest would listen on every interface, where a request to
+      // 127.0.0.1 may reach another process that has the same port there
+      server = http.createServer(expressAdapter.getInstance());
+      return new Promise<void>(resolve =>
+        server.listen(0, '127.0.0.1', () => resolve()),
+      );
+    });
+
+    afterEach(() => server.close());
+
+    beforeEach(async () => {
+      root = await mkdtemp(join(tmpdir(), 'nest-static-'));
+      await writeFile(join(root, 'report.txt'), 'report');
+    });
+
+    afterEach(() => rm(root, { recursive: true, force: true }));
+
+    it('should end only the response when setHeaders throws', async () => {
+      const logError = sinon.stub((expressAdapter as any).logger, 'error');
+      const headerError = new Error('Invalid character in header content');
+      expressAdapter.useStaticAssets(root, {
+        setHeaders: () => {
+          throw headerError;
+        },
+      });
+
+      const failure = await request(server)
+        .get('/report.txt')
+        .timeout(2000)
+        .then(
+          () => undefined,
+          (err: any) => err,
+        );
+      expect(failure?.code).to.equal('ECONNRESET');
+      expect(logError.calledWith(headerError)).to.be.true;
+    });
+
+    it('should log a rejection of an async setHeaders', async () => {
+      const logError = sinon.stub((expressAdapter as any).logger, 'error');
+      const headerError = new Error('Lookup failed');
+      expressAdapter.useStaticAssets(root, {
+        setHeaders: async () => {
+          throw headerError;
+        },
+      });
+
+      await request(server).get('/report.txt').expect(200, 'report');
+      await waitFor(() => logError.called);
+      expect(logError.calledWith(headerError)).to.be.true;
+    });
+
+    it('should call setHeaders with the arguments and receiver send gives it', async () => {
+      const setHeaders = sinon.spy((res: any) =>
+        res.setHeader('X-Report', 'yes'),
+      );
+      expressAdapter.useStaticAssets(root, { prefix: '/files', setHeaders });
+
+      await request(server)
+        .get('/files/report.txt')
+        .expect('X-Report', 'yes')
+        .expect(200, 'report');
+      const [, path, stat] = setHeaders.firstCall.args as any[];
+      expect(path).to.equal(join(root, 'report.txt'));
+      expect(stat.size).to.equal(6);
+      // send's SendStream
+      expect(setHeaders.firstCall.thisValue).to.be.instanceOf(EventEmitter);
     });
   });
 

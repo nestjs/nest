@@ -288,6 +288,9 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   }
 
   public useStaticAssets(path: string, options: ServeStaticOptions) {
+    if (isFunction(options?.setHeaders)) {
+      options = { ...options, setHeaders: this.guardSetHeaders(options) };
+    }
     if (options && options.prefix) {
       return this.use(options.prefix, express.static(path, options));
     }
@@ -358,6 +361,25 @@ export class ExpressAdapter extends AbstractHttpAdapter<
             err instanceof Error ? err : new Error('CORS callback failed'),
           ),
         );
+      }
+    };
+  }
+
+  private guardSetHeaders(options: ServeStaticOptions) {
+    const { setHeaders } = options;
+    const logger = this.logger;
+    // send calls it from a file system callback, where nothing else would
+    // catch a throw. The response is destroyed, as send goes on to stream
+    // the file once it returns.
+    return function (this: unknown, res: any, path: string, stat: any) {
+      try {
+        const result = setHeaders!.call(this, res, path, stat);
+        if (result && typeof result.then === 'function') {
+          result.then(undefined, (err: unknown) => logger.error(err));
+        }
+      } catch (err) {
+        logger.error(err);
+        res.destroy();
       }
     };
   }
