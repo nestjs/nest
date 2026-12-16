@@ -998,6 +998,66 @@ describe('ClientGrpcProxy', () => {
         'grpc.primary_user_agent': 'app',
       });
     });
+
+    // grpc-js takes the limit whenever the key is there, and no size compares
+    // greater than these, so there would be no limit
+    it.each([undefined, null, NaN, '16mb'])(
+      'should leave out a receive limit of %o, for the default of grpc-js',
+      receiveLimit => {
+        const limited = new ClientGrpcProxy({
+          protoPath: join(import.meta.dirname, './test.proto'),
+          package: 'test',
+          channelOptions: {
+            'grpc.max_receive_message_length': receiveLimit as any,
+          },
+        });
+        const grpcClient = vi.fn();
+        (limited as any).grpcClients = [{ test: grpcClient }];
+
+        limited.createClientByServiceName('test');
+
+        expect(grpcClient.mock.calls[0][2]).not.toHaveProperty(
+          'grpc.max_receive_message_length',
+        );
+      },
+    );
+
+    it('should leave out a non-numeric "maxReceiveMessageLength", for the default of grpc-js', () => {
+      const limited = new ClientGrpcProxy({
+        protoPath: join(import.meta.dirname, './test.proto'),
+        package: 'test',
+        maxReceiveMessageLength: '16mb' as any,
+      });
+      const grpcClient = vi.fn();
+      (limited as any).grpcClients = [{ test: grpcClient }];
+
+      limited.createClientByServiceName('test');
+
+      expect(grpcClient.mock.calls[0][2]).not.toHaveProperty(
+        'grpc.max_receive_message_length',
+      );
+    });
+
+    it.each([1024, -1, '1024'])(
+      'should keep a receive limit of %o',
+      receiveLimit => {
+        const limited = new ClientGrpcProxy({
+          protoPath: join(import.meta.dirname, './test.proto'),
+          package: 'test',
+          channelOptions: {
+            'grpc.max_receive_message_length': receiveLimit as any,
+          },
+        });
+        const grpcClient = vi.fn();
+        (limited as any).grpcClients = [{ test: grpcClient }];
+
+        limited.createClientByServiceName('test');
+
+        expect(
+          grpcClient.mock.calls[0][2]['grpc.max_receive_message_length'],
+        ).toBe(receiveLimit);
+      },
+    );
   });
 
   describe('createClients', () => {
