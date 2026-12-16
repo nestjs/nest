@@ -3463,6 +3463,93 @@ describe('FastifyAdapter', () => {
 
       expect(register).toHaveBeenCalledOnce();
     });
+
+    describe('setHeaders', () => {
+      let root: string;
+
+      beforeEach(() => {
+        root = mkdtempSync(join(tmpdir(), 'nest-fastify-static-'));
+        writeFileSync(join(root, 'report.txt'), 'report');
+        fastifyAdapter = new FastifyAdapter();
+      });
+
+      afterEach(async () => {
+        await fastifyAdapter.close();
+        rmSync(root, { recursive: true, force: true });
+      });
+
+      const serve = async (options: Record<string, any>) => {
+        fastifyAdapter.useStaticAssets({ root, ...options });
+        const instance = fastifyAdapter.getInstance();
+        await instance.ready();
+        return instance;
+      };
+
+      it('should end only the response when setHeaders throws', async () => {
+        const logError = vi
+          .spyOn(fastifyAdapter['logger'], 'error')
+          .mockImplementation(() => {});
+        const headerError = new Error('Invalid character in header content');
+
+        const instance = await serve({
+          setHeaders: () => {
+            throw headerError;
+          },
+        });
+
+        await expect(
+          instance.inject({ method: 'GET', url: '/report.txt' }),
+        ).rejects.toThrow();
+        expect(logError).toHaveBeenCalledWith(headerError);
+      });
+
+      it('should log a rejection of an async setHeaders', async () => {
+        const logError = vi
+          .spyOn(fastifyAdapter['logger'], 'error')
+          .mockImplementation(() => {});
+        const headerError = new Error('Lookup failed');
+
+        const instance = await serve({
+          setHeaders: async () => {
+            throw headerError;
+          },
+        });
+
+        const res = await instance.inject({
+          method: 'GET',
+          url: '/report.txt',
+        });
+        expect(res.statusCode).toBe(200);
+        expect(res.payload).toBe('report');
+        await vi.waitFor(() =>
+          expect(logError).toHaveBeenCalledWith(headerError),
+        );
+      });
+
+      it('should call setHeaders with the arguments @fastify/static gives it', async () => {
+        const setHeaders = vi.fn((reply: any) => {
+          reply.header('X-Report', 'yes');
+        });
+
+        const instance = await serve({
+          prefix: '/files',
+          setHeaders,
+        });
+
+        const res = await instance.inject({
+          method: 'GET',
+          url: '/files/report.txt',
+        });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.headers['x-report']).toBe('yes');
+        expect(setHeaders).toHaveBeenCalledWith(
+          expect.anything(),
+          join(root, 'report.txt'),
+          expect.objectContaining({ size: 6 }),
+        );
+      });
+    });
   });
 
   describe('enableCors', () => {

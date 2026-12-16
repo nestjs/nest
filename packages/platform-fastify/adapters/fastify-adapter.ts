@@ -1294,6 +1294,9 @@ export class FastifyAdapter<
   // this returns, so awaiting here would enqueue the plugin after the caller
   // has already moved on to `listen()`.
   public useStaticAssets(options: FastifyStaticOptions) {
+    if (isFunction(options?.setHeaders)) {
+      options = { ...options, setHeaders: this.guardSetHeaders(options) };
+    }
     return this.register(
       loadPackage(
         '@fastify/static',
@@ -1302,6 +1305,27 @@ export class FastifyAdapter<
       ),
       options,
     );
+  }
+
+  private guardSetHeaders(options: FastifyStaticOptions) {
+    const { setHeaders } = options;
+    const logger = this.logger;
+    // @fastify/static calls it while sending a file, where nothing catches
+    // what it throws: the response is destroyed instead, as send does. A
+    // rejection of an async one is logged, as it is on the other adapters.
+    return function (this: unknown, reply: any, path: string, stat: any) {
+      try {
+        const result: unknown = setHeaders!.call(this, reply, path, stat);
+        if (result && typeof (result as Promise<void>).then === 'function') {
+          (result as Promise<void>).then(undefined, (err: unknown) =>
+            logger.error(err),
+          );
+        }
+      } catch (err) {
+        logger.error(err);
+        reply.raw.destroy();
+      }
+    };
   }
 
   // Handed over unawaited for the same reason as `useStaticAssets()` above.
