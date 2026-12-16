@@ -19,7 +19,7 @@
     "test:e2e": "vitest run --config ./vitest.config.e2e.mts"
   },
   "dependencies": {
-    "@apollo/server": "5.5.2",
+    "@apollo/server": "5.5.4",
     "@graphql-tools/utils": "13.2.3",
     "@nestjs/apollo": "14.2.1",
     "@nestjs/common": "12.6.2",
