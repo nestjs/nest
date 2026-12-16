@@ -15,6 +15,12 @@ import { MESSAGES } from '../constants.js';
 import { HttpAdapterHost } from '../helpers/http-adapter-host.js';
 import { isFunction, isObject } from '@nestjs/common/internal';
 
+/**
+ * How long, in milliseconds, a failed response whose "end()" a middleware has
+ * replaced may take to end before it is destroyed (see `abortResponse()`).
+ */
+const REPLACED_END_TIMEOUT = 5_000;
+
 export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
   private static readonly logger = new Logger('ExceptionsHandler');
 
@@ -86,6 +92,11 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
    * to an ended response that has not finished yet emits an "error" nobody
    * listens to. A response that is still open is destroyed instead, which
    * discards such writes; one its writer has ended is left to finish.
+   *
+   * A middleware that replaces "end()" may hold back the end of a complete
+   * response: "compression" until the body is compressed, "express-session"
+   * until the session is saved. Such a response is only destroyed if it does
+   * not end in time.
    */
   private abortResponse(
     response: any,
@@ -97,7 +108,18 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
       rawResponse?.writableEnded === false &&
       isFunction(rawResponse.destroy)
     ) {
-      rawResponse.destroy();
+      if (!Object.hasOwn(rawResponse, 'end')) {
+        rawResponse.destroy();
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (!rawResponse.writableEnded) {
+          rawResponse.destroy();
+        }
+      }, REPLACED_END_TIMEOUT);
+      // No "close" follows if the client has left already
+      timer.unref();
+      rawResponse.once('close', () => clearTimeout(timer));
       return;
     }
     applicationRef.end(response);
