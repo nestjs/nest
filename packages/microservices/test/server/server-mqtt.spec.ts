@@ -422,13 +422,65 @@ describe('ServerMqtt', () => {
       });
 
       it('should wait for "gracePeriod" at most', async () => {
-        const { gracefulServer, waitSpy } = createGracefulServer({
-          gracePeriod: 500,
-        });
+        vi.useFakeTimers();
+        try {
+          const { gracefulServer, waitSpy } = createGracefulServer({
+            gracePeriod: 500,
+          });
 
-        await gracefulServer.close();
+          await gracefulServer.close();
 
-        expect(waitSpy).toHaveBeenCalledExactlyOnceWith(500);
+          expect(waitSpy).toHaveBeenCalledExactlyOnceWith(500);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('should not wait for the unsubscribe longer than "gracePeriod"', async () => {
+        vi.useFakeTimers();
+        try {
+          const { gracefulServer, client, waitSpy } = createGracefulServer({
+            gracePeriod: 500,
+          });
+          client.unsubscribeAsync.mockReturnValue(new Promise(() => {}));
+
+          const closing = gracefulServer.close();
+          await vi.advanceTimersByTimeAsync(499);
+          expect(client.endAsync).not.toHaveBeenCalled();
+
+          await vi.advanceTimersByTimeAsync(1);
+          await closing;
+          expect(waitSpy).not.toHaveBeenCalled();
+          expect(client.endAsync).toHaveBeenCalledExactlyOnceWith(true);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('should share one "gracePeriod" between the unsubscribe and the handlers', async () => {
+        vi.useFakeTimers();
+        try {
+          const { gracefulServer, client, waitSpy } = createGracefulServer({
+            gracePeriod: 1000,
+          });
+          client.unsubscribeAsync.mockReturnValue(
+            new Promise(resolve => setTimeout(resolve, 600)),
+          );
+          waitSpy.mockReturnValue(
+            new Promise(resolve => setTimeout(resolve, 1000)),
+          );
+
+          const closing = gracefulServer.close();
+          await vi.advanceTimersByTimeAsync(999);
+          expect(client.endAsync).not.toHaveBeenCalled();
+
+          await vi.advanceTimersByTimeAsync(1);
+          await closing;
+          expect(waitSpy).toHaveBeenCalledExactlyOnceWith(400);
+          expect(client.endAsync).toHaveBeenCalledExactlyOnceWith(true);
+        } finally {
+          vi.useRealTimers();
+        }
       });
 
       it('should still end the connection when it is lost before the broker answers', async () => {

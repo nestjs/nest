@@ -158,21 +158,32 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     const mqttClient = this.mqttClient;
     this.mqttClient = null;
     this.pendingEventListeners = [];
+    let graceDeadline: number | undefined;
     if (mqttClient && this.getOptionsProp(this.options, 'gracefulShutdown')) {
-      await this.stopReceivingMessages(mqttClient);
-      await this.waitForHandlersInFlight(
+      // Both waits share one deadline, so that "close()" ends within the
+      // grace period (e.g. sized to fit a termination window)
+      const gracePeriod = this.normalizeGracePeriod(
         this.getOptionsProp(this.options, 'gracePeriod'),
       );
+      graceDeadline = Date.now() + gracePeriod;
+      await this.stopReceivingMessages(mqttClient, gracePeriod);
+      const remaining = graceDeadline - Date.now();
+      if (remaining > 0) {
+        await this.waitForHandlersInFlight(remaining);
+      }
     }
     // Awaited, so that a close() the caller awaits really has the connection
     // closed, as with the other transports: mqtt closes it on a later tick and
     // the broker still delivers to it until then. mqtt stops reconnecting,
     // then waits for the broker to acknowledge the packets in flight (e.g. a
     // QoS 1 reply). Without a connection that never happens.
-    await mqttClient?.endAsync(!mqttClient.connected);
+    await mqttClient?.endAsync(
+      !mqttClient.connected ||
+        (graceDeadline !== undefined && graceDeadline <= Date.now()),
+    );
   }
 
-  private async stopReceivingMessages(mqttClient: MqttClient) {
+  private async stopReceivingMessages(mqttClient: MqttClient, timeout: number) {
     // On a reconnect, mqtt subscribes again to every topic it has not
     // unsubscribed from. Turned off, as the client is discarded after close().
     mqttClient.options.resubscribe = false;
@@ -184,12 +195,21 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     if (topics.length === 0 || !mqttClient.connected) {
       return;
     }
-    try {
-      await mqttClient.unsubscribeAsync(topics);
-    } catch {
-      // The connection was lost before the broker answered. The next one does
-      // not resubscribe either.
-    }
+    // The unsubscribe ends with a round trip to the server, which a client
+    // that is reconnecting may not complete, so it is not waited for longer
+    // than "timeout".
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeout);
+    });
+    await Promise.race([
+      mqttClient.unsubscribeAsync(topics).catch(() => {
+        // The connection was lost before the broker answered. The next one does
+        // not resubscribe either.
+      }),
+      timedOut,
+    ]);
+    clearTimeout(timer);
   }
 
   private getSubscriptionTopic(pattern: string, handler: MessageHandler) {
