@@ -235,6 +235,26 @@ describe('FileInterceptor', () => {
       );
     });
 
+    it('should reject a file whose name holds a NUL before fileFilter and storage', async () => {
+      const fileFilter = vi.fn((_req, _file, cb) => cb(null, true));
+      const storage = {
+        _handleFile: vi.fn((_req, _file, cb) => cb(null, {})),
+        _removeFile: vi.fn((_req, _file, cb) => cb(null)),
+      };
+      const target = new (FileInterceptor('avatar', { fileFilter, storage }))();
+      const req = createFakeRequest([file('avatar', 'x', 'a.\0txt')]);
+
+      await expect(
+        target.intercept(createContext(req), handler),
+      ).rejects.toEqual(
+        new BadRequestException('Invalid file name', {
+          cause: new MultipartError('INVALID_FILE_NAME'),
+        }),
+      );
+      expect(fileFilter).not.toHaveBeenCalled();
+      expect(storage._handleFile).not.toHaveBeenCalled();
+    });
+
     it('should destroy the request when the response is sent while the body is being received', async () => {
       const storage = {
         _handleFile: (_req: any, incoming: any, cb: any) =>

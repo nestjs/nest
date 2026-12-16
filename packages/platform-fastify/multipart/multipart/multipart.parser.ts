@@ -166,6 +166,12 @@ function applyFileFilter(
   req: FastifyRequest,
   file: IncomingMultipartFile,
 ): Promise<boolean> {
+  // Same check as platform-express's `refuseNulInFileName`: no file system
+  // accepts a NUL character in a file name, so fail before the user's filter
+  // and the storage engine see it.
+  if (file.originalname.includes('\0')) {
+    return Promise.reject(new MultipartError('INVALID_FILE_NAME'));
+  }
   if (!options.fileFilter) {
     return Promise.resolve(true);
   }

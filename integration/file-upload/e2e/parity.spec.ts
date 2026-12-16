@@ -239,6 +239,55 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
       );
       expect(res.body.file.originalname).toBe('a"b\nc.txt');
     });
+
+    it('should reject a file whose name holds a NUL character', async () => {
+      const boundary = '----nestboundary';
+      const nulPart = (name: string) =>
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="${name}"; filename*=utf-8''a.%00txt\r\n` +
+        'Content-Type: text/plain\r\n\r\nhello\r\n';
+      const expected = {
+        status: 400,
+        body: {
+          statusCode: 400,
+          error: 'Bad Request',
+          message: 'Invalid file name',
+        },
+      };
+
+      const single = await expectParity(http =>
+        http
+          .post('/single')
+          .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+          .send(`${nulPart('avatar')}--${boundary}--\r\n`),
+      );
+      expect(single).toEqual(expected);
+
+      // Earlier files in the same request are removed on disk too.
+      const disk = await expectParity(http =>
+        http
+          .post('/disk')
+          .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+          .send(
+            `--${boundary}\r\n` +
+              'Content-Disposition: form-data; name="docs"; filename="ok.txt"\r\n' +
+              'Content-Type: text/plain\r\n\r\nfine\r\n' +
+              `${nulPart('docs')}--${boundary}--\r\n`,
+          ),
+      );
+      expect(disk).toEqual(expected);
+      expect(readdirSync(dirs.express)).toEqual([]);
+      expect(readdirSync(dirs.fastify)).toEqual([]);
+      expect(readdirSync(dirs.node)).toEqual([]);
+
+      const streamed = await expectParity(http =>
+        http
+          .post('/hash')
+          .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+          .send(`${nulPart('upload')}--${boundary}--\r\n`),
+      );
+      expect(streamed).toEqual(expected);
+    });
   });
 
   describe('ParseFilePipe', () => {
