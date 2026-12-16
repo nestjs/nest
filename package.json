@@ -95,7 +95,7 @@
     "@grpc/grpc-js": "1.14.7",
     "@grpc/proto-loader": "0.8.1",
     "@nats-io/transport-node": "^3.0.2",
-    "@nestjs/apollo": "14.2.1",
+    "@nestjs/apollo": "14.2.2",
     "@nestjs/graphql": "14.2.2",
     "@nestjs/mongoose": "12.0.2",
     "@nestjs/typeorm": "12.0.3",
