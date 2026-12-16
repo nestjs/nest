@@ -1,6 +1,7 @@
 import { iterate } from 'iterare';
 import { getClassRef } from '../helpers/class-ref-registry.js';
 import { ContextCreator } from '../helpers/context-creator.js';
+import { isThenable } from '../helpers/is-thenable.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
 import { NestContainer } from '../injector/container.js';
 import {
@@ -29,13 +30,17 @@ export class BaseExceptionFilterContext extends ContextCreator {
     if (isEmpty(metadata)) {
       return [] as any[] as R;
     }
+    // A promise has a "catch" method too, and an invalid filter class can
+    // resolve to an instance without one
     return iterate(metadata)
       .filter(
         instance =>
-          instance && (isFunction(instance.catch) || isFunction(instance)),
+          instance &&
+          !isThenable(instance) &&
+          (isFunction(instance.catch) || isFunction(instance)),
       )
       .map(filter => this.getFilterInstance(filter, contextId, inquirerId))
-      .filter(item => !!item)
+      .filter(item => !!item && !isThenable(item) && isFunction(item.catch))
       .map(instance => ({
         func: instance!.catch.bind(instance),
         exceptionMetatypes: this.reflectCatchExceptions(instance!),

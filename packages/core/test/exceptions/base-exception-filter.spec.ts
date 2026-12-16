@@ -170,4 +170,56 @@ describe('BaseExceptionFilterContext', () => {
       });
     });
   });
+
+  describe('createConcreteContext', () => {
+    it('should skip promises and thenables while keeping valid filters', () => {
+      const validFilter = { catch: () => null };
+      const customThenable = { then: () => null, catch: () => null };
+
+      const resolved = filter.createConcreteContext([
+        Promise.resolve(validFilter),
+        customThenable,
+        validFilter,
+      ]);
+
+      expect(resolved).toHaveLength(1);
+      expect(resolved[0].func).toBeTypeOf('function');
+    });
+
+    it('should skip a registered class whose instance has no "catch" method', () => {
+      const wrapper = new InstanceWrapper({
+        metatype: Filter,
+        instance: new Filter(),
+        isResolved: true,
+        isConstructorCalled: true,
+      });
+      vi.spyOn(filter, 'getInstanceByMetatype').mockReturnValue(wrapper);
+
+      expect(filter.createConcreteContext([Filter])).toEqual([]);
+    });
+
+    it('should skip a registered class whose resolved instance is a thenable', () => {
+      const customThenable = { then: () => null, catch: () => null };
+      const wrapper = new InstanceWrapper({
+        metatype: Filter,
+        instance: customThenable,
+        isResolved: true,
+        isConstructorCalled: true,
+      });
+      vi.spyOn(filter, 'getInstanceByMetatype').mockReturnValue(wrapper);
+
+      expect(filter.createConcreteContext([Filter])).toEqual([]);
+    });
+
+    it('should keep a class with a static "catch" method', () => {
+      class StaticFilter {
+        static catch() {}
+      }
+
+      const resolved = filter.createConcreteContext([StaticFilter]);
+
+      expect(resolved).toHaveLength(1);
+      expect(resolved[0].func).toBeTypeOf('function');
+    });
+  });
 });
