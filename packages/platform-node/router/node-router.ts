@@ -218,6 +218,7 @@ export interface NodeRouter {
  *
  * @publicApi
  */
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class NodeRouter {
   declare private stack: Layer[];
   /** See `getPrefixSkips()`; computed on first use after a layer is added. */
