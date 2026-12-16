@@ -1,7 +1,12 @@
 import { ExecutionContextHost } from '@nestjs/core/helpers/execution-context-host.js';
-import { of } from 'rxjs';
+import { lastValueFrom, of, throwError } from 'rxjs';
 import { CUSTOM_ROUTE_ARGS_METADATA } from '../../../common/constants.js';
-import { Injectable, UseGuards, UsePipes } from '../../../common/index.js';
+import {
+  Injectable,
+  UseGuards,
+  UseInterceptors,
+  UsePipes,
+} from '../../../common/index.js';
 import { GuardsConsumer } from '../../../core/guards/guards-consumer.js';
 import { GuardsContextCreator } from '../../../core/guards/guards-context-creator.js';
 import { STATIC_CONTEXT } from '../../../core/injector/constants.js';
@@ -229,6 +234,48 @@ describe('WsContextCreator', () => {
           'handle',
         );
         expect(await proxy(null, 'data')).toBe('piped');
+      });
+    });
+    describe('when a handler behind an interceptor fails', () => {
+      class ChatGateway {
+        @UseInterceptors({ intercept: (_, next) => next.handle() })
+        throws() {
+          throw new WsException('test');
+        }
+
+        @UseInterceptors({ intercept: (_, next) => next.handle() })
+        streams() {
+          return throwError(() => new WsException('test'));
+        }
+      }
+      const handleAndGetFilterHost = async (method: 'throws' | 'streams') => {
+        const handle = vi.fn();
+        vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue({
+          handle,
+        } as any);
+        vi.mocked(wsProxy.create).mockRestore();
+
+        const gateway = new ChatGateway();
+        const proxy = contextCreator.create(
+          gateway,
+          gateway[method],
+          module,
+          method,
+        );
+        const result$ = await proxy({}, { text: 'hello' });
+        await lastValueFrom(result$, { defaultValue: undefined });
+
+        expect(handle).toHaveBeenCalledOnce();
+        return handle.mock.calls[0][1].switchToWs();
+      };
+
+      it('should hand the message data to the filters when it throws', async () => {
+        const host = await handleAndGetFilterHost('throws');
+        expect(host.getData()).toEqual({ text: 'hello' });
+      });
+      it('should not hand it to the filters of the stream it returned', async () => {
+        const host = await handleAndGetFilterHost('streams');
+        expect(host.getData()).toBeUndefined();
       });
     });
   });

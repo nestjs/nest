@@ -1,9 +1,11 @@
-import { EMPTY, from, isObservable } from 'rxjs';
+import { EMPTY, from, isObservable, type Observable } from 'rxjs';
 import { catchError, ignoreElements } from 'rxjs/operators';
 import { WsExceptionsHandler } from '../exceptions/ws-exceptions-handler.js';
 import { ExecutionContextHost } from '@nestjs/core/internal';
 
 export class WsProxy {
+  private readonly keptArgs = new WeakMap<Observable<unknown>, unknown[]>();
+
   public create(
     targetCallback: (...args: unknown[]) => Promise<any>,
     exceptionsHandler: WsExceptionsHandler,
@@ -26,7 +28,7 @@ export class WsProxy {
           catchError(error => {
             const pending = this.handleError(
               exceptionsHandler,
-              streamArgs,
+              this.keptArgs.get(result) ?? streamArgs,
               error,
             );
             return pending ? from(pending).pipe(ignoreElements()) : EMPTY;
@@ -41,6 +43,20 @@ export class WsProxy {
         }
       }
     };
+  }
+
+  /**
+   * Interceptors turn the result of every handler into an Observable, which
+   * also fails when the handler itself (or a pipe) throws. Its filters get the
+   * message data too, until the handler has returned a stream of its own and
+   * "releaseArgs()" is called.
+   */
+  public keepArgs(result$: Observable<unknown>, args: unknown[]) {
+    this.keptArgs.set(result$, args);
+  }
+
+  public releaseArgs(result$: Observable<unknown>) {
+    this.keptArgs.delete(result$);
   }
 
   handleError<T>(
