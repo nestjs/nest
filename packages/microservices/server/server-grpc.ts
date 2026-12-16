@@ -1,6 +1,7 @@
 import { createRequire } from 'module';
 import {
   EMPTY,
+  MonoTypeOperatorFunction,
   Observable,
   ReplaySubject,
   Subject,
@@ -12,8 +13,8 @@ import {
 import {
   catchError,
   finalize,
-  take,
   takeUntil,
+  takeWhile,
   tap,
   throwIfEmpty,
 } from 'rxjs/operators';
@@ -513,7 +514,7 @@ export class ServerGrpc extends Server<never, never> {
               // client has read the answer, so later values of a stream that
               // stays open would otherwise each be sent to the call, and be
               // held for as long as the client does not read.
-              take(1),
+              takeFirst(),
               takeUntil(fromEvent(call as any, CANCELLED_EVENT)),
               finalize(runEndHook),
             )
@@ -1414,4 +1415,27 @@ export class ServerGrpc extends Server<never, never> {
       },
     };
   }
+}
+
+/**
+ * Emits the first value only, like `take(1)`, but gives the source until the
+ * next microtask to complete on its own. A handler that returns a single value
+ * completes its stream right after it. `take(1)` unsubscribes before that, so
+ * the interceptors of the call would never see the stream complete.
+ */
+function takeFirst<T>(): MonoTypeOperatorFunction<T> {
+  return source =>
+    new Observable<T>(subscriber => {
+      let hasEmitted = false;
+      return source.pipe(takeWhile((_, index) => index === 0)).subscribe({
+        next: value => {
+          hasEmitted = true;
+          subscriber.next(value);
+          queueMicrotask(() => subscriber.complete());
+        },
+        error: err =>
+          hasEmitted ? subscriber.complete() : subscriber.error(err),
+        complete: () => subscriber.complete(),
+      });
+    });
 }

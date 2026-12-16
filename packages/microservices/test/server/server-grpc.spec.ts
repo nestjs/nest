@@ -713,12 +713,41 @@ describe('ServerGrpc', () => {
         );
         responses.next('first');
         await Promise.resolve();
+        expect(responses.observed).toBe(false);
         responses.next('second');
         await Promise.resolve();
 
         expect(callback).toHaveBeenCalledExactlyOnceWith(null, 'first');
-        expect(responses.observed).toBe(false);
         expect(endHook).toHaveBeenCalledOnce();
+      });
+
+      it('should let a stream that ends with its first value complete', async () => {
+        const call = Object.assign(new EventEmitter(), { request: {} });
+        const callback = vi.fn();
+        const complete = vi.fn();
+
+        await server.createUnaryServiceMethod(() =>
+          of('answer').pipe(tap({ complete })),
+        )(call as any, callback);
+        await Promise.resolve();
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null, 'answer');
+        expect(complete).toHaveBeenCalledOnce();
+      });
+
+      it('should answer with the first value when an error follows it', async () => {
+        const call = Object.assign(new EventEmitter(), { request: {} });
+        const callback = vi.fn();
+
+        await server.createUnaryServiceMethod(() =>
+          concat(
+            of('answer'),
+            throwError(() => new Error('too late')),
+          ),
+        )(call as any, callback);
+        await Promise.resolve();
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null, 'answer');
       });
 
       it('should call the processing end hook when the handler errors', async () => {
