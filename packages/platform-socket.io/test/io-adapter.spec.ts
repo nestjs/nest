@@ -621,6 +621,74 @@ describe('IoAdapter', () => {
         });
       });
 
+      describe('when the "cors" delegate function fails', () => {
+        const error = new Error('Invalid URL');
+        const shapes = {
+          throws: () => {
+            throw error;
+          },
+          rejects: () => Promise.reject(error),
+          'returns an "origin" function that throws': (
+            _req: unknown,
+            callback: Function,
+          ) =>
+            callback(null, {
+              origin: () => {
+                throw error;
+              },
+            }),
+          'returns an "origin" function that rejects': (
+            _req: unknown,
+            callback: Function,
+          ) =>
+            callback(null, {
+              origin: () => Promise.reject(error),
+            }),
+        };
+
+        it.each(Object.entries(shapes))(
+          'should refuse a client when it %s',
+          async (__, cors) => {
+            const port = await listen({ cors } as any);
+            const headers = { Origin: 'null' };
+
+            expect((await handshake(port, 'polling', headers)).status).toBe(
+              400,
+            );
+            expect((await handshake(port, 'websocket', headers)).status).toBe(
+              400,
+            );
+            expect(logError).toHaveBeenCalledWith(error);
+          },
+        );
+
+        it('should still serve the client files', async () => {
+          const port = await listen({ cors: shapes.throws } as any);
+
+          const response = await handshake(
+            port,
+            'polling',
+            { Origin: 'null' },
+            '/socket.io/socket.io.js',
+          );
+          expect(response.status).toBe(200);
+          expect(logError).toHaveBeenCalledWith(error);
+        });
+
+        it('should pass on what it answers', async () => {
+          const port = await listen({
+            cors: (_req: unknown, callback: Function) =>
+              callback(null, { origin: true }),
+          } as any);
+
+          const polling = await handshake(port, 'polling', {
+            Origin: 'https://example.com',
+          });
+          expect(polling.status).toBe(200);
+          expect(logError).not.toHaveBeenCalled();
+        });
+      });
+
       it('should refuse a client when "allowRequest" throws', async () => {
         const error = new Error('no authorization header');
         const port = await listen({
