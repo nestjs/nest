@@ -365,6 +365,26 @@ describe('ExpressAdapter', () => {
         });
       });
 
+      it('should destroy the response when an async error handler rejects', async () => {
+        const logError = sinon.stub((expressAdapter as any).logger, 'error');
+        const source = new PassThrough();
+        const handlerError = new Error(
+          'Cannot set headers after they are sent',
+        );
+        const file = new StreamableFile(source).setErrorHandler(async () => {
+          await Promise.resolve();
+          throw handlerError;
+        });
+        const response = createStreamResponse();
+
+        expressAdapter.reply(response, file);
+        source.destroy(new Error('ECONNRESET'));
+
+        await waitFor(() => response.destroyed);
+        expect(response.destroyed).to.be.true;
+        expect(logError.calledWith(handlerError)).to.be.true;
+      });
+
       it('should destroy the response when the error handler throws', async () => {
         const logger = sinon.stub((expressAdapter as any).logger, 'error');
         const source = new PassThrough();
