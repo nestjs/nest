@@ -25,6 +25,7 @@ import {
   type PipesContextCreator,
   STATIC_CONTEXT,
 } from '@nestjs/core/internal';
+import { isObservable, type Observable } from 'rxjs';
 import { MESSAGE_METADATA, PARAM_ARGS_METADATA } from '../constants.js';
 import { WsException } from '../errors/ws-exception.js';
 import { WsParamsFactory } from '../factories/ws-params-factory.js';
@@ -145,14 +146,26 @@ export class WsContextCreator {
         const initialArgs = this.contextUtils.createNullArray(argsLength);
         fnCanActivate && (await fnCanActivate(args));
 
-        return this.interceptorsConsumer.intercept(
+        const next = handler(initialArgs, args);
+        if (isEmptyArray(interceptors)) {
+          return next();
+        }
+        const result$ = (await this.interceptorsConsumer.intercept(
           interceptors,
           args,
           instance,
           callback,
-          handler(initialArgs, args),
+          async () => {
+            const result = await next();
+            if (isObservable(result)) {
+              this.wsProxy.releaseArgs(result$);
+            }
+            return result;
+          },
           contextType,
-        );
+        )) as Observable<unknown>;
+        this.wsProxy.keepArgs(result$, args);
+        return result$;
       },
       exceptionHandler,
       targetPattern,
