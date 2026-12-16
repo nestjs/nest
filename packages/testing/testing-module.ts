@@ -27,6 +27,11 @@ import type {
 } from '@nestjs/core';
 import type { Module } from '@nestjs/core/internal';
 
+type ApplicationFromAdapter<TAdapter extends AbstractHttpAdapter> =
+  TAdapter extends AbstractHttpAdapter<any, any, any, infer TApplication>
+    ? TApplication
+    : INestApplication;
+
 /**
  * @publicApi
  */
@@ -69,10 +74,32 @@ export class TestingModule extends NestApplicationContext {
     return !!(serverOrOptions && (serverOrOptions as HttpServer).patch);
   }
 
+  /**
+   * Creates a Nest application and infers its type from the supplied adapter.
+   * A contextual application type takes precedence when supplied.
+   * Adapters typed as `AbstractHttpAdapter`, `HttpServer`, or `any` use the
+   * fallback overloads.
+   */
+  public createNestApplication<
+    TAdapter extends AbstractHttpAdapter,
+    T extends INestApplication = ApplicationFromAdapter<TAdapter>,
+  >(
+    httpAdapter: TAdapter &
+      (AbstractHttpAdapter extends TAdapter ? never : unknown),
+    options?: NestApplicationOptions,
+  ): T;
+  /**
+   * Preserves the original adapter signature, including an explicit `never`
+   * application type and `HttpServer` / `AbstractHttpAdapter` / `any` adapters.
+   */
   public createNestApplication<T extends INestApplication = INestApplication>(
     httpAdapter: HttpServer | AbstractHttpAdapter,
     options?: NestApplicationOptions,
   ): T;
+  /**
+   * Kept last so `Parameters` and `ReturnType` continue to see the
+   * options-only signature.
+   */
   public createNestApplication<T extends INestApplication = INestApplication>(
     options?: NestApplicationOptions,
   ): T;
