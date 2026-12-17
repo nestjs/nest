@@ -6,13 +6,6 @@
 import { RouteOptions, FastifyRequest, FastifyReply } from 'fastify';
 import { Stats } from 'fs';
 
-interface SetHeadersResponse {
-  getHeader: FastifyReply['getHeader'];
-  setHeader: FastifyReply['header'];
-  readonly filename: string;
-  statusCode: number;
-}
-
 interface ExtendedInformation {
   fileCount: number;
   totalFileCount: number;
@@ -77,7 +70,7 @@ export interface FastifyStaticOptions extends SendOptions {
   serve?: boolean;
   decorateReply?: boolean;
   schemaHide?: boolean;
-  setHeaders?: (res: SetHeadersResponse, path: string, stat: Stats) => void;
+  setHeaders?: (reply: FastifyReply, path: string, stat: Stats) => void;
   redirect?: boolean;
   wildcard?: boolean;
   list?: boolean | ListOptionsJsonFormat | ListOptionsHtmlFormat;
