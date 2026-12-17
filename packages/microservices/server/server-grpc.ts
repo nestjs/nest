@@ -1,6 +1,7 @@
 import { createRequire } from 'module';
 import {
   EMPTY,
+  MonoTypeOperatorFunction,
   Observable,
   ReplaySubject,
   Subject,
@@ -12,8 +13,8 @@ import {
 import {
   catchError,
   finalize,
-  take,
   takeUntil,
+  takeWhile,
   tap,
   throwIfEmpty,
 } from 'rxjs/operators';
@@ -513,7 +514,7 @@ export class ServerGrpc extends Server<never, never> {
               // client has read the answer, so later values of a stream that
               // stays open would otherwise each be sent to the call, and be
               // held for as long as the client does not read.
-              take(1),
+              takeFirst(),
               takeUntil(fromEvent(call as any, CANCELLED_EVENT)),
               finalize(runEndHook),
             )
@@ -1414,4 +1415,42 @@ export class ServerGrpc extends Server<never, never> {
       },
     };
   }
+}
+
+/**
+ * Emits the first value only, like `take(1)`, but gives the source until the
+ * next microtask to complete on its own. A handler that returns a single value
+ * completes its stream right after it. `take(1)` unsubscribes before that, so
+ * the interceptors of the call would never see the stream complete.
+ *
+ * Only a completion in the same turn as the value is waited for: a source that
+ * completes later (an async generator, `observeOn(asyncScheduler)`) is still
+ * unsubscribed first. A second value in that turn is read from the source, and
+ * seen by the interceptors, but not emitted.
+ */
+function takeFirst<T>(): MonoTypeOperatorFunction<T> {
+  return source =>
+    new Observable<T>(subscriber => {
+      let hasEmitted = false;
+      const end = (notify: () => void) => {
+        try {
+          notify();
+        } catch {
+          // Ending the stream runs its teardown: the processing end hook, and
+          // what the interceptors finalize. An error thrown there is ignored,
+          // as with `take(1)`. Here it would be an uncaught exception.
+        }
+      };
+      const complete = () => end(() => subscriber.complete());
+      return source.pipe(takeWhile((_, index) => index === 0)).subscribe({
+        next: value => {
+          hasEmitted = true;
+          subscriber.next(value);
+          queueMicrotask(complete);
+        },
+        error: err =>
+          hasEmitted ? complete() : end(() => subscriber.error(err)),
+        complete,
+      });
+    });
 }
