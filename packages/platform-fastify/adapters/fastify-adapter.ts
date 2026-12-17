@@ -1,5 +1,8 @@
 /* eslint-disable @typescript-eslint/no-floating-promises */
-import { FastifyCorsOptions } from '@fastify/cors';
+import {
+  FastifyCorsOptions,
+  FastifyCorsOptionsDelegateCallback,
+} from '@fastify/cors';
 import {
   BadRequestException,
   HttpException,
@@ -1425,8 +1428,11 @@ export class FastifyAdapter<
     return this.getRequestOriginalUrl(request.raw || request);
   }
 
-  public enableCors(options?: FastifyCorsOptions) {
-    const hook = options?.hook;
+  public enableCors(
+    options?: FastifyCorsOptions | FastifyCorsOptionsDelegateCallback,
+  ) {
+    // `@fastify/cors` always uses the default `onRequest` hook when `opts` is a function
+    const hook = isFunction(options) ? undefined : options?.hook;
     if (hook && hook !== 'onRequest') {
       // A later hook runs after Nest middleware wherever it is added
       this.register(
@@ -1462,17 +1468,31 @@ export class FastifyAdapter<
       });
       // As `register()` would, call a function that takes the instance for
       // the options; one that takes `(request, callback)` is the options
-      // delegate of `@fastify/cors` (and the `cors` option)
-      const corsOptions = this.observeCorsDelegator(
+      // delegate of `@fastify/cors` (and the `cors` option). A 1-argument
+      // async function compiles against the callback type, so reject a
+      // thenable here instead of letting `@fastify/cors` spread it and fall
+      // back to `origin: '*'`.
+      const resolvedOptions =
         isFunction(options) && (options as Function).length < 2
           ? (options as Function)(instance)
-          : options,
-      );
+          : options;
+      if (
+        resolvedOptions &&
+        typeof (resolvedOptions as PromiseLike<unknown>).then === 'function'
+      ) {
+        (resolvedOptions as PromiseLike<unknown>).then(undefined, () => {});
+        throw new TypeError(
+          'enableCors(): a promise delegator must be passed as { delegator: async req => options }',
+        );
+      }
+      const corsOptions = this.observeCorsDelegator(resolvedOptions);
       await new Promise<void>((resolve, reject) =>
-        (fastifyCors as unknown as FastifyPluginCallback<FastifyCorsOptions>)(
-          corsInstance as unknown as FastifyInstance,
-          corsOptions ?? {},
-          err => (err ? reject(err) : resolve()),
+        (
+          fastifyCors as unknown as FastifyPluginCallback<
+            FastifyCorsOptions | FastifyCorsOptionsDelegateCallback
+          >
+        )(corsInstance as unknown as FastifyInstance, corsOptions ?? {}, err =>
+          err ? reject(err) : resolve(),
         ),
       );
     };
@@ -1491,7 +1511,9 @@ export class FastifyAdapter<
   // the callback can only be logged. Only callback delegators are wrapped:
   // the plugin tells them from promise delegators by arity, and it already
   // forwards a promise delegator's resolved options and rejection itself.
-  private observeCorsDelegator(options?: FastifyCorsOptions) {
+  private observeCorsDelegator(
+    options?: FastifyCorsOptions | FastifyCorsOptionsDelegateCallback,
+  ) {
     const logger = this.logger;
     const observe = (delegator: Function) =>
       function (this: unknown, req: unknown, callback: Function) {
@@ -1517,7 +1539,7 @@ export class FastifyAdapter<
       };
     if (isFunction(options)) {
       return (options as Function).length >= 2
-        ? (observe(options as Function) as FastifyCorsOptions)
+        ? (observe(options as Function) as FastifyCorsOptionsDelegateCallback)
         : options;
     }
     if (

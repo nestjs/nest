@@ -3572,21 +3572,74 @@ describe('FastifyAdapter', () => {
       await fastifyAdapter.close();
     });
 
-    it(
-      'should apply the options an async delegator calls back with',
-      async () => {
-        const response = await serve({
-          delegator: async (_req: any, callback: any) => {
-            callback(null, { origin: 'https://example.com' });
-          },
-        });
+    it('should apply the options an async delegator calls back with', async () => {
+      const response = await serve({
+        delegator: async (_req: any, callback: any) => {
+          callback(null, { origin: 'https://example.com' });
+        },
+      });
 
-        expect(response.statusCode).toBe(200);
-        expect(response.headers['access-control-allow-origin']).toBe(
-          'https://example.com',
-        );
-      },
-    );
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['access-control-allow-origin']).toBe(
+        'https://example.com',
+      );
+    });
+
+    it('should apply the options a callback delegator passed as options calls back with', async () => {
+      fastifyAdapter.initHttpServer();
+      fastifyAdapter.enableCors((req, callback) => {
+        callback(null, {
+          origin:
+            req.headers.origin === 'https://allowed.example'
+              ? 'https://allowed.example'
+              : false,
+        });
+      });
+      fastifyAdapter.get('/', (_req, res) => {
+        res.send({ ok: true });
+      });
+      const instance = fastifyAdapter.getInstance();
+      await instance.ready();
+      const allowed = await instance.inject({
+        method: 'GET',
+        url: '/',
+        headers: { origin: 'https://allowed.example' },
+      });
+      const disallowed = await instance.inject({
+        method: 'GET',
+        url: '/',
+        headers: { origin: 'https://other.example' },
+      });
+
+      expect(allowed.statusCode).toBe(200);
+      expect(allowed.headers['access-control-allow-origin']).toBe(
+        'https://allowed.example',
+      );
+      expect(disallowed.statusCode).toBe(200);
+      expect(disallowed.headers['access-control-allow-origin']).toBeUndefined();
+    });
+
+    it('should reject a top-level promise delegator instead of falling back to defaults', async () => {
+      await expect(
+        serve(async (_req: any) => ({ origin: 'https://shop.example' })),
+      ).rejects.toThrow(TypeError);
+    });
+
+    it('should reject a rejecting top-level promise delegator without an unhandled rejection', async () => {
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        await expect(
+          serve(async () => {
+            throw new Error('boom');
+          }),
+        ).rejects.toThrow(TypeError);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
+    });
 
     it('should apply the options a promise delegator resolves with', async () => {
       const res = await serve({
@@ -3621,34 +3674,26 @@ describe('FastifyAdapter', () => {
       expect(response.body).toContain('Tenant lookup failed');
     });
 
-    it(
-      'should fail the request when an async delegator passed as options rejects',
-      async () => {
-        const response = await serve(
-          async (_req: any, _callback: any) => {
-            throw new Error('Tenant lookup failed');
-          },
-        );
+    it('should fail the request when an async delegator passed as options rejects', async () => {
+      const response = await serve(async (_req: any, _callback: any) => {
+        throw new Error('Tenant lookup failed');
+      });
 
-        expect(response.statusCode).toBe(500);
-        expect(response.body).toContain('Tenant lookup failed');
-      },
-    );
+      expect(response.statusCode).toBe(500);
+      expect(response.body).toContain('Tenant lookup failed');
+    });
 
-    it(
-      'should fail the request when an async delegator rejects on a later hook',
-      async () => {
-        const response = await serve({
-          hook: 'preHandler',
-          delegator: async (_req: any, _callback: any) => {
-            throw new Error('Tenant lookup failed');
-          },
-        });
+    it('should fail the request when an async delegator rejects on a later hook', async () => {
+      const response = await serve({
+        hook: 'preHandler',
+        delegator: async (_req: any, _callback: any) => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
 
-        expect(response.statusCode).toBe(500);
-        expect(response.body).toContain('Tenant lookup failed');
-      },
-    );
+      expect(response.statusCode).toBe(500);
+      expect(response.body).toContain('Tenant lookup failed');
+    });
 
     it('should log a rejection after the delegator called back', async () => {
       const errorSpy = vi
