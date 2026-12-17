@@ -12,6 +12,7 @@ import {
   Query,
   Req,
   RequestMethod,
+  RouteInfo,
   UnauthorizedException,
   VersioningType,
 } from '@nestjs/common';
@@ -890,7 +891,10 @@ describe('Middleware (FastifyAdapter)', () => {
       }
     }
 
-    const createApp = async (routes: string | typeof RootController) => {
+    const createApp = async (
+      routes: string | RouteInfo | typeof RootController,
+      prefix = '/api',
+    ) => {
       @Module({
         controllers: [RootController],
       })
@@ -910,7 +914,7 @@ describe('Middleware (FastifyAdapter)', () => {
           imports: [RootModule],
         }).compile()
       ).createNestApplication<NestFastifyApplication>(new FastifyAdapter());
-      app.setGlobalPrefix('/api', { exclude: ['/'] });
+      app.setGlobalPrefix(prefix, { exclude: ['/'] });
       await listenOnLoopback(app);
       await app.getHttpAdapter().getInstance().ready();
     };
@@ -931,6 +935,24 @@ describe('Middleware (FastifyAdapter)', () => {
       await request(app.getHttpServer())
         .get('/api/data')
         .expect(200, { runs: 1 });
+    });
+
+    it(`GET forRoutes('/') with a trailing slash on the prefix`, async () => {
+      await createApp('/', '/api/');
+
+      await request(app.getHttpServer()).get('/').expect(200, { runs: 1 });
+      await request(app.getHttpServer())
+        .get('/api/data')
+        .expect(200, { runs: 1 });
+    });
+
+    it(`GET forRoutes({ path: '/', method: RequestMethod.GET })`, async () => {
+      await createApp({ path: '/', method: RequestMethod.GET });
+
+      await request(app.getHttpServer()).get('/').expect(200, { runs: 1 });
+      await request(app.getHttpServer())
+        .get('/api/data')
+        .expect(200, { runs: 0 });
     });
 
     it(`GET forRoutes(RootController)`, async () => {
