@@ -924,6 +924,15 @@ describe('Middleware (FastifyAdapter)', () => {
         .expect(200, { runs: 1 });
     });
 
+    it(`GET forRoutes('/')`, async () => {
+      await createApp('/');
+
+      await request(app.getHttpServer()).get('/').expect(200, { runs: 1 });
+      await request(app.getHttpServer())
+        .get('/api/data')
+        .expect(200, { runs: 1 });
+    });
+
     it(`GET forRoutes(RootController)`, async () => {
       await createApp(RootController);
 

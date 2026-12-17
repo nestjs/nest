@@ -1675,7 +1675,7 @@ export class FastifyAdapter<
     if (!this.isMiddieRegistered) {
       await this.registerMiddie();
     }
-    return (path: string, callback: Function) => {
+    const mount = (path: string, callback: Function) => {
       const hasEndOfStringCharacter = path.endsWith('$');
       path = hasEndOfStringCharacter ? path.slice(0, -1) : path;
 
@@ -1769,6 +1769,18 @@ export class FastifyAdapter<
         }
         throw e;
       }
+    };
+    return (path: string, callback: Function) => {
+      // forRoutes('/') also runs on the prefixed routes when "/" is excluded
+      // from the global prefix (#13401)
+      if (
+        this._pathPrefix &&
+        (requestMethod as number) === -1 &&
+        (path === '/' || path === '')
+      ) {
+        mount(`${this._pathPrefix}/{*path}`, callback);
+      }
+      return mount(path, callback);
     };
   }
 
