@@ -60,6 +60,7 @@ import {
   isObject,
   isString,
   isUndefined,
+  stripEndSlash,
 } from '@nestjs/common/internal';
 import { AbstractHttpAdapter } from '@nestjs/core';
 import { LegacyRouteConverter } from '@nestjs/core/internal';
@@ -1675,7 +1676,7 @@ export class FastifyAdapter<
     if (!this.isMiddieRegistered) {
       await this.registerMiddie();
     }
-    return (path: string, callback: Function) => {
+    const mount = (path: string, callback: Function) => {
       const hasEndOfStringCharacter = path.endsWith('$');
       path = hasEndOfStringCharacter ? path.slice(0, -1) : path;
 
@@ -1683,18 +1684,6 @@ export class FastifyAdapter<
 
       // Fallback to "*path" to support plugins like GraphQL
       normalizedPath = normalizedPath === '/*path' ? '*path' : normalizedPath;
-
-      // Normalize the path to support the prefix if it set in application
-      if (
-        this._pathPrefix &&
-        !normalizedPath.startsWith(this._pathPrefix) &&
-        (normalizedPath === '/' || normalizedPath === '')
-      ) {
-        normalizedPath = `${this._pathPrefix}${normalizedPath}`;
-        if (normalizedPath.endsWith('/')) {
-          normalizedPath = `${normalizedPath}{*path}`;
-        }
-      }
 
       try {
         const { matches, matchesWithEmptyParams, isMatchedByMiddie } =
@@ -1781,6 +1770,21 @@ export class FastifyAdapter<
         }
         throw e;
       }
+    };
+    return (path: string, callback: Function) => {
+      // forRoutes('/') also runs on the prefixed routes when "/" is excluded
+      // from the global prefix (#13401). Not { path: '/', method }, which is
+      // also what the root route of a controller comes in as. The prefix is
+      // only known once the body parser is registered
+      const prefix = this._pathPrefix && stripEndSlash(this._pathPrefix);
+      if (
+        prefix &&
+        (requestMethod as number) === -1 &&
+        (path === '/' || path === '')
+      ) {
+        mount(`${prefix}/{*path}`, callback);
+      }
+      return mount(path, callback);
     };
   }
 
