@@ -1320,7 +1320,13 @@ export class FastifyAdapter<
     return function (this: unknown, reply: any, path: string, stat: any) {
       try {
         const result: unknown = setHeaders!.call(this, reply, path, stat);
-        if (result && typeof (result as Promise<void>).then === 'function') {
+        // `(reply) => reply.header(...)` returns the reply, a thenable whose
+        // `then()` throws without a fulfillment callback.
+        if (
+          result &&
+          result !== reply &&
+          typeof (result as Promise<void>).then === 'function'
+        ) {
           (result as Promise<void>).then(undefined, (err: unknown) =>
             logger.error(err),
           );
