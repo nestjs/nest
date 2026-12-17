@@ -1422,20 +1422,35 @@ export class ServerGrpc extends Server<never, never> {
  * next microtask to complete on its own. A handler that returns a single value
  * completes its stream right after it. `take(1)` unsubscribes before that, so
  * the interceptors of the call would never see the stream complete.
+ *
+ * Only a completion in the same turn as the value is waited for: a source that
+ * completes later (an async generator, `observeOn(asyncScheduler)`) is still
+ * unsubscribed first. A second value in that turn is read from the source, and
+ * seen by the interceptors, but not emitted.
  */
 function takeFirst<T>(): MonoTypeOperatorFunction<T> {
   return source =>
     new Observable<T>(subscriber => {
       let hasEmitted = false;
+      const end = (notify: () => void) => {
+        try {
+          notify();
+        } catch {
+          // Ending the stream runs its teardown: the processing end hook, and
+          // what the interceptors finalize. An error thrown there is ignored,
+          // as with `take(1)`. Here it would be an uncaught exception.
+        }
+      };
+      const complete = () => end(() => subscriber.complete());
       return source.pipe(takeWhile((_, index) => index === 0)).subscribe({
         next: value => {
           hasEmitted = true;
           subscriber.next(value);
-          queueMicrotask(() => subscriber.complete());
+          queueMicrotask(complete);
         },
         error: err =>
-          hasEmitted ? subscriber.complete() : subscriber.error(err),
-        complete: () => subscriber.complete(),
+          hasEmitted ? complete() : end(() => subscriber.error(err)),
+        complete,
       });
     });
 }

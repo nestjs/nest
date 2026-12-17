@@ -750,6 +750,61 @@ describe('ServerGrpc', () => {
         expect(callback).toHaveBeenCalledExactlyOnceWith(null, 'answer');
       });
 
+      it('should end a stream at a second value that follows the first at once', async () => {
+        const call = Object.assign(new EventEmitter(), { request: {} });
+        const callback = vi.fn();
+        const emitted = vi.fn();
+
+        await server.createUnaryServiceMethod(() =>
+          of('first', 'second', 'third').pipe(tap(emitted)),
+        )(call as any, callback);
+        await Promise.resolve();
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null, 'first');
+        expect(emitted).toHaveBeenCalledTimes(2);
+      });
+
+      it.each<[string, (responses: Subject<string>) => void]>([
+        ['stays open', responses => responses.next('answer')],
+        [
+          'completes',
+          responses => {
+            responses.next('answer');
+            responses.complete();
+          },
+        ],
+        ['fails', responses => responses.error(new Error('failed'))],
+      ])(
+        'should not let an error of the end hook go uncaught for a stream that %s',
+        async (_, respond) => {
+          const call = Object.assign(new EventEmitter(), { request: {} });
+          const callback = vi.fn();
+          const responses = new Subject<string>();
+          const endHook = vi.fn(() => {
+            throw new Error('hook failed');
+          });
+          (server as any).onProcessingEndHook = endHook;
+          const uncaught = vi.fn();
+          process.on('uncaughtException', uncaught);
+
+          try {
+            await server.createUnaryServiceMethod(() => responses)(
+              call as any,
+              callback,
+            );
+            respond(responses);
+            // rxjs reports an error it has no observer for in a timer
+            await new Promise(resolve => setTimeout(resolve, 5));
+          } finally {
+            process.off('uncaughtException', uncaught);
+          }
+
+          expect(callback).toHaveBeenCalledOnce();
+          expect(endHook).toHaveBeenCalledOnce();
+          expect(uncaught).not.toHaveBeenCalled();
+        },
+      );
+
       it('should call the processing end hook when the handler errors', async () => {
         const call = {
           request: { data: [1, 2, 3] },
