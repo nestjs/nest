@@ -3526,6 +3526,27 @@ describe('FastifyAdapter', () => {
         );
       });
 
+      it('should accept a setHeaders that returns the reply', async () => {
+        let then: any;
+
+        const instance = await serve({
+          setHeaders: (reply: any) => {
+            then = vi.spyOn(reply, 'then');
+            return reply.header('X-Report', 'yes');
+          },
+        });
+
+        const res = await instance.inject({
+          method: 'GET',
+          url: '/report.txt',
+        });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.headers['x-report']).toBe('yes');
+        // `reply.then()` calls its first argument without checking it.
+        expect(then).not.toHaveBeenCalledWith(undefined, expect.any(Function));
+      });
+
       it('should call setHeaders with the arguments @fastify/static gives it', async () => {
         const setHeaders = vi.fn((reply: any) => {
           reply.header('X-Report', 'yes');
