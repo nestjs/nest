@@ -286,6 +286,38 @@ describe('ParseDatePipe', () => {
         expect(target.transform(value)).toEqual(new Date(value));
       });
 
+      it('should throw for a day past the end of its month after a time', () => {
+        for (const value of [
+          '10:00 2024-02-30',
+          '10:00:30 2024/04/31',
+          '10:00:00.123 2024-02-30',
+          '12:00 02/30/2024',
+          '1:5 4.31.2024',
+          '10:00 Feb 30 2024',
+          '10:00 PM Feb 30, 2024',
+          '10:00 30 Feb 2024',
+          '10:00 2024 Feb 30',
+          '10:00 Feb 30',
+          '10:00 2/30',
+          'Thu 10:00 Feb 30 2024',
+          'Thursday, 10:00 2024-02-30',
+        ]) {
+          expect(() => target.transform(value)).toThrow(BadRequestException);
+        }
+      });
+
+      it('should accept the last day of its month after a time', () => {
+        for (const value of [
+          '10:00 2024-02-29',
+          '12:00 02/29/2024',
+          '10:00 PM Apr 30, 2024',
+          'Thu 10:00 Feb 29 2024',
+          '10:00 2/28',
+        ]) {
+          expect(target.transform(value)).toEqual(new Date(value));
+        }
+      });
+
       it('should throw for a day past its month end in a numeric date without a year', () => {
         for (const value of [
           '2/30',
