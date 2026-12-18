@@ -25,10 +25,10 @@
   "dependencies": {
     "@apollo/gateway": "2.14.5",
     "@apollo/server": "5.5.4",
-    "@nestjs/apollo": "14.2.1",
+    "@nestjs/apollo": "14.2.2",
     "@nestjs/common": "12.6.2",
     "@nestjs/core": "12.6.2",
-    "@nestjs/graphql": "14.2.1",
+    "@nestjs/graphql": "14.2.2",
     "@nestjs/platform-express": "12.6.2",
     "graphql": "17.1.0",
     "graphql-tools": "10.0.10",
