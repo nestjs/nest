@@ -1632,6 +1632,28 @@ describe('ClientKafka', () => {
       );
     });
 
+    it.each([
+      ['a topic kafkajs cannot encode', 'a'.repeat(32768)],
+      ['a pattern that is not a string', true],
+    ])('should not send a request to %s', (_, pattern) => {
+      client['consumerAssignments'] = {
+        [`${pattern}.reply`]: parseFloat(replyPartition),
+      };
+      const requestCallback = vi.fn();
+
+      client['publish']({ pattern, data: messageValue }, requestCallback);
+
+      expect(requestCallback).toHaveBeenCalledExactlyOnceWith({
+        err: expect.objectContaining({
+          message: expect.stringContaining(
+            'The Kafka topic must be a string of at most',
+          ),
+        }),
+      });
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(client['routingMap'].size).toBe(0);
+    });
+
     it('should send the packet metadata as headers, which never replace the reply headers', async () => {
       client['publish'](
         {
