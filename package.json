@@ -140,7 +140,7 @@
     "lint-staged": "17.7.0",
     "markdown-table": "3.1.0",
     "mongoose": "9.13.4",
-    "mqtt": "5.16.1",
+    "mqtt": "5.17.0",
     "multer": "2.5.0",
     "mysql2": "3.26.1",
     "nats": "2.29.3",
