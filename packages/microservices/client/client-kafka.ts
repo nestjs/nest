@@ -612,6 +612,7 @@ export class ClientKafka
 
     try {
       const pattern = this.normalizePattern(partialPacket.pattern);
+      assertEncodableTopic(pattern);
       const replyTopic = this.getResponsePatternName(pattern);
       const replyPartition = this.getReplyTopicPartition(replyTopic);
       this.pendingRequestPartitions.set(packet.id, {
