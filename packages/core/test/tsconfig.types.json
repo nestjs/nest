@@ -11,6 +11,7 @@
     "../../microservices/test/client/client-proxy-factory.spec.ts",
     "../../platform-fastify/test/adapters/fastify-adapter.types.spec.ts",
     "../../platform-fastify/test/interfaces/fastify-static-options.types.spec.ts",
+    "../../platform-fastify/test/interfaces/fastify-view-options.types.spec.ts",
     "../../testing/test/testing-module.types.spec.ts"
   ]
 }

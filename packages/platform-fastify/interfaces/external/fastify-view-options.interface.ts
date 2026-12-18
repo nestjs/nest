@@ -15,6 +15,8 @@ export interface FastifyViewOptions {
     twig?: any;
     liquid?: any;
     dot?: any;
+    edge?: any;
+    squirrelly?: any;
   };
   templates?: string | string[];
   includeViewExtension?: boolean;
@@ -27,5 +29,5 @@ export interface FastifyViewOptions {
   root?: string;
   viewExt?: string;
   propertyName?: string;
-  asyncProperyName?: string;
+  asyncPropertyName?: string;
 }
