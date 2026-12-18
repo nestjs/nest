@@ -71,6 +71,12 @@ const YEAR_FIRST_DATE_PATTERN =
 const MONTH_FIRST_DATE_PATTERN =
   /^\s*(?:(?:sun|mon|tue|wed|thu|fri|sat)[a-z]*,?\s+)?(\d{1,2})[\s,./-]+(\d{1,2})(?:[\s,./-]+(\d{4}|\d{2}(?!:))(?!\d)|(?![\s\S]*\d))/i;
 
+// A time before the date ("10:00 2024-02-30", "Thu 10:00:30 PM Feb 30 2024")
+// is read by `new Date()` as the time of that date, so it is left out
+// before the date is read. A weekday before the time is kept.
+const LEADING_TIME_PATTERN =
+  /^(\s*(?:(?:sun|mon|tue|wed|thu|fri|sat)[a-z]*,?\s+)?)\d{1,2}:\d{1,2}(?::\d{1,2}(?:\.\d+)?)?(?:\s*[ap]m)?\s+/i;
+
 /**
  * Reads a year as `new Date()` does, where a two-digit year below 50 is in
  * the 2000s ("2/29/24" is in 2024) and any other in the 1900s. Two digits
@@ -145,6 +151,8 @@ export class ParseDatePipe implements PipeTransform {
    * the length of their month.
    */
   protected hasDayPastMonthEnd(value: string): boolean {
+    value = value.replace(LEADING_TIME_PATTERN, '$1');
+
     let year: number;
     let month: number;
     let day: number;
