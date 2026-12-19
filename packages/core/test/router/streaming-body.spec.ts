@@ -404,7 +404,7 @@ describe('streaming body', () => {
       const response = new Response(null, {
         headers: {
           'x-custom': 'yes',
-          connection: 'close',
+          connection: 'close, X-Custom',
           'content-encoding': 'gzip',
           'content-length': '5',
         },
@@ -413,7 +413,7 @@ describe('streaming body', () => {
       expect(new Map(getWebResponseHeaders(response))).toEqual(
         new Map([
           ['x-custom', 'yes'],
-          ['connection', 'close'],
+          ['connection', 'close, X-Custom'],
           ['content-encoding', 'gzip'],
           ['content-length', '5'],
         ]),
@@ -440,6 +440,19 @@ describe('streaming body', () => {
       });
 
       expect(getWebResponseHeaders(headers)).toEqual([['x-custom', 'yes']]);
+    });
+
+    it('should leave out headers named by the connection fetch() used', () => {
+      const response = fetched({
+        connection: 'keep-alive, X-Hop-Trace ,\tX-OTHER',
+        'x-hop-trace': 'one-hop',
+        'x-other': 'also one-hop',
+        'x-end-to-end': 'keep',
+      });
+
+      expect(getWebResponseHeaders(response)).toEqual([
+        ['x-end-to-end', 'keep'],
+      ]);
     });
 
     it('should leave out the encoding fetch() decoded and its length', () => {

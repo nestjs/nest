@@ -183,17 +183,28 @@ export function inferContentType(value: unknown): string {
 /**
  * The headers of a `Response` to send, as they are unless it came from
  * `fetch()`: that decodes the body, but leaves `Content-Encoding` and the
- * `Content-Length` of the encoded body in place. `Set-Cookie` is left out, as
+ * `Content-Length` of the encoded body in place. Omit connection-specific
+ * headers, including those named by `Connection`. `Set-Cookie` is left out, as
  * only `getSetCookie()` tells its values apart in every implementation.
  */
 export function getWebResponseHeaders(response: Response): [string, string][] {
   const isFetched = response.type !== 'default';
+  const connection = isFetched && response.headers.get('connection');
+  const connectionHeaders = connection
+    ? new Set(
+        connection
+          .toLowerCase()
+          .split(',')
+          .map(name => name.trim()),
+      )
+    : undefined;
   const isDecoded = isFetched && response.headers.has('content-encoding');
   const headers: [string, string][] = [];
   response.headers.forEach((value, name) => {
     const isDropped =
       name === 'set-cookie' ||
       (isFetched && HOP_BY_HOP_HEADERS.has(name)) ||
+      connectionHeaders?.has(name) ||
       (isDecoded && (name === 'content-encoding' || name === 'content-length'));
     if (!isDropped) {
       headers.push([name, value]);
