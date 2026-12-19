@@ -252,6 +252,15 @@ describe('IoAdapter', () => {
       });
     });
 
+    it('should not add listeners to an already disconnected socket', () => {
+      const socket = Object.assign(new EventEmitter(), { disconnected: true });
+
+      bindCountingHandler(adapter, socket);
+
+      expect(socket.listenerCount('test-event')).toBe(0);
+      expect(socket.listenerCount('disconnect')).toBe(0);
+    });
+
     it('should register only one disconnect listener regardless of call count', () => {
       const addListenerSpy = vi.fn();
       const fakeSocket = {

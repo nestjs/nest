@@ -316,6 +316,11 @@ export class IoAdapter extends AbstractWsAdapter {
     handlers: MessageMappingProperties[],
     transform: (data: any) => Observable<any>,
   ) {
+    // A connection hook can disconnect the socket synchronously, before
+    // takeUntil below can observe the disconnect event.
+    if (socket.disconnected) {
+      return;
+    }
     let disconnect$ = this.disconnectMap.get(socket);
     if (!disconnect$) {
       disconnect$ = fromEvent(socket, DISCONNECT_EVENT).pipe(share(), first());

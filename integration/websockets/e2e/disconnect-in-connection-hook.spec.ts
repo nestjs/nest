@@ -1,7 +1,8 @@
 import { Inject, INestApplication, Provider, Scope } from '@nestjs/common';
 import { REQUEST } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
-import { WebSocketGateway } from '@nestjs/websockets';
+import { SubscribeMessage, WebSocketGateway } from '@nestjs/websockets';
+import type { Socket as ServerSocket } from 'socket.io';
 import { io, Socket } from 'socket.io-client';
 
 const calls: string[] = [];
@@ -155,6 +156,28 @@ describe('WebSocketGateway - disconnect from the connection hook', () => {
       'after disconnect()',
       'disconnect: server namespace disconnect',
     ]);
+  });
+
+  it('should not bind messages after the connection hook disconnects the client', async () => {
+    let client: ServerSocket;
+
+    @WebSocketGateway()
+    class Gateway extends SyncDisconnectingGateway {
+      handleDisconnect(socket: ServerSocket, reason: string) {
+        client = socket;
+        super.handleDisconnect(socket, reason);
+      }
+
+      @SubscribeMessage('echo')
+      echo() {
+        return 'reply';
+      }
+    }
+
+    await connect([Gateway], 1);
+
+    expect(client!.disconnected).toBe(true);
+    expect(client!.listenerCount('echo')).toBe(0);
   });
 
   it('should call handleDisconnect when an asynchronous handleConnection disconnects the client', async () => {
