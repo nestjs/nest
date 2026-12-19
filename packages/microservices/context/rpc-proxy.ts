@@ -5,7 +5,7 @@ import {
   of,
   throwError,
 } from 'rxjs';
-import { catchError, mergeMap } from 'rxjs/operators';
+import { catchError, finalize, mergeMap, take } from 'rxjs/operators';
 import { BaseRpcExceptionFilter } from '../exceptions/base-rpc-exception-filter.js';
 import { RpcException } from '../exceptions/rpc-exception.js';
 import { RpcExceptionsHandler } from '../exceptions/rpc-exceptions-handler.js';
@@ -31,26 +31,58 @@ export function handleExceptionFilterFailure(
 }
 
 export class RpcProxy {
+  private readonly keptArgs = new WeakMap<Observable<unknown>, unknown[]>();
+
   public create(
     targetCallback: (...args: unknown[]) => Promise<Observable<any>>,
     exceptionsHandler: RpcExceptionsHandler,
     reportUnhandledErrors = false,
+    handlerObservableNotifier?: (
+      context: unknown,
+    ) => Observable<unknown> | undefined,
   ): (...args: unknown[]) => Promise<Observable<unknown>> {
     return async (...args: unknown[]) => {
       try {
         const result = await targetCallback(...args);
-        return !isObservable(result)
-          ? result
-          : result.pipe(
-              catchError(error =>
-                this.handleStreamError(
-                  exceptionsHandler,
-                  args,
-                  error,
-                  reportUnhandledErrors,
-                ),
+        if (!isObservable(result)) {
+          return result;
+        }
+        // A stream can stay open long after the request was handled, so its
+        // filters get the context but not the message data (the first
+        // argument), which would otherwise be kept in memory for as long as
+        // it runs. The data stays for an error of an interceptor or hook
+        // before the handler returned a stream of its own.
+        const streamArgs = args.map((arg, index) =>
+          index === 0 ? undefined : arg,
+        );
+        const notifier = handlerObservableNotifier?.(args[1]);
+        if (!notifier) {
+          return result.pipe(
+            catchError(error =>
+              this.handleStreamError(
+                exceptionsHandler,
+                streamArgs,
+                error,
+                reportUnhandledErrors,
               ),
-            );
+            ),
+          );
+        }
+        this.keptArgs.set(result, args);
+        const notifierSubscription = notifier.pipe(take(1)).subscribe(() => {
+          this.keptArgs.delete(result);
+        });
+        return result.pipe(
+          finalize(() => notifierSubscription.unsubscribe()),
+          catchError(error =>
+            this.handleStreamError(
+              exceptionsHandler,
+              this.keptArgs.get(result) ?? streamArgs,
+              error,
+              reportUnhandledErrors,
+            ),
+          ),
+        );
       } catch (error) {
         // A filter that throws or rejects here rejects the handler promise,
         // which the transport answers as an unknown error and logs

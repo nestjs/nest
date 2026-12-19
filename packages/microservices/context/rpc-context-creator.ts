@@ -246,6 +246,7 @@ export class RpcContextCreator {
       targetCallback,
       exceptionHandler,
       reportUnhandledErrors,
+      getHandlerObservableNotifier,
     );
   }
 
