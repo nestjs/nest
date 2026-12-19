@@ -119,12 +119,14 @@ class RouteHandlerObservableNotifier implements HandlerObservableNotifier {
 
 /**
  * What releases a stream the handler produces once its request has settled,
- * by the request's list of handler streams.
+ * kept on the request's list of handler streams. Every request sets it, so it
+ * is not a WeakMap entry: V8's garbage collector pays for each of those.
  */
-const lateHandlerStreams = new WeakMap<
-  HandlerStream[],
-  (stream: HandlerStream) => void
->();
+const LATE_STREAM_RELEASE = Symbol('lateStreamRelease');
+
+type SettledHandlerStreams = HandlerStream[] & {
+  [LATE_STREAM_RELEASE]?: (stream: HandlerStream) => void;
+};
 
 /**
  * The async context a handler returned its streaming body in, by the
@@ -804,7 +806,7 @@ export class RouterExecutionContext {
     handlerStreams: HandlerStream[],
     release: (stream: HandlerStream) => void,
   ) {
-    lateHandlerStreams.set(handlerStreams, release);
+    (handlerStreams as SettledHandlerStreams)[LATE_STREAM_RELEASE] = release;
   }
 
   /**
@@ -909,7 +911,9 @@ export class RouterExecutionContext {
     // An 'error' emitted while an interceptor awaits, before anything
     // listens, would bring the process down.
     listenForStreamError(value);
-    const release = lateHandlerStreams.get(handlerStreams);
+    const release = (handlerStreams as SettledHandlerStreams)[
+      LATE_STREAM_RELEASE
+    ];
     if (release) {
       release(value);
       return;
