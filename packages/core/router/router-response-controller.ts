@@ -536,6 +536,7 @@ export class RouterResponseController {
       let stopWaitingForClose: (() => void) | undefined;
       const finalize = () => {
         stopWaitingForClose?.();
+        response.removeListener('finish', onClose);
         clearInterval(pausedSocketProbe);
         abortController.abort();
       };
@@ -613,10 +614,14 @@ export class RouterResponseController {
         finalize();
         unsubscribe();
         endStream();
-        response.end();
+        if (!response.writableEnded) {
+          response.end();
+        }
         resolve();
       };
 
+      // Middleware can end the response while the keep-alive socket stays open.
+      response.once('finish', onClose);
       stopWaitingForClose =
         disconnectSource && onceClosed(disconnectSource, onClose);
       // The client may have disconnected before the handler ran (e.g., during
