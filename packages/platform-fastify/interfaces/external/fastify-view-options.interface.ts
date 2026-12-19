@@ -11,10 +11,11 @@ export interface FastifyViewOptions {
     pug?: any;
     handlebars?: any;
     mustache?: any;
-    'art-template'?: any;
     twig?: any;
     liquid?: any;
     dot?: any;
+    edge?: any;
+    squirrelly?: any;
   };
   templates?: string | string[];
   includeViewExtension?: boolean;
