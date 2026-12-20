@@ -31,8 +31,6 @@ export function handleExceptionFilterFailure(
 }
 
 export class RpcProxy {
-  private readonly keptArgs = new WeakMap<Observable<unknown>, unknown[]>();
-
   public create(
     targetCallback: (...args: unknown[]) => Promise<Observable<any>>,
     exceptionsHandler: RpcExceptionsHandler,
@@ -68,16 +66,16 @@ export class RpcProxy {
             ),
           );
         }
-        this.keptArgs.set(result, args);
+        let keptArgs: unknown[] | undefined = args;
         const notifierSubscription = notifier.pipe(take(1)).subscribe(() => {
-          this.keptArgs.delete(result);
+          keptArgs = undefined;
         });
         return result.pipe(
           finalize(() => notifierSubscription.unsubscribe()),
           catchError(error =>
             this.handleStreamError(
               exceptionsHandler,
-              this.keptArgs.get(result) ?? streamArgs,
+              keptArgs ?? streamArgs,
               error,
               reportUnhandledErrors,
             ),
