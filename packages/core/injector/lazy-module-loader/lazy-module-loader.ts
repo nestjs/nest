@@ -117,6 +117,7 @@ export class LazyModuleLoader {
         this.createLazyModulesContainer(moduleInstances);
       await this.dependenciesScanner.scanModulesForDependencies(
         lazyModulesContainer,
+        this.moduleOverrides,
       );
       await this.instanceLoader.createInstancesOfDependencies(
         lazyModulesContainer,
