@@ -49,6 +49,10 @@ import { CrossOriginProtection } from './security/cross-origin-protection.js';
 import { HttpSecurityHook } from './security/http-security-hook.js';
 import { resolveSecurityHeaders } from './security/security-headers.js';
 
+// Leaves clients time to reuse a connection right after a response, but less
+// than the few seconds after which browsers reconnect an `EventSource`
+const SHUTDOWN_KEEP_ALIVE_TIMEOUT = 1_000;
+
 /**
  * @publicApi
  */
@@ -105,6 +109,9 @@ export class NestApplication
   }
 
   protected async dispose(): Promise<void> {
+    // Before the gateways, as closing a Socket.IO server also closes the HTTP
+    // server it is attached to
+    this.shortenKeepAlive();
     await this.socketModule?.close();
     await this.microservicesModule?.close();
     // The HTTP server waits for the requests still running, so the connected
@@ -119,6 +126,26 @@ export class NestApplication
     await Promise.all([this.httpAdapter?.close(), microservicesClosed]);
     this.isListening = false;
     this.container.getHttpAdapterHostRef().listening = false;
+  }
+
+  /**
+   * Closing the HTTP server waits for a connection that is still busy, which may
+   * then idle until `keepAliveTimeout`, or be reused over and over (e.g. by an
+   * `EventSource`). Not with `return503OnClosing`, which is to answer the
+   * requests that reuse a connection.
+   */
+  private shortenKeepAlive() {
+    const timeout = this.httpServer?.keepAliveTimeout;
+    // HTTP/2 servers may not have one. Setting it then makes some versions of
+    // Node.js throw after an HTTP/1 response (see `allowHTTP1`).
+    if (timeout === undefined || this.appOptions.return503OnClosing) {
+      return;
+    }
+    // 0 disables the timeout
+    this.httpServer.keepAliveTimeout = Math.min(
+      timeout || SHUTDOWN_KEEP_ALIVE_TIMEOUT,
+      SHUTDOWN_KEEP_ALIVE_TIMEOUT,
+    );
   }
 
   public getHttpAdapter(): AbstractHttpAdapter {
