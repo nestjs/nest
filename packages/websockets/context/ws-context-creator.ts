@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import type {
   ArgumentMetadata,
   ContextType,
@@ -139,36 +140,40 @@ export class WsContextCreator {
       return callback.apply(instance, args);
     };
     const targetPattern = this.reflectCallbackPattern(callback);
-    return this.wsProxy.create(
-      async (...args: unknown[]) => {
-        // The pattern is already appended by `WsProxy` before this callback runs,
-        // so it is the last element of `args` at this point.
-        const initialArgs = this.contextUtils.createNullArray(argsLength);
-        fnCanActivate && (await fnCanActivate(args));
+    // The guards, interceptors, the handler and the exception filters of a
+    // message run in an async scope of its own (see runInMessageScope)
+    return runInMessageScope(
+      this.wsProxy.create(
+        async (...args: unknown[]) => {
+          // The pattern is already appended by `WsProxy` before this callback runs,
+          // so it is the last element of `args` at this point.
+          const initialArgs = this.contextUtils.createNullArray(argsLength);
+          fnCanActivate && (await fnCanActivate(args));
 
-        const next = handler(initialArgs, args);
-        if (isEmptyArray(interceptors)) {
-          return next();
-        }
-        const result$ = (await this.interceptorsConsumer.intercept(
-          interceptors,
-          args,
-          instance,
-          callback,
-          async () => {
-            const result = await next();
-            if (isObservable(result)) {
-              this.wsProxy.releaseArgs(result$);
-            }
-            return result;
-          },
-          contextType,
-        )) as Observable<unknown>;
-        this.wsProxy.keepArgs(result$, args);
-        return result$;
-      },
-      exceptionHandler,
-      targetPattern,
+          const next = handler(initialArgs, args);
+          if (isEmptyArray(interceptors)) {
+            return next();
+          }
+          const result$ = (await this.interceptorsConsumer.intercept(
+            interceptors,
+            args,
+            instance,
+            callback,
+            async () => {
+              const result = await next();
+              if (isObservable(result)) {
+                this.wsProxy.releaseArgs(result$);
+              }
+              return result;
+            },
+            contextType,
+          )) as Observable<unknown>;
+          this.wsProxy.keepArgs(result$, args);
+          return result$;
+        },
+        exceptionHandler,
+        targetPattern,
+      ),
     );
   }
 
@@ -383,4 +388,22 @@ export class WsContextCreator {
       ? value
       : this.pipesConsumer.apply(value, metadata, pipes);
   }
+}
+
+/**
+ * Runs a gateway message (guards, interceptors, the handler and the exception
+ * filters) in an async scope of its own. Node.js emits the messages of one
+ * connection in one async resource, and with the async_hooks-based
+ * AsyncLocalStorage (the default before Node.js 24) a store that a guard
+ * enters with `enterWith()` before its first await would otherwise stay
+ * current for the next message of that connection. Stores entered before the
+ * message (e.g. by a connection hook) are still seen in it.
+ */
+function runInMessageScope<T extends (...args: any[]) => any>(fn: T): T {
+  return ((...args: Parameters<T>) =>
+    new AsyncResource('nest-ws-message').runInAsyncScope(
+      fn,
+      undefined,
+      ...args,
+    )) as T;
 }
