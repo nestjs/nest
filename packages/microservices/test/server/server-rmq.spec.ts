@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events';
 import { of } from 'rxjs';
+import { finalize } from 'rxjs/operators';
 import {
   CONSUMER_CANCELLED_RMQ_MESSAGE,
   NO_MESSAGE_HANDLER,
@@ -9,6 +10,10 @@ import {
 import { RmqContext } from '../../ctx-host/index.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
 import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
+import {
+  BaseRpcExceptionFilter,
+  RpcException,
+} from '../../exceptions/index.js';
 import { RmqRecordBuilder } from '../../record-builders/index.js';
 import { ServerRMQ } from '../../server/server-rmq.js';
 import { objectToMap } from './utils/object-to-map.js';
@@ -311,6 +316,33 @@ describe('ServerRMQ', () => {
           connectionError,
         );
       });
+    });
+    it('should close the new connection when closed while creating it', async () => {
+      let resolveClient!: (value: any) => void;
+      const pendingClient = {
+        close: vi.fn().mockResolvedValue(undefined),
+        on: vi.fn(),
+        once: vi.fn(),
+      };
+      createClient.mockImplementation(
+        () =>
+          new Promise(resolve => {
+            resolveClient = resolve;
+          }),
+      );
+
+      const listenPromise = server.listen(callbackSpy);
+      await server.close();
+      resolveClient(pendingClient);
+      await listenPromise;
+
+      expect(pendingClient.close).toHaveBeenCalledOnce();
+      expect(pendingClient.once).not.toHaveBeenCalled();
+      expect(pendingClient.on).not.toHaveBeenCalled();
+      expect(untypedServer.server).toBeNull();
+      expect(callbackSpy).toHaveBeenCalledExactlyOnceWith(
+        new Error('Connection closed'),
+      );
     });
     describe('when "start" throws an exception', () => {
       it('should call callback with a thrown error as an argument', async () => {
@@ -774,7 +806,7 @@ describe('ServerRMQ', () => {
     });
     it('should negative acknowledge if message does not exists in handlers object and noAck option is false', async () => {
       untypedServer.noAck = false;
-      await server.handleMessage(msg, '');
+      await server.handleMessage(msg, channel);
       expect(channel.nack).toHaveBeenCalledWith(msg, false, false);
       expect(sendMessageStub).toHaveBeenCalledWith(
         {
@@ -940,6 +972,48 @@ describe('ServerRMQ', () => {
         },
       );
 
+      it('should give a request handler the routing key as its pattern', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'accounts', routingKey: 'public.acme' },
+            { pattern: 'public.globex', data: 'data', id: '3' },
+          ),
+          channel,
+        );
+
+        expect(publicHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.acme');
+      });
+
+      it('should give an event handler the routing key as its pattern', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'accounts', routingKey: 'public.acme.created' },
+            { pattern: 'public.globex.created', data: 'data' },
+          ),
+          channel,
+        );
+
+        expect(publicEventHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicEventHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.acme.created');
+      });
+
+      it('should give the handler the pattern of a message whose routing key is not checked', async () => {
+        await server.handleMessage(
+          delivery(
+            { exchange: 'retries', routingKey: 'public.acme' },
+            { pattern: 'public.globex', data: 'data', id: '3' },
+          ),
+          channel,
+        );
+
+        expect(publicHandler).toHaveBeenCalledOnce();
+        const context: RmqContext = publicHandler.mock.calls[0][1];
+        expect(context.getPattern()).toBe('public.globex');
+      });
+
       it.each([
         ['to the queue itself', { exchange: '', routingKey: 'accounts' }, {}],
         [
@@ -1013,7 +1087,7 @@ describe('ServerRMQ', () => {
         untypedServer.noAck = false;
         const message = withId('a'.repeat(257));
 
-        await expect(server.handleMessage(message, '')).rejects.toThrow(
+        await expect(server.handleMessage(message, channel)).rejects.toThrow(
           InvalidPacketIdException,
         );
         expect(channel.nack).toHaveBeenCalledWith(message, false, false);
@@ -1038,6 +1112,68 @@ describe('ServerRMQ', () => {
         await server.handleMessage(withId('a'.repeat(257)), '');
 
         expect(handler).toHaveBeenCalledOnce();
+      });
+    });
+
+    describe('when the deserializer fails', () => {
+      const deserializeError = new Error('Invalid message');
+
+      it.each([
+        [
+          'throws',
+          () => {
+            throw deserializeError;
+          },
+        ],
+        ['rejects', () => Promise.reject(deserializeError)],
+      ])(
+        'should negative acknowledge a message the deserializer %s on when noAck option is false',
+        async (_, deserialize) => {
+          server = new ServerRMQ({
+            noAck: false,
+            deserializer: { deserialize },
+          });
+          const handler = vi.fn();
+          (server as any).messageHandlers = objectToMap({ [pattern]: handler });
+
+          await expect(server.handleMessage(msg, channel)).rejects.toBe(
+            deserializeError,
+          );
+          expect(channel.nack).toHaveBeenCalledExactlyOnceWith(
+            msg,
+            false,
+            false,
+          );
+          expect(handler).not.toHaveBeenCalled();
+        },
+      );
+
+      it('should negative acknowledge a message the deserializer returns nothing for when noAck option is false', async () => {
+        server = new ServerRMQ({
+          noAck: false,
+          deserializer: { deserialize: () => undefined as any },
+        });
+
+        await expect(server.handleMessage(msg, channel)).rejects.toThrow(
+          TypeError,
+        );
+        expect(channel.nack).toHaveBeenCalledExactlyOnceWith(msg, false, false);
+      });
+
+      it('should not negative acknowledge it when noAck option is true', async () => {
+        server = new ServerRMQ({
+          noAck: true,
+          deserializer: {
+            deserialize: () => {
+              throw deserializeError;
+            },
+          },
+        });
+
+        await expect(server.handleMessage(msg, channel)).rejects.toBe(
+          deserializeError,
+        );
+        expect(channel.nack).not.toHaveBeenCalled();
       });
     });
 
@@ -1224,6 +1360,71 @@ describe('ServerRMQ', () => {
         bindQueue: vi.fn(),
       };
     });
+    describe('when amqplib throws on a publish', () => {
+      // amqplib throws on options it cannot encode before it writes anything
+      // or keeps the confirm callback; "sendToQueue" goes through "publish"
+      const encodingError = new RangeError('out of range');
+      let written: unknown[];
+
+      beforeEach(() => {
+        written = [];
+        Object.assign(channel, {
+          publish(...args: unknown[]) {
+            const options = args[3] as Record<string, any>;
+            if (options.headers?.tooLong) {
+              throw encodingError;
+            }
+            written.push(args);
+            return true;
+          },
+          sendToQueue(
+            queue: string,
+            content: Buffer,
+            options: unknown,
+            confirm?: Function,
+          ) {
+            return this.publish('', queue, content, options, confirm);
+          },
+        });
+      });
+
+      it('should fail the publish through its confirm callback', async () => {
+        await server.setupChannel(channel, () => null);
+        const confirm = vi.fn();
+
+        expect(
+          channel.sendToQueue(
+            'reply',
+            Buffer.from('{}'),
+            { headers: { tooLong: true } },
+            confirm,
+          ),
+        ).toBe(true);
+        expect(confirm).toHaveBeenCalledExactlyOnceWith(encodingError);
+        expect(written).toEqual([]);
+      });
+
+      it('should still throw for a publish without a confirm callback', async () => {
+        await server.setupChannel(channel, () => null);
+
+        expect(() =>
+          channel.publish('exchange', 'key', Buffer.from('{}'), {
+            headers: { tooLong: true },
+          }),
+        ).toThrow(encodingError);
+      });
+
+      it('should publish what amqplib encodes as before, once per channel', async () => {
+        await server.setupChannel(channel, () => null);
+        await server.setupChannel(channel, () => null);
+        const confirm = vi.fn();
+
+        channel.sendToQueue('reply', Buffer.from('{}'), {}, confirm);
+
+        expect(written).toHaveLength(1);
+        expect(confirm).not.toHaveBeenCalled();
+      });
+    });
     it('should fail the setup instead of calling back when "consume" rejects', async () => {
       const consumeError = new Error('NOT_FOUND');
       channel.consume = vi.fn().mockRejectedValue(consumeError);
@@ -1270,6 +1471,43 @@ describe('ServerRMQ', () => {
       await server.setupChannel(channel, () => null);
       expect(channel.bindQueue).toHaveBeenCalledWith(namedQueue, exchange, '');
     });
+    it.each([
+      ['no exchange is set', { queue }],
+      ['the exchange is set to undefined', { queue, exchange: undefined }],
+    ])(
+      'should bind the queue to an exchange named after it when exchangeType is fanout and %s',
+      async (_, options) => {
+        // the client publishes to an exchange named after the queue in this case
+        server['options' as any] = {
+          ...(server as any)['options'],
+          ...options,
+          exchangeType: 'fanout',
+        };
+        await server.setupChannel(channel, () => null);
+        expect(channel.assertExchange).toHaveBeenCalledWith(
+          queue,
+          'fanout',
+          expect.any(Object),
+        );
+        expect(channel.bindQueue).toHaveBeenCalledWith(queue, queue, '');
+      },
+    );
+    it.each([
+      ['neither an exchange nor a queue is set', {}],
+      ['the exchange is set to an empty string', { queue, exchange: '' }],
+    ])(
+      'should not assert an exchange when exchangeType is fanout and %s',
+      async (_, options) => {
+        server['options' as any] = {
+          ...(server as any)['options'],
+          ...options,
+          exchangeType: 'fanout',
+        };
+        await server.setupChannel(channel, () => null);
+        expect(channel.assertExchange).not.toHaveBeenCalled();
+        expect(channel.bindQueue).not.toHaveBeenCalled();
+      },
+    );
     it('should call "prefetch" with prefetchCount and "isGlobalPrefetchCount"', async () => {
       await server.setupChannel(channel, () => null);
       expect(channel.prefetch).toHaveBeenCalledWith(
@@ -1414,12 +1652,64 @@ describe('ServerRMQ', () => {
         { correlationId },
       );
     });
+    describe('when the reply is larger than "maxMessageSize"', () => {
+      beforeEach(() => {
+        server = new ServerRMQ({ maxMessageSize: 64 });
+        server['channel'] = channel;
+      });
+
+      it('should reject it without publishing it', async () => {
+        await expect(
+          server.sendMessage(
+            { response: 'x'.repeat(64) },
+            'test',
+            '0',
+            context,
+          ),
+        ).rejects.toBeInstanceOf(MaxPacketLengthExceededException);
+        expect(channel.sendToQueue).not.toHaveBeenCalled();
+      });
+      it('should still publish a reply within the limit', async () => {
+        await server.sendMessage({ response: 'x' }, 'test', '0', context);
+        expect(channel.sendToQueue).toHaveBeenCalledOnce();
+      });
+    });
     it('should reject if the reply cannot be published', async () => {
       const error = new Error('Channel closed');
       channel.sendToQueue.mockRejectedValueOnce(error);
       await expect(
         server.sendMessage({ test: true }, 'test', '0', context),
       ).rejects.toBe(error);
+    });
+    describe('when the reply record has an "expiration" RabbitMQ refuses', () => {
+      const reply = (expiration: unknown) =>
+        server.sendMessage(
+          {
+            response: new RmqRecordBuilder('data')
+              .setOptions({ expiration } as any)
+              .build(),
+          },
+          'test',
+          '0',
+          context,
+        );
+
+      it.each([-1, 1e21, 1.5, '10s', ''])(
+        'should reject instead of publishing %o',
+        async expiration => {
+          await expect(reply(expiration)).rejects.toThrow('expiration');
+          expect(channel.sendToQueue).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([0, 60000, '60000'])('should publish %o', async expiration => {
+        await reply(expiration);
+        expect(channel.sendToQueue).toHaveBeenCalledWith(
+          'test',
+          expect.any(Buffer),
+          { expiration, correlationId: '0' },
+        );
+      });
     });
     describe('when "replyTo" or "correlationId" is too long for AMQP', () => {
       // amqplib decodes 86 bytes of invalid UTF-8 as 86 replacement
@@ -1550,17 +1840,19 @@ describe('ServerRMQ', () => {
     it('should negative acknowledge without retrying if key does not exists in handlers object and noAck option is false', async () => {
       const nack = vi.fn();
       const message = { pattern: 'no-exists', data };
+      const deliveryChannel = { nack };
       untypedServer.channel = {
-        nack,
+        nack: vi.fn(),
       };
       untypedServer.noAck = false;
       await server.handleEvent(
         channel,
         message,
-        new RmqContext([message, '', '']),
+        new RmqContext([message, deliveryChannel, '']),
       );
 
       expect(nack).toHaveBeenCalledWith(message, false, false);
+      expect(untypedServer.channel.nack).not.toHaveBeenCalled();
     });
 
     it('should not negative acknowledge if key does not exists in handlers object but noAck option is true', async () => {
@@ -1577,6 +1869,258 @@ describe('ServerRMQ', () => {
       );
 
       expect(nack).not.toHaveBeenCalledWith(message, false, false);
+    });
+  });
+
+  describe('when the wrapper reconnects while a delivery is in flight', () => {
+    const createChannel = () => ({
+      nack: vi.fn(),
+      ack: vi.fn(),
+      reject: vi.fn(),
+    });
+    const createRawMessage = (
+      payload: object,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      content: Buffer.from(JSON.stringify(payload)),
+      properties: { correlationId: '1' },
+      fields: {},
+      ...extra,
+    });
+
+    let deliveryChannel: ReturnType<typeof createChannel>;
+    let wrapperChannel: ReturnType<typeof createChannel>;
+
+    beforeEach(() => {
+      deliveryChannel = createChannel();
+      wrapperChannel = createChannel();
+    });
+
+    const silenceLogs = () => {
+      vi.spyOn(untypedServer.logger, 'warn').mockImplementation(() => {});
+      vi.spyOn(untypedServer.logger, 'error').mockImplementation(() => {});
+    };
+
+    const expectNackedOnDeliveryChannelOnly = (message: object) => {
+      expect(deliveryChannel.nack).toHaveBeenCalledWith(message, false, false);
+      expect(wrapperChannel.nack).not.toHaveBeenCalled();
+    };
+
+    it('should nack an unmatched event on the delivery channel after deserialize', async () => {
+      server = new ServerRMQ({ noAck: false });
+      untypedServer = server as any;
+      silenceLogs();
+      untypedServer.channel = deliveryChannel;
+
+      let resume!: (packet: object) => void;
+      untypedServer.deserializer = {
+        deserialize: () =>
+          new Promise(resolve => {
+            resume = resolve;
+          }),
+      };
+
+      const message = createRawMessage({
+        pattern: 'unknown-event',
+        data: 'x',
+      });
+      const handling = server.handleMessage(message, deliveryChannel);
+
+      untypedServer.channel = wrapperChannel;
+      resume({ pattern: 'unknown-event', data: 'x' });
+      await handling;
+
+      expectNackedOnDeliveryChannelOnly(message);
+    });
+
+    it('should nack an unmatched request on the delivery channel after deserialize', async () => {
+      server = new ServerRMQ({ noAck: false });
+      untypedServer = server as any;
+      silenceLogs();
+      untypedServer.channel = deliveryChannel;
+      vi.spyOn(server, 'sendMessage').mockResolvedValue(undefined);
+
+      let resume!: (packet: object) => void;
+      untypedServer.deserializer = {
+        deserialize: () =>
+          new Promise(resolve => {
+            resume = resolve;
+          }),
+      };
+
+      const message = createRawMessage({
+        pattern: 'unknown-request',
+        data: 'x',
+        id: '3',
+      });
+      const handling = server.handleMessage(message, deliveryChannel);
+
+      untypedServer.channel = wrapperChannel;
+      resume({ pattern: 'unknown-request', data: 'x', id: '3' });
+      await handling;
+
+      expectNackedOnDeliveryChannelOnly(message);
+    });
+
+    it('should nack an oversized message on the delivery channel', async () => {
+      server = new ServerRMQ({ noAck: false, maxMessageSize: 8 });
+      untypedServer = server as any;
+      silenceLogs();
+      untypedServer.channel = wrapperChannel;
+      vi.spyOn(server, 'sendMessage').mockResolvedValue(undefined);
+
+      const message = createRawMessage({
+        pattern: 'test',
+        data: '123',
+        id: '3',
+      });
+      await server.handleMessage(message, deliveryChannel);
+
+      expectNackedOnDeliveryChannelOnly(message);
+    });
+
+    it('should nack a dropped wildcard message on the delivery channel', async () => {
+      server = new ServerRMQ({
+        noAck: false,
+        wildcards: true,
+        queue: 'accounts',
+      });
+      untypedServer = server as any;
+      silenceLogs();
+      untypedServer.channel = wrapperChannel;
+      untypedServer.messageHandlers = objectToMap({
+        'admin.purge': vi.fn() as any,
+        'public.*': vi.fn() as any,
+      });
+      untypedServer.initializeWildcardHandlersIfExist();
+
+      const message = createRawMessage(
+        { pattern: 'admin.purge', data: 'account-4', id: '3' },
+        { fields: { exchange: 'accounts', routingKey: 'public.info' } },
+      );
+      await server.handleMessage(message, deliveryChannel);
+
+      expectNackedOnDeliveryChannelOnly(message);
+    });
+
+    it('should not throw when the delivery channel has closed', async () => {
+      server = new ServerRMQ({ noAck: false });
+      untypedServer = server as any;
+      silenceLogs();
+      untypedServer.channel = wrapperChannel;
+      const closedError = new Error('Channel closed');
+      const closedChannel = {
+        nack: vi.fn(() => {
+          throw closedError;
+        }),
+      };
+      const logError = vi
+        .spyOn(untypedServer.logger, 'error')
+        .mockImplementation(() => {});
+      vi.spyOn(untypedServer.logger, 'warn').mockImplementation(() => {});
+
+      await expect(
+        server.handleEvent(
+          'missing',
+          { pattern: 'missing', data: 'x' },
+          new RmqContext([{ id: 1 }, closedChannel, 'missing']),
+        ),
+      ).resolves.toBeUndefined();
+
+      expect(closedChannel.nack).toHaveBeenCalled();
+      expect(wrapperChannel.nack).not.toHaveBeenCalled();
+      expect(logError).toHaveBeenCalledWith(closedError);
+    });
+  });
+
+  describe('with "nackOnInternalError"', () => {
+    const pattern = 'test';
+    const filter = new BaseRpcExceptionFilter();
+    // What the exception filters answer a handler failure with
+    const internalErrorReply = () =>
+      filter.catch(new Error('failed'), {} as any);
+    const rpcErrorReply = () =>
+      filter.catch(new RpcException('Internal server error'), {} as any);
+    // The server wraps the methods of the channel, so the spies stay apart
+    let spies: Record<'ack' | 'nack' | 'reject', ReturnType<typeof vi.fn>>;
+    let channel: Record<string, (...args: unknown[]) => unknown>;
+    const message = (packet: object = { pattern, data: 'test' }) => ({
+      content: { toString: () => JSON.stringify(packet) },
+      fields: { deliveryTag: 1 },
+      properties: { correlationId: '1', replyTo: 'reply-queue' },
+    });
+    const createServer = (options: object = {}) => {
+      server = new ServerRMQ({
+        noAck: false,
+        nackOnInternalError: true,
+        ...options,
+      });
+      untypedServer = server as any;
+      untypedServer.channel = { nack: vi.fn() };
+      vi.spyOn(server, 'sendMessage').mockResolvedValue(undefined);
+    };
+    const handle = async (
+      handler: (ctx: RmqContext) => unknown,
+      msg = message(),
+    ) => {
+      server.addHandler(pattern, (async (_: unknown, ctx: RmqContext) =>
+        handler(ctx)) as any);
+      await server.handleMessage(msg, channel).catch(() => {});
+      await new Promise(resolve => setImmediate(resolve));
+    };
+
+    beforeEach(() => {
+      vi.spyOn(BaseRpcExceptionFilter['logger'], 'error').mockImplementation(
+        () => {},
+      );
+      spies = { ack: vi.fn(), nack: vi.fn(), reject: vi.fn() };
+      channel = {
+        ack: (...args) => spies.ack(...args),
+        nack: (...args) => spies.nack(...args),
+        reject: (...args) => spies.reject(...args),
+      };
+      createServer();
+    });
+
+    it('should nack, without requeue, an event or a request that fails with an internal error', async () => {
+      const event = message();
+      await handle(() => internalErrorReply(), event);
+      expect(spies.nack).toHaveBeenLastCalledWith(event, false, false);
+
+      const request = message({ pattern, data: 'test', id: '1' });
+      await handle(() => internalErrorReply(), request);
+      expect(spies.nack).toHaveBeenLastCalledWith(request, false, false);
+
+      // An exception filter that throws
+      await handle(() => Promise.reject(new Error('filter failed')));
+      expect(spies.nack).toHaveBeenCalledTimes(3);
+    });
+    it('should not nack a message that fails with an RpcException, whatever its message', async () => {
+      await handle(() => rpcErrorReply());
+      await handle(() => Promise.reject(new RpcException('not found')));
+      expect(spies.nack).not.toHaveBeenCalled();
+    });
+    it('should not nack a message acknowledged already, also in "finalize" after the error', async () => {
+      await handle(ctx => {
+        ctx.getChannelRef().ack(ctx.getMessage());
+        return internalErrorReply();
+      });
+      await handle(ctx =>
+        internalErrorReply().pipe(
+          finalize(() => ctx.getChannelRef().ack(ctx.getMessage())),
+        ),
+      );
+      expect(spies.ack).toHaveBeenCalledTimes(2);
+      expect(spies.nack).not.toHaveBeenCalled();
+    });
+    it('should leave the channel and the message alone without the option or with "noAck"', async () => {
+      const { ack } = channel;
+      for (const options of [{ nackOnInternalError: false }, { noAck: true }]) {
+        createServer(options);
+        await handle(() => internalErrorReply());
+      }
+      expect(spies.nack).not.toHaveBeenCalled();
+      expect(channel.ack).toBe(ack);
     });
   });
 

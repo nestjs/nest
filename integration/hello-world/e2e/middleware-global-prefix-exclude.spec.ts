@@ -244,6 +244,80 @@ describe.each([
   },
 );
 
+@Controller()
+class StatusController {
+  @Get('status')
+  getStatus() {
+    return RETURN_VALUE;
+  }
+
+  @Get(':tenant/status')
+  getTenantStatus() {
+    return RETURN_VALUE;
+  }
+}
+
+describe.each([
+  ['Express', () => undefined],
+  ['Fastify', () => new FastifyAdapter()],
+])(
+  'Middleware - exclusion that starts with a wildcard under the global prefix (%s)',
+  (_, createAdapter) => {
+    let app: INestApplication;
+
+    const createApp = async (exclusion: string) => {
+      @Module({
+        controllers: [StatusController],
+      })
+      class StatusModule {
+        configure(consumer: MiddlewareConsumer) {
+          consumer
+            .apply((req, res, next) => res.end(MIDDLEWARE_VALUE))
+            .exclude(exclusion)
+            .forRoutes('{*path}');
+        }
+      }
+
+      app = (
+        await Test.createTestingModule({ imports: [StatusModule] }).compile()
+      ).createNestApplication(createAdapter());
+      app.setGlobalPrefix('api');
+      await listenOnLoopback(app);
+    };
+
+    afterEach(async () => {
+      await app.close();
+    });
+
+    it.each(['*tenant/status', '{*tenant}/status', '*/status'])(
+      `exclude('%s') should not skip "/api/status"`,
+      async exclusion => {
+        // The global prefix is not a value the wildcard may take
+        await createApp(exclusion);
+        await request(app.getHttpServer())
+          .get('/api/acme/status')
+          .expect(200, RETURN_VALUE);
+        await request(app.getHttpServer())
+          .get('/api/status')
+          .expect(200, MIDDLEWARE_VALUE);
+      },
+    );
+
+    it.each(['*path', '{*path}', '*'])(
+      `exclude('%s') should skip every route`,
+      async exclusion => {
+        await createApp(exclusion);
+        await request(app.getHttpServer())
+          .get('/api/acme/status')
+          .expect(200, RETURN_VALUE);
+        await request(app.getHttpServer())
+          .get('/api/status')
+          .expect(200, RETURN_VALUE);
+      },
+    );
+  },
+);
+
 @Controller({ path: 'admin', version: '2' })
 class VersionedAdminController {
   @Get('secret')

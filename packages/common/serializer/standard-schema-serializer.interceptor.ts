@@ -7,7 +7,14 @@ import {
   ExecutionContext,
   NestInterceptor,
 } from '../interfaces/index.js';
-import { isStreamingBody } from '../utils/is-streaming-body.util.js';
+import {
+  DEFAULT_MAX_ERROR_MESSAGES_LENGTH,
+  OMITTED_ERRORS_MESSAGE,
+} from '../pipes/validation-errors.constants.js';
+import {
+  isByteStream,
+  isStreamingBody,
+} from '../utils/is-streaming-body.util.js';
 import { mapStreamingBody } from '../utils/map-streaming-body.util.js';
 import { isObject } from '../utils/shared.utils.js';
 import { CLASS_SERIALIZER_OPTIONS } from './class-serializer.constants.js';
@@ -34,6 +41,12 @@ interface WaitingValue<T> {
  * values at once (e.g. `from()` an array) took time quadratic in their
  * number, without the event loop running in between. Here they wait in a
  * linked list.
+ *
+ * As in the operators of rxjs, an error thrown while a notification is
+ * delivered (e.g. by the `finalize()` of an outer interceptor, which runs
+ * when the stream ends) goes to `subscriber.error()`, a no-op once the
+ * stream has ended: thrown from a promise callback or from the observer of
+ * the source, it would end the process.
  */
 function concatMapAsync<T, R>(
   project: (value: T) => Promise<R>,
@@ -45,6 +58,14 @@ function concatMapAsync<T, R>(
       let isProjecting = false;
       let isSourceComplete = false;
 
+      const deliver = (notify: () => void) => {
+        try {
+          notify();
+        } catch (err) {
+          subscriber.error(err);
+        }
+      };
+
       const projectNext = () => {
         if (subscriber.closed) {
           return;
@@ -52,7 +73,7 @@ function concatMapAsync<T, R>(
         if (!head) {
           isProjecting = false;
           if (isSourceComplete) {
-            subscriber.complete();
+            deliver(() => subscriber.complete());
           }
           return;
         }
@@ -60,11 +81,12 @@ function concatMapAsync<T, R>(
         head = head.next;
         isProjecting = true;
         project(value).then(
-          result => {
-            subscriber.next(result);
-            projectNext();
-          },
-          err => subscriber.error(err),
+          result =>
+            deliver(() => {
+              subscriber.next(result);
+              projectNext();
+            }),
+          err => deliver(() => subscriber.error(err)),
         );
       };
 
@@ -77,16 +99,38 @@ function concatMapAsync<T, R>(
               projectNext();
             }
           },
-          error: err => subscriber.error(err),
+          error: err => deliver(() => subscriber.error(err)),
           complete: () => {
             isSourceComplete = true;
             if (!isProjecting) {
-              projectNext();
+              deliver(projectNext);
             }
           },
         }),
       );
     });
+}
+
+/**
+ * The messages of the issues, up to the first
+ * `DEFAULT_MAX_ERROR_MESSAGES_LENGTH` characters, as the validation pipes
+ * limit theirs by default, and then a last message saying that the rest were
+ * left out: their number follows the response, and the error is logged.
+ */
+function joinIssueMessages(
+  issues: readonly StandardSchemaV1.Issue[],
+): string[] {
+  const messages: string[] = [];
+  let remainingLength = DEFAULT_MAX_ERROR_MESSAGES_LENGTH;
+  for (const { message } of issues) {
+    if (remainingLength <= 0) {
+      messages.push(OMITTED_ERRORS_MESSAGE);
+      break;
+    }
+    remainingLength -= String(message).length;
+    messages.push(message);
+  }
+  return messages;
 }
 
 /**
@@ -137,7 +181,11 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     // The router sends each object a stream yields as a line of JSON, so these
     // are serialized as the stream yields them. Other transports leave what a
     // stream yields to whatever consumes it (e.g. a GraphQL subscription).
-    const isHttp = context.getType?.() === 'http';
+    // Microservices and gateways send the value whole, as JSON, so an object
+    // that can also be iterated (e.g. a page of results) is serialized there.
+    const contextType = context.getType?.();
+    const isHttp = contextType === 'http';
+    const isMessage = contextType === 'rpc' || contextType === 'ws';
     return next
       .handle()
       .pipe(
@@ -151,7 +199,12 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
                     validateOptions,
                   ),
                 )
-              : this.serialize(res, schema, validateOptions),
+              : schema &&
+                  isMessage &&
+                  isStreamingBody(res) &&
+                  !isByteStream(res)
+                ? this.transformToPlain(res, schema, validateOptions)
+                : this.serialize(res, schema, validateOptions),
         ),
       );
   }
@@ -177,12 +230,27 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     }
 
     return Array.isArray(response)
-      ? Promise.all(
-          response.map(item =>
-            this.transformToPlain(item, schema, validateOptions),
-          ),
-        )
+      ? this.serializeItems(response, schema, validateOptions)
       : this.transformToPlain(response, schema, validateOptions);
+  }
+
+  /**
+   * One item at a time, up to the first that fails: validating them all at
+   * once kept the validation and the issues of every item alive together,
+   * although the first failure decides the response.
+   */
+  private async serializeItems(
+    items: Array<PlainLiteralObject>,
+    schema: StandardSchemaV1,
+    validateOptions?: StandardSchemaV1.Options,
+  ): Promise<Array<PlainLiteralObject>> {
+    const serialized: PlainLiteralObject[] = [];
+    for (const item of items) {
+      serialized.push(
+        await this.transformToPlain(item, schema, validateOptions),
+      );
+    }
+    return serialized;
   }
 
   async transformToPlain(
@@ -201,7 +269,7 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
 
     if (result.issues) {
       throw new Error(
-        `Serialization failed: ${result.issues.map(i => i.message).join(', ')}`,
+        `Serialization failed: ${joinIssueMessages(result.issues).join(', ')}`,
       );
     }
     return result.value as PlainLiteralObject;

@@ -12,6 +12,7 @@ import {
   takeUntil,
 } from 'rxjs/operators';
 import { Namespace, Server, ServerOptions, Socket } from 'socket.io';
+import { types } from 'util';
 import { type INestApplicationContext, Logger } from '@nestjs/common';
 import { isFunction, isNil } from '@nestjs/common/internal';
 import { DISCONNECT_EVENT } from '@nestjs/websockets/internal';
@@ -52,6 +53,13 @@ type IoAdapterOptions = {
 function resolveLimit(value: number | undefined, defaultValue: number) {
   return value == null || isNaN(value) ? defaultValue : value;
 }
+
+// The paths of the servers attached to each HTTP server, as engine.io
+// matches them
+const attachedPaths = new WeakMap<object, string[]>();
+// The HTTP server and path of each server attached to an HTTP server, to
+// free the path when the server closes
+const attachments = new WeakMap<Server, { httpServer: object; path: string }>();
 
 /**
  * @publicApi
@@ -119,10 +127,188 @@ export class IoAdapter extends AbstractWsAdapter {
     port: number | undefined,
     options?: ServerOptions,
   ): Server {
+    const serverOptions =
+      options && this.guardCors(this.guardAllowRequest(options));
     if (this.httpServer && port === 0) {
-      return new Server(this.httpServer, options);
+      const path = this.ensurePathDoesNotNest(this.httpServer, serverOptions);
+      const server = new Server(this.httpServer, serverOptions);
+      attachments.set(server, { httpServer: this.httpServer, path });
+      return server;
     }
-    return new Server(port, options);
+    return new Server(port, serverOptions);
+  }
+
+  /**
+   * engine.io takes every request whose URL starts with its path, so the
+   * servers of gateways on one HTTP server whose paths nest ("/ws" and
+   * "/ws/admin", or none and "/socket.io") would both take a WebSocket
+   * handshake for the inner path, and the second one throws on the socket the
+   * first one has taken. Such gateways are refused here, when the application
+   * starts.
+   */
+  private ensurePathDoesNotNest(
+    httpServer: object,
+    options: Partial<ServerOptions> | undefined,
+  ) {
+    // The prefix engine.io matches requests with
+    const path =
+      (options?.path ?? '/socket.io').replace(/\/$/, '') +
+      (options?.addTrailingSlash !== false ? '/' : '');
+    let paths = attachedPaths.get(httpServer);
+    if (!paths) {
+      paths = [];
+      attachedPaths.set(httpServer, paths);
+    }
+    const nested = paths.find(
+      other => other.startsWith(path) || path.startsWith(other),
+    );
+    if (nested !== undefined) {
+      throw new Error(
+        `A gateway on path "${path}" cannot share the HTTP server with a gateway on path "${nested}", as one path lies under the other. Use namespaces, or paths that do not nest (e.g. "/ws" and "/ws-admin").`,
+      );
+    }
+    paths.push(path);
+    return path;
+  }
+
+  private releasePath(server: Server) {
+    const attachment = attachments.get(server);
+    if (!attachment) {
+      return;
+    }
+    attachments.delete(server);
+    const paths = attachedPaths.get(attachment.httpServer);
+    const index = paths?.indexOf(attachment.path) ?? -1;
+    if (index !== -1) {
+      paths!.splice(index, 1);
+    }
+  }
+
+  /**
+   * engine.io calls "allowRequest" while it handles the handshake of a client,
+   * and catches nothing it throws, nor a promise it returns that rejects, so an
+   * error in a gateway's check of what a client sent would end the process.
+   * Here the error is logged and the client is refused as if "allowRequest"
+   * had called back with "false".
+   */
+  protected guardAllowRequest(
+    options: Partial<ServerOptions>,
+  ): Partial<ServerOptions> {
+    const { allowRequest } = options;
+    if (!isFunction(allowRequest)) {
+      return options;
+    }
+    const logger = this.logger;
+    return {
+      // A copy, so that the options passed in are left as they are
+      ...options,
+      // A function, so that the check gets the "this" engine.io calls it with
+      allowRequest: function (
+        this: unknown,
+        req: Parameters<typeof allowRequest>[0],
+        callback: Parameters<typeof allowRequest>[1],
+      ) {
+        // Only the first answer is passed on, unless engine.io throws on it
+        let isSettled = false;
+        // Once engine.io has thrown while it went on with an answer, what the
+        // check throws is taken to be that error, or one put in its place
+        let hasAnswerThrown = false;
+        const settle: typeof callback = (message, success) => {
+          if (isSettled) {
+            return;
+          }
+          isSettled = true;
+          try {
+            callback(message, success);
+          } catch (err) {
+            hasAnswerThrown = true;
+            // The check may then answer again, as it could without this guard
+            isSettled = false;
+            throw err;
+          }
+        };
+        const refuse = (err: unknown) => {
+          if (hasAnswerThrown) {
+            throw err;
+          }
+          logger.error(err);
+          settle(undefined, false);
+        };
+        let result: unknown;
+        try {
+          result = allowRequest.call(this, req, settle);
+        } catch (err) {
+          return refuse(err);
+        }
+        // Only a promise ends the process when it rejects unhandled. Any other
+        // thenable is left alone, as a query may run again when "then" is called
+        if (types.isPromise(result)) {
+          result.catch(refuse);
+        }
+      },
+    };
+  }
+
+  /**
+   * engine.io and socket.io (for the client files it serves) run the "cors"
+   * middleware with the gateway's options, and neither catches an error the
+   * "origin" function throws, nor a promise it returns that rejects, so an
+   * error in its check of the "Origin" header would end the process. Here the
+   * error is logged and passed to the middleware as if "origin" had called
+   * back with it, so engine.io refuses the request.
+   */
+  protected guardCors(options: Partial<ServerOptions>): Partial<ServerOptions> {
+    const { cors } = options;
+    if (!cors || isFunction(cors) || !isFunction(cors.origin)) {
+      return options;
+    }
+    const { origin } = cors;
+    const logger = this.logger;
+    return {
+      // Copies, so that the options passed in are left as they are
+      ...options,
+      cors: {
+        ...cors,
+        origin: function (
+          this: unknown,
+          requestOrigin: Parameters<typeof origin>[0],
+          callback: Parameters<typeof origin>[1],
+        ) {
+          // Only the first answer is passed on, and an error thrown while the
+          // middleware goes on with it is left as it is
+          let isSettled = false;
+          let hasAnswerThrown = false;
+          const settle: typeof callback = (err, value) => {
+            if (isSettled) {
+              return;
+            }
+            isSettled = true;
+            try {
+              callback(err, value);
+            } catch (error) {
+              hasAnswerThrown = true;
+              throw error;
+            }
+          };
+          const refuse = (err: unknown) => {
+            if (hasAnswerThrown) {
+              throw err;
+            }
+            logger.error(err);
+            settle(err instanceof Error ? err : new Error(String(err)));
+          };
+          let result: unknown;
+          try {
+            result = (origin as Function).call(this, requestOrigin, settle);
+          } catch (err) {
+            return refuse(err);
+          }
+          if (types.isPromise(result)) {
+            result.catch(refuse);
+          }
+        },
+      },
+    };
   }
 
   public bindMessageHandlers(
@@ -141,7 +327,20 @@ export class IoAdapter extends AbstractWsAdapter {
         // No Socket.IO client sends a message that refers to the same binary
         // value more than once, so the client is disconnected
         filter((payload: unknown) => {
-          if (!hasRepeatedBinary(payload)) {
+          let isRepeated: boolean;
+          try {
+            isRepeated = hasRepeatedBinary(payload);
+          } catch (err) {
+            // E.g. a RangeError once a message has more objects than a Set
+            // holds. A throw here would escape the stream and end the process
+            this.logger.error(err);
+            this.disconnectClient(
+              socket,
+              `Disconnecting a client whose "${String(message)}" message could not be checked`,
+            );
+            return false;
+          }
+          if (!isRepeated) {
             return true;
           }
           this.disconnectClient(
@@ -247,6 +446,10 @@ export class IoAdapter extends AbstractWsAdapter {
   }
 
   public async close(server: Server): Promise<void> {
+    if (server instanceof Server) {
+      // A gateway created on the same HTTP server later may take the path
+      this.releasePath(server);
+    }
     if (server instanceof Server && !server.engine) {
       // Not attached to any port (see createWithoutListener()), and close()
       // would fail on the engine it does not have, so only the adapters of

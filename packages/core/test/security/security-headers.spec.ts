@@ -79,6 +79,20 @@ describe('serializeContentSecurityPolicy', () => {
     ).not.toContain('default-src');
   });
 
+  it('keeps the default of a directive set to undefined', () => {
+    expect(
+      serializeContentSecurityPolicy({
+        directives: { frameAncestors: undefined as any },
+      }),
+    ).toBe(HELMET_DEFAULT_CSP);
+    expect(() =>
+      serializeContentSecurityPolicy({
+        useDefaults: false,
+        directives: { defaultSrc: undefined as any, imgSrc: '*' },
+      }),
+    ).toThrow(/needs a "default-src"/);
+  });
+
   describe('rejects injection attempts and invalid input', () => {
     it.each([
       ['a ";" in a value', { scriptSrc: ["'self'; script-src *"] }, /";", ","/],
@@ -246,6 +260,8 @@ describe('resolveSecurityHeaders', () => {
     [{ referrerPolicy: { policy: 'never' as any } }],
     [{ referrerPolicy: { policy: [] } }],
     [{ referrerPolicy: { policy: ['origin', 'origin'] as any } }],
+    [{ referrerPolicy: { policy: [undefined] as any } }],
+    [{ referrerPolicy: { policy: ['origin', undefined] as any } }],
     [{ strictTransportSecurity: { maxAge: -1 } }],
     [{ strictTransportSecurity: { maxAge: Infinity } }],
     [{ strictTransportSecurity: { maxAge: '1' as any } }],

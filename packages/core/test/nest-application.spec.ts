@@ -286,6 +286,71 @@ describe('NestApplication', () => {
     });
   });
   describe('close', () => {
+    it('should close the connected microservices while the HTTP server waits for its requests', async () => {
+      const httpAdapter = new NoopHttpAdapter({});
+      let finishRequests!: () => void;
+      httpAdapter.close = () =>
+        new Promise<void>(resolve => (finishRequests = resolve));
+
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      const microservice = instance.connectMicroservice<MicroserviceOptions>(
+        {},
+      );
+      const closeMicroservice = vi
+        .spyOn(microservice, 'close')
+        .mockResolvedValue(undefined);
+
+      const closed = (instance as any).dispose();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(closeMicroservice).toHaveBeenCalledOnce();
+      finishRequests();
+      await closed;
+    });
+
+    it.each([
+      ['a longer one', 72_000, 1_000],
+      ['a shorter one', 100, 100],
+      ['a disabled one', 0, 1_000],
+      ['a server without one', undefined, undefined],
+      ['return503OnClosing', 72_000, 72_000, true],
+    ])(
+      'should only adjust the keepAliveTimeout once the shutdown hooks have run (%s)',
+      async (_, keepAliveTimeout, expected, return503OnClosing = false) => {
+        const server = Object.assign(createServer(), { keepAliveTimeout });
+        const httpAdapter = new NoopHttpAdapter(server);
+        httpAdapter.setHttpServer(server);
+        const timeouts: Array<number | undefined> = [];
+        httpAdapter.close = async () => timeouts.push(server.keepAliveTimeout);
+
+        const applicationConfig = new ApplicationConfig();
+        const container = new NestContainer(applicationConfig);
+        container.setHttpAdapter(httpAdapter);
+        const instance = new NestApplication(
+          container,
+          httpAdapter,
+          applicationConfig,
+          new GraphInspector(container),
+          { return503OnClosing },
+        );
+        vi.spyOn(instance as any, 'callBeforeShutdownHook').mockImplementation(
+          async () => timeouts.push(server.keepAliveTimeout),
+        );
+
+        await instance.close();
+
+        expect(timeouts).toEqual([keepAliveTimeout, expected]);
+      },
+    );
+
     it('should reset the listening state', async () => {
       const server = createServer();
       const httpAdapter = new NoopHttpAdapter(server);

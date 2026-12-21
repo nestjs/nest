@@ -328,6 +328,144 @@ describe('Injector', () => {
           expect(currentUser.requestProperty).toBe(request);
         }
       });
+
+      describe('when the strategy supplies no payload', () => {
+        let warn: MockInstance;
+
+        beforeEach(() => {
+          warn = vi
+            .spyOn(Logger.prototype, 'warn')
+            .mockImplementation(() => {});
+        });
+
+        afterEach(() => {
+          warn.mockRestore();
+        });
+
+        it('should warn that the durable instance keeps the request of one caller', async () => {
+          await load(
+            TenantStats,
+            createContextId({ tenantId: 'acme', user: 'alice' }),
+          );
+
+          expect(warn).toHaveBeenCalledExactlyOnceWith(
+            expect.stringContaining(
+              'TenantStats is durable and injects "REQUEST"',
+            ),
+          );
+        });
+
+        it('should warn once per durable host', async () => {
+          for (const tenantId of ['acme', 'globex']) {
+            await load(
+              TenantStats,
+              createContextId({ tenantId, user: 'alice' }),
+            );
+          }
+
+          expect(warn).toHaveBeenCalledOnce();
+        });
+
+        it('should warn once per durable host across injectors', async () => {
+          // the application, each `ModuleRef`, microservices and gateways
+          // have their own injector, and the host is resolved by whichever
+          // one the caller went through
+          const injectors = [injector, new Injector()];
+          const wrapper = moduleRef.providers.get(TenantStats)!;
+
+          for (const [index, tenantId] of ['acme', 'globex'].entries()) {
+            await injectors[index].loadInstance(
+              wrapper,
+              moduleRef.providers,
+              moduleRef,
+              { contextId: createContextId({ tenantId, user: 'alice' }) },
+            );
+          }
+
+          expect(warn).toHaveBeenCalledOnce();
+        });
+
+        it('should not warn about an instance of the context being resolved', async () => {
+          await load(
+            CurrentUser,
+            createContextId({ tenantId: 'acme', user: 'alice' }),
+          );
+
+          expect(warn).not.toHaveBeenCalled();
+        });
+
+        it('should not warn when the strategy supplies a payload', async () => {
+          const request = { tenantId: 'acme', user: 'alice' };
+          await load(
+            TenantStats,
+            createContextId(request, { tenantId: 'acme' }),
+          );
+
+          expect(warn).not.toHaveBeenCalled();
+        });
+      });
+
+      describe('when a class not built at bootstrap injects a property', () => {
+        @Injectable()
+        class TenantReport {
+          @Inject(CurrentUser) currentUser: CurrentUser;
+
+          constructor(public stats: TenantStats) {}
+        }
+
+        beforeEach(() => {
+          moduleRef.addProvider(TenantReport);
+        });
+
+        it('should record the property at bootstrap', async () => {
+          const wrapper = moduleRef.providers.get(TenantReport)!;
+          await injector.loadInstance(wrapper, moduleRef.providers, moduleRef);
+
+          expect(wrapper.getPropertiesMetadata()).toEqual([
+            expect.objectContaining({ key: 'currentUser' }),
+          ]);
+          expect(wrapper.isDependencyTreeDurable()).toBe(false);
+        });
+
+        it('should build it in the context of each of the first overlapping requests', async () => {
+          const wrapper = moduleRef.providers.get(TenantReport)!;
+          await injector.loadInstance(wrapper, moduleRef.providers, moduleRef);
+
+          const users = ['alice', 'bob'];
+          const reports = await Promise.all(
+            users.map(user =>
+              load(
+                TenantReport,
+                createContextId(
+                  { tenantId: 'acme', user },
+                  { tenantId: 'acme' },
+                ),
+              ),
+            ),
+          );
+
+          expect(reports[0]).not.toBe(reports[1]);
+          reports.forEach((report, index) => {
+            expect(report.stats).toBe(reports[0].stats);
+            expect(report.currentUser.request.user).toBe(users[index]);
+          });
+        });
+
+        it('should not fail at bootstrap when the property cannot be found', async () => {
+          @Injectable()
+          class BrokenReport {
+            @Inject('MISSING') missing: unknown;
+
+            constructor(public stats: TenantStats) {}
+          }
+          moduleRef.addProvider(BrokenReport);
+          const wrapper = moduleRef.providers.get(BrokenReport)!;
+
+          await expect(
+            injector.loadInstance(wrapper, moduleRef.providers, moduleRef),
+          ).resolves.toBeUndefined();
+        });
+      });
     });
   });
 
@@ -562,6 +700,29 @@ describe('Injector', () => {
 
         expect(warn).not.toHaveBeenCalled();
       });
+
+      it('should warn about a parameter the metadata of its parent class does not cover', () => {
+        // The parent keeps the metadata its compiler emitted, like a class
+        // from a library built with tsc
+        @Injectable()
+        class Parent {
+          constructor(public dependency: Dependency) {}
+        }
+        class Target extends Parent {
+          constructor(
+            dependency: Dependency,
+            public other: Dependency,
+          ) {
+            super(dependency);
+          }
+        }
+        withoutMetadata(Target);
+
+        expect(dependenciesOf(Target)[0]).toEqual([Dependency]);
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          expect.stringMatching(/The Target .* argument at index \[1\]/),
+        );
+      });
     });
 
     it('should not warn about an undecorated class', () => {
@@ -605,6 +766,25 @@ describe('Injector', () => {
       }
 
       expect(dependenciesOf(Target)[0]).toEqual([Dependency]);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('should not warn about a subclass with decorator metadata of its own', () => {
+      @Injectable()
+      class Parent {
+        constructor(public dependency: Dependency) {}
+      }
+      @Injectable()
+      class Target extends Parent {
+        constructor(
+          dependency: Dependency,
+          public other: Dependency,
+        ) {
+          super(dependency);
+        }
+      }
+
+      expect(dependenciesOf(Target)[0]).toEqual([Dependency, Dependency]);
       expect(warn).not.toHaveBeenCalled();
     });
   });
@@ -1927,6 +2107,39 @@ describe('Injector', () => {
       );
       expect(instance).toBeInstanceOf(TestClass);
       expect(instance).toBe(wrapper.instance);
+    });
+
+    it('should load the registration that holds the instance when its class is registered under another token as well', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class ScopedClass {}
+
+      const container = new NestContainer();
+      const moduleCtor = class TestModule {};
+      const { moduleRef } = (await container.addModule(moduleCtor, []))!;
+
+      moduleRef.addProvider(ScopedClass);
+      moduleRef.addProvider({ provide: 'TOKEN', useClass: ScopedClass });
+      const classWrapper = moduleRef.providers.get(ScopedClass)!;
+      const tokenWrapper = moduleRef.providers.get('TOKEN')!;
+      injector.loadPrototype(classWrapper, moduleRef.providers);
+      injector.loadPrototype(tokenWrapper, moduleRef.providers);
+
+      const contextId = { id: 2 };
+      const instance = await injector.loadPerContext(
+        tokenWrapper.instance,
+        moduleRef,
+        moduleRef.providers,
+        contextId,
+      );
+      expect(instance).toBeInstanceOf(ScopedClass);
+      expect(instance).toBe(
+        tokenWrapper.getInstanceByContextId(contextId, tokenWrapper.id)
+          .instance,
+      );
+      expect(
+        classWrapper.getInstanceByContextId(contextId, classWrapper.id)
+          .isResolved,
+      ).toBe(false);
     });
 
     describe('when a transient provider depends on a durable one', () => {

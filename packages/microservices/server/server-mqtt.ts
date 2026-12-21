@@ -1,5 +1,6 @@
 import {
   CONNECTION_FAILED_MESSAGE,
+  MQTT_DEFAULT_MAX_MESSAGE_SIZE,
   MQTT_DEFAULT_URL,
   MQTT_MAX_TOPIC_LENGTH,
   MQTT_SEPARATOR,
@@ -9,6 +10,7 @@ import {
 } from '../constants.js';
 import { MqttContext } from '../ctx-host/mqtt.context.js';
 import { Transport } from '../enums/index.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import { MaxMqttTopicLengthExceededException } from '../errors/max-mqtt-topic-length-exceeded.exception.js';
 import {
   MqttEvents,
@@ -28,9 +30,11 @@ import {
 import { MqttRecord } from '../record-builders/mqtt.record-builder.js';
 import { MqttRecordSerializer } from '../serializers/mqtt-record.serializer.js';
 import { Server } from './server.js';
-import { isUndefined } from '@nestjs/common/internal';
+import { isObject, isString, isUndefined } from '@nestjs/common/internal';
 
 const INFINITE_CONNECTION_ATTEMPTS = -1;
+// In bytes, for an MQTT 5 string or binary property
+const MQTT_MAX_PROPERTY_LENGTH = 65535;
 
 // To enable type safety for MQTT. This cant be uncommented by default
 // because it would require the user to install the mqtt package even if they dont use MQTT
@@ -45,7 +49,9 @@ type MqttClient = any;
 export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   public transportId: TransportId = Transport.MQTT;
   protected readonly url: string;
+  protected readonly maxMessageSize: number;
   protected mqttClient: MqttClient;
+  private closeCount = 0;
   protected connectionAttempts = 0;
   protected hasConnected = false;
   protected pendingEventListeners: Array<{
@@ -56,6 +62,13 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   constructor(private readonly options: Required<MqttOptions>['options']) {
     super();
     this.url = this.getOptionsProp(options, 'url', MQTT_DEFAULT_URL);
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? MQTT_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -64,13 +77,20 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   public async listen(
     callback: (err?: unknown, ...optionalParams: unknown[]) => void,
   ) {
+    const closeCount = this.closeCount;
     try {
       // Re-arm the attempts limit so that a restarted server gets a fresh
       // startup window.
       this.connectionAttempts = 0;
       this.hasConnected = false;
 
-      this.mqttClient = await this.createMqttClient();
+      const mqttClient = await this.createMqttClient();
+      if (this.closeCount !== closeCount) {
+        await mqttClient.endAsync().catch(() => {});
+        callback(new Error('Connection closed'));
+        return;
+      }
+      this.mqttClient = mqttClient;
       this.start(callback);
     } catch (err) {
       callback(err);
@@ -131,6 +151,7 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   }
 
   public async close() {
+    this.closeCount++;
     // Reset first, so that the status update of the client being closed is not
     // taken for the connection that gave up, and a listener registered right
     // after close() waits for the next listen() instead of attaching to it
@@ -145,8 +166,10 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     }
     // Awaited, so that a close() the caller awaits really has the connection
     // closed, as with the other transports: mqtt closes it on a later tick and
-    // the broker still delivers to it until then
-    await mqttClient?.endAsync();
+    // the broker still delivers to it until then. mqtt stops reconnecting,
+    // then waits for the broker to acknowledge the packets in flight (e.g. a
+    // QoS 1 reply). Without a connection that never happens.
+    await mqttClient?.endAsync(!mqttClient.connected);
   }
 
   private async stopReceivingMessages(mqttClient: MqttClient) {
@@ -205,6 +228,11 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     pub: MqttClient,
     originalPacket?: Record<string, any>,
   ): Promise<any> {
+    if (buffer.length > this.maxMessageSize) {
+      // Decoding it could exhaust the heap, which ends the process. The id is
+      // inside the message, so a request cannot be answered either.
+      throw new MaxPacketLengthExceededException(buffer.length);
+    }
     const rawPacket = this.parseMessage(buffer.toString());
     if (this.isOwnReply(channel, rawPacket)) {
       return;
@@ -265,24 +293,29 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
     context: MqttContext,
     id: string,
   ): any {
+    const replyTopic = this.getReplyPattern(context.getTopic());
     // Checked before the handler runs, as none of its replies could be sent
-    this.assertTopicLength(this.getReplyPattern(context.getTopic()));
+    this.assertTopicLength(replyTopic);
 
-    return (response: any) => {
+    return (response: any): Promise<void> => {
       Object.assign(response, { id });
 
       const options =
         response.response instanceof MqttRecord
           ? response.response.options
           : {};
+      this.assertPropertyLengths(options);
 
       const outgoingResponse: string | Buffer =
         this.serializer.serialize(response);
 
-      return client.publish(
-        this.getReplyPattern(context.getTopic()),
-        outgoingResponse,
-        options,
+      // Settles once mqtt.js has sent the reply (for QoS 1 and 2, once the
+      // broker has acknowledged it), so that the replies a handler streams
+      // are handed over one at a time rather than all held in memory at once
+      return new Promise((resolve, reject) =>
+        client.publish(replyTopic, outgoingResponse, options, (err: unknown) =>
+          err ? reject(err) : resolve(),
+        ),
       );
     };
   }
@@ -334,18 +367,15 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   public getHandlerByPattern(pattern: string): MessageHandler | null {
     // The topic is matched as the broker delivered it, which is what its ACLs
     // checked: decoded as JSON, '"admin/reset"' would reach the handler of
-    // "admin/reset". Only the topic of an object pattern is decoded, so that
-    // its keys are sorted as the handler's are.
-    const route = pattern.startsWith('{')
-      ? this.getRouteFromPattern(pattern)
-      : pattern;
-    if (this.messageHandlers.has(route)) {
-      return this.messageHandlers.get(route) || null;
+    // "admin/reset", and an object topic with a duplicate key the handler of
+    // its last value. The server subscribes to the topic of an object pattern
+    // as written by the client (keys sorted, no spaces), so that is the one
+    // spelling that reaches its handler.
+    if (this.messageHandlers.has(pattern)) {
+      return this.messageHandlers.get(pattern) || null;
     }
 
-    // Wildcard filters are matched against the topic itself: decoding moves
-    // its levels around ('/' inside a JSON string is a level separator), so
-    // the decoded topic can match a filter that the topic does not.
+    // Wildcard filters are matched against the topic itself as well
     for (const [key, value] of this.messageHandlers) {
       const keyWithoutSharedPrefix = this.removeHandlerKeySharedPrefix(key);
       if (this.matchMqttPattern(keyWithoutSharedPrefix, pattern)) {
@@ -375,6 +405,40 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
    * has written the start of the packet, so the broker would read the packets
    * sent after it as the rest of that packet.
    */
+  /**
+   * mqtt-packet writes the length of an MQTT 5 string or binary property in
+   * two bytes without checking it, so a longer one corrupts the packet (it
+   * throws after writing part of it), and mqtt.js resends a stored QoS 1 or
+   * 2 packet on every reconnect. The values of a reply record can come from
+   * the request, so such a reply fails instead of being published.
+   */
+  private assertPropertyLengths(options: Record<string, any> | undefined) {
+    const properties = options?.properties;
+    if (this.options?.protocolVersion !== 5 || !isObject(properties)) {
+      return;
+    }
+    const { contentType, responseTopic, correlationData, userProperties } =
+      properties as Record<string, any>;
+    const values: unknown[] = [contentType, responseTopic, correlationData];
+    if (isObject(userProperties)) {
+      for (const name of Object.getOwnPropertyNames(userProperties)) {
+        const value = (userProperties as Record<string, unknown>)[name];
+        values.push(name, ...(Array.isArray(value) ? value : [value]));
+      }
+    }
+    const isTooLong = (value: unknown) =>
+      (isString(value)
+        ? Buffer.byteLength(value)
+        : Buffer.isBuffer(value)
+          ? value.length
+          : 0) > MQTT_MAX_PROPERTY_LENGTH;
+    if (values.some(isTooLong)) {
+      throw new Error(
+        `A property of the reply is longer than ${MQTT_MAX_PROPERTY_LENGTH} bytes, which MQTT cannot encode`,
+      );
+    }
+  }
+
   protected assertTopicLength(topic: string) {
     const length = Buffer.byteLength(topic);
     if (length > MQTT_MAX_TOPIC_LENGTH) {

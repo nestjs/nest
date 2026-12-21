@@ -8,6 +8,8 @@ import {
 import { ContextIdFactory } from '../helpers/context-id-factory.js';
 import { NestContainer } from '../injector/container.js';
 import { Injector } from '../injector/injector.js';
+import { ModuleRef } from '../injector/module-ref.js';
+import { UnknownElementException } from '../errors/exceptions/unknown-element.exception.js';
 import { InstanceLoader } from '../injector/instance-loader.js';
 import { GraphInspector } from '../inspector/graph-inspector.js';
 import { NestApplicationContext } from '../nest-application-context.js';
@@ -60,6 +62,15 @@ describe('NestApplicationContext', () => {
   }
 
   describe('listenToShutdownSignals', () => {
+    // On Windows, process.kill() ends the process instead of calling its
+    // signal listeners, so the signal is emitted as a POSIX system delivers it.
+    function deliverSignalsToListeners() {
+      return vi.spyOn(process, 'kill').mockImplementation((_pid, signal) => {
+        setImmediate(() => process.emit(signal as any, signal as any));
+        return true;
+      });
+    }
+
     function removeListenersNotIn(
       signal: string,
       baseline: Set<ReturnType<typeof process.listeners>[number]>,
@@ -96,11 +107,13 @@ describe('NestApplicationContext', () => {
         process.on(signal, handler);
       });
 
+      const killStub = deliverSignalsToListeners();
       // add some third party handler
-      process.on(signal, signal => {
+      const thirdPartyHandler = (signal: NodeJS.Signals) => {
         // do some work
         process.kill(process.pid, signal);
-      });
+      };
+      process.on(signal, thirdPartyHandler);
 
       const hookStub = vi
         .spyOn(applicationContext as any, 'callShutdownHook')
@@ -113,6 +126,8 @@ describe('NestApplicationContext', () => {
         });
       process.kill(process.pid, signal);
       await waitProcessDown;
+      process.removeListener(signal, thirdPartyHandler);
+      killStub.mockRestore();
       hookStub.mockRestore();
       expect(processUp).toBe(false);
       expect(promisesResolved).toBe(true);
@@ -408,6 +423,7 @@ describe('NestApplicationContext', () => {
         // noop to prevent process from exiting
       };
       process.on(signal, ignoreProcessSignal);
+      const killStub = deliverSignalsToListeners();
 
       const deferredShutdown = async () => {
         await delay(1);
@@ -427,6 +443,7 @@ describe('NestApplicationContext', () => {
       expect(onModuleInitStub).toHaveBeenCalled();
       expect(onApplicationShutdownStub).toHaveBeenCalled();
 
+      killStub.mockRestore();
       vi.useRealTimers();
     });
 
@@ -672,6 +689,37 @@ describe('NestApplicationContext', () => {
     });
   });
 
+  describe('instrument', () => {
+    it("should decorate providers created by resolve() with the container's instrument", async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class RequestService {}
+
+      const decorated = new WeakSet<object>();
+      const nestContainer = new NestContainer(undefined, {
+        instrument: {
+          instanceDecorator: (instance: unknown) => {
+            decorated.add(instance as object);
+            return instance;
+          },
+        },
+      });
+      const { moduleRef } = (await nestContainer.addModule(class T {}, []))!;
+      nestContainer.addProvider(RequestService, moduleRef.token);
+      await new InstanceLoader(
+        nestContainer,
+        new Injector(),
+        new GraphInspector(nestContainer),
+      ).createInstancesOfDependencies(nestContainer.getModules());
+
+      const applicationContext = new NestApplicationContext(nestContainer);
+      applicationContext.selectContextModule();
+
+      const instance = await applicationContext.resolve(RequestService);
+      expect(instance).toBeInstanceOf(RequestService);
+      expect(decorated.has(instance)).toBe(true);
+    });
+  });
+
   describe('get', () => {
     describe('when scope = DEFAULT', () => {
       it('should get value with function injection key', async () => {
@@ -759,6 +807,45 @@ describe('NestApplicationContext', () => {
   });
 
   describe('resolve', () => {
+    it('should reject an unregistered token', async () => {
+      const applicationContext = await testHelper(A, Scope.REQUEST);
+
+      await expect(
+        applicationContext.resolve('MISSING'),
+      ).rejects.toBeInstanceOf(UnknownElementException);
+      await expect(
+        applicationContext.get(ModuleRef).resolve('MISSING'),
+      ).rejects.toBeInstanceOf(UnknownElementException);
+    });
+
+    describe.each([Scope.DEFAULT, Scope.REQUEST, Scope.TRANSIENT])(
+      'when a factory returns a falsy value with scope = %s',
+      scope => {
+        it.each([null, undefined, false, 0, '', NaN])(
+          'should resolve the registered value %s',
+          async value => {
+            const token = 'FACTORY_VALUE';
+            const factory = vi.fn(() => value);
+            const applicationContext = await testHelper(A, scope, [
+              { provide: token, useFactory: factory, scope },
+            ]);
+            const contextId = ContextIdFactory.create();
+
+            await expect(
+              applicationContext.resolve(token, contextId),
+            ).resolves.toBe(value);
+            await expect(
+              applicationContext.resolve(token, contextId),
+            ).resolves.toBe(value);
+            await expect(
+              applicationContext.get(ModuleRef).resolve(token, contextId),
+            ).resolves.toBe(value);
+            expect(factory).toHaveBeenCalledTimes(1);
+          },
+        );
+      },
+    );
+
     describe('when scope = DEFAULT', () => {
       it('should resolve value with function injection key', async () => {
         const key = A;

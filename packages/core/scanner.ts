@@ -63,6 +63,7 @@ import {
   type ExistingProvider,
   type FactoryProvider,
   type InjectionToken,
+  Logger,
   type NestInterceptor,
   type PipeTransform,
   Scope,
@@ -104,7 +105,15 @@ const MODULE_SCOPED_ENHANCER_TOKENS = new Set<string>([
 ]);
 
 export class DependenciesScanner {
+  private readonly logger = new Logger(DependenciesScanner.name, {
+    timestamp: true,
+  });
   private readonly applicationProvidersApplyMap: ApplicationProviderWrapper[] =
+    [];
+  // The scoped global enhancers of the eagerly scanned modules, which are the
+  // ones `applyApplicationProviders` goes on to apply. A lazily loaded module
+  // declares its own too, and those never reach the application config.
+  private scopedEnhancers: { wrapper: InstanceWrapper; moduleRef?: Module }[] =
     [];
 
   constructor(
@@ -123,7 +132,10 @@ export class DependenciesScanner {
       moduleDefinition: module,
       overrides: options?.overrides,
     });
-    await this.scanModulesForDependencies();
+    await this.scanModulesForDependencies(
+      this.container.getModules(),
+      options?.overrides,
+    );
     this.addScopedEnhancersMetadata();
 
     // Modules distance calculation should be done after all modules are scanned
@@ -264,12 +276,13 @@ export class DependenciesScanner {
 
   public async scanModulesForDependencies(
     modules: Map<string, Module> = this.container.getModules(),
+    overrides: ModuleOverride[] = [],
   ) {
     for (const [token, { metatype }] of modules) {
       await this.reflectImports(metatype, token, metatype.name);
       this.reflectProviders(metatype, token);
       this.reflectControllers(metatype, token);
-      this.reflectExports(metatype, token);
+      this.reflectExports(metatype, token, overrides);
     }
   }
 
@@ -348,7 +361,11 @@ export class DependenciesScanner {
     this.reflectParamInjectables(cls, token, ROUTE_ARGS_METADATA, hostToken);
   }
 
-  public reflectExports(module: Type<unknown>, token: string) {
+  public reflectExports(
+    module: Type<unknown>,
+    token: string,
+    overrides: ModuleOverride[] = [],
+  ) {
     const exports = [
       ...this.reflectMetadata(MODULE_METADATA.EXPORTS, module),
       ...this.container.getDynamicMetadataByToken(
@@ -360,7 +377,11 @@ export class DependenciesScanner {
       if (exportedProvider === undefined) {
         throw new UndefinedModuleEntryException(module, 'exports', index);
       }
-      this.insertExportedProviderOrModule(exportedProvider, token);
+      // An overridden module is imported as the module that replaced it
+      const moduleToExport =
+        this.getOverrideModuleByModule(exportedProvider, overrides)
+          ?.newModule ?? exportedProvider;
+      this.insertExportedProviderOrModule(moduleToExport, token);
     });
   }
 
@@ -627,6 +648,13 @@ export class DependenciesScanner {
   }
 
   public insertController(controller: Type<Controller>, token: string) {
+    if (getClassScope(controller) === Scope.TRANSIENT) {
+      // Nothing injects a controller, so a transient one is never constructed:
+      // its handlers would run on an unconstructed instance
+      this.logger.warn(
+        `The controller "${controller.name}" is declared with "Scope.TRANSIENT", which controllers do not support. Use "Scope.DEFAULT" or "Scope.REQUEST" instead.`,
+      );
+    }
     this.container.addController(controller, token);
   }
 
@@ -726,33 +754,53 @@ export class DependenciesScanner {
   }
 
   /**
-   * Add either request or transient globally scoped enhancers
-   * to all controllers metadata storage.
-   * Module-scoped (`MODULE_*`) enhancers are attached only to the
-   * controllers and entry providers of the module that declares them.
+   * Add the request or transient globally scoped enhancers to the controllers
+   * and entry providers of the given modules, or of every registered module
+   * when none are given, which is also when those enhancers are collected.
+   * Module-scoped (`MODULE_*`) enhancers are attached only to the controllers
+   * and entry providers of the module that declares them.
    */
-  public addScopedEnhancersMetadata() {
-    iterate(this.applicationProvidersApplyMap)
-      .filter(wrapper => this.isRequestOrTransient(wrapper.scope!))
-      .forEach(({ moduleKey, providerKey, type }) => {
-        const modulesContainer = this.container.getModules();
-        const { injectables } = modulesContainer.get(moduleKey)!;
-        const instanceWrapper = injectables.get(providerKey);
+  public addScopedEnhancersMetadata(modules?: Map<string, Module>) {
+    const modulesContainer = this.container.getModules();
+    if (!modules) {
+      this.scopedEnhancers = this.collectScopedEnhancers(modulesContainer);
+    }
 
-        const targetModules = MODULE_SCOPED_ENHANCER_TOKENS.has(type as string)
-          ? [modulesContainer.get(moduleKey)!]
-          : Array.from(modulesContainer.values());
-        iterate(targetModules)
-          .map(moduleRef =>
-            Array.from<InstanceWrapper>(moduleRef.controllers.values()).concat(
-              moduleRef.entryProviders,
-            ),
-          )
-          .flatten()
-          .forEach(controllerOrEntryProvider =>
-            controllerOrEntryProvider.addEnhancerMetadata(instanceWrapper!),
-          );
-      });
+    const modulesToWire = modules ?? modulesContainer;
+    iterate(modulesToWire.values()).forEach(moduleRef => {
+      const enhancers = this.scopedEnhancers.filter(
+        enhancer => !enhancer.moduleRef || enhancer.moduleRef === moduleRef,
+      );
+      if (!enhancers.length) {
+        return;
+      }
+      iterate(
+        Array.from<InstanceWrapper>(moduleRef.controllers.values()).concat(
+          moduleRef.entryProviders,
+        ),
+      ).forEach(controllerOrEntryProvider =>
+        enhancers.forEach(enhancer =>
+          controllerOrEntryProvider.addEnhancerMetadata(enhancer.wrapper),
+        ),
+      );
+    });
+  }
+
+  private collectScopedEnhancers(
+    modulesContainer: Map<string, Module>,
+  ): { wrapper: InstanceWrapper; moduleRef?: Module }[] {
+    return iterate(this.applicationProvidersApplyMap)
+      .filter(wrapper => this.isRequestOrTransient(wrapper.scope!))
+      .map(({ moduleKey, providerKey, type }) => {
+        const moduleRef = modulesContainer.get(moduleKey)!;
+        return {
+          wrapper: moduleRef.injectables.get(providerKey)!,
+          ...(MODULE_SCOPED_ENHANCER_TOKENS.has(type as string)
+            ? { moduleRef }
+            : {}),
+        };
+      })
+      .toArray();
   }
 
   public applyApplicationProviders() {

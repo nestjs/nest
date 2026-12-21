@@ -7,6 +7,8 @@ import {
 import { iterate } from 'iterare';
 import { type Token, parse, pathToRegexp } from 'path-to-regexp';
 import { uid } from 'uid';
+import { InvalidMiddlewareConfigurationException } from '../errors/exceptions/invalid-middleware-configuration.exception.js';
+import { describeEnhancer } from '../helpers/assert-enhancer.js';
 import { ExcludeRouteMetadata } from '../router/interfaces/exclude-route-metadata.interface.js';
 import { LegacyRouteConverter } from '../router/legacy-route-converter.js';
 import {
@@ -67,13 +69,13 @@ function compileExcludedPath(
   path: string,
   matchingOptions?: RouteMatchingOptions,
 ): Pick<ExcludeRouteMetadata, 'pathRegex' | 'paramLimit'> {
-  if (!matchingOptions) {
-    return { pathRegex: pathToRegexp(addLeadingSlash(path)).regexp };
-  }
   // Routes are registered without a trailing slash, so "users/login/" must
   // match the requests the router serves with the "users/login" route
   const routePath =
     addLeadingSlash(path.length > 1 ? path.replace(/\/+$/, '') : path) || '/';
+  if (!matchingOptions) {
+    return { pathRegex: pathToRegexp(routePath).regexp };
+  }
   // A case-insensitive router that still compares the text after a
   // parameter as written serves "/reports/7.PNG" with another route than
   // "reports/:id.png", so such a path only matches as it is written
@@ -189,6 +191,33 @@ export function stripEndSlashes(path: string): string {
 export const LINE_TERMINATOR = /[\n\r\u2028\u2029]|%0[ad]|%e2%80%a[89]/i;
 
 /**
+ * U+0130 in a request path, as it is or percent-encoded: the one character
+ * whose lower case ("i" followed by a combining dot) is longer than itself.
+ */
+const LENGTHENED_BY_LOWER_CASE = /\u0130|%c4%b0/i;
+
+/**
+ * Tells whether the router lower-cases the request path into a longer one.
+ * A case-insensitive find-my-way (Fastify) looks for the static parts of a
+ * route in the lower-cased path but takes the parameters from the path as
+ * written (see `caseSensitiveParamSuffix`), and walks both with a single
+ * index. After such a character the two are one position apart, so the
+ * router misses the "/thumbnail" that follows the parameter in
+ * "/files/%C4%B0/thumbnail" and serves that path with another route than
+ * "files/:id/thumbnail" (a wildcard, for instance).
+ */
+export function isLengthenedByRouter(
+  pathname: string,
+  { caseSensitive, caseSensitiveParamSuffix }: Partial<RouteMatchingOptions>,
+): boolean {
+  return (
+    caseSensitive === false &&
+    !!caseSensitiveParamSuffix &&
+    LENGTHENED_BY_LOWER_CASE.test(pathname)
+  );
+}
+
+/**
  * Characters with a meaning in a route path (parameters, wildcards, groups),
  * and the "$" that marks an exact-match path.
  */
@@ -229,7 +258,7 @@ export const filterMiddleware = <T extends Function | Type<any> = any>(
       : undefined;
   return iterate([])
     .concat(middleware)
-    .filter(isFunction)
+    .filter(isMiddlewareToApply)
     .map((item: T) =>
       mapToClass(
         item,
@@ -241,6 +270,26 @@ export const filterMiddleware = <T extends Function | Type<any> = any>(
       ),
     )
     .toArray();
+};
+
+/**
+ * Decides what happens to one entry given to `apply()`. A class or function
+ * is kept as the middleware to bind, and a falsy entry is skipped (as in
+ * `isDev && DevMiddleware`). Every other value, such as an instance of a
+ * middleware class or the `{ default: fn }` object an ES module gets when it
+ * imports a CommonJS module, throws: skipping it would serve the routes it
+ * was bound to without the middleware, without a word.
+ */
+const isMiddlewareToApply = (middleware: unknown): middleware is Function => {
+  if (!middleware) {
+    return false;
+  }
+  if (isFunction(middleware)) {
+    return true;
+  }
+  throw new InvalidMiddlewareConfigurationException(
+    `apply() got ${describeEnhancer(middleware)}, which is not a middleware class or function.`,
+  );
 };
 
 export const mapToClass = <T extends Function | Type<any>>(
@@ -373,7 +422,24 @@ export function isMiddlewareRouteExcluded(
   // ("reports/:id.pdf") with a RegExp whose "." matches none, and serves
   // "/reports/1%0A.pdf" with another route. No route path holds one, so the
   // middleware runs for such a path
-  if (LINE_TERMINATOR.test(pathname)) {
+  // A router may collapse an empty segment ("ignoreDuplicateSlashes" of
+  // Fastify) and serve "/files//download" with "files/download", which
+  // "files/*path/download" excludes, so the middleware runs for such a path,
+  // as for the exclusions of the cross-origin protection (the trailing
+  // slashes are checked below)
+  if (
+    LINE_TERMINATOR.test(pathname) ||
+    stripEndSlashes(pathname).includes('//')
+  ) {
+    return false;
+  }
+  // The router may serve a path that it lower-cases into a longer one with
+  // another route than the excluded one, so the middleware runs for such a
+  // path as well
+  if (
+    typeof matchingOptions !== 'boolean' &&
+    isLengthenedByRouter(pathname, matchingOptions)
+  ) {
     return false;
   }
 
@@ -410,14 +476,19 @@ export function isMiddlewareRouteExcluded(
     // matches it, which may be one that matches "/x/" itself ("x/{*path}",
     // "x/{:id}") rather than the "/x" route. When the application has such
     // a route, "/x/" is excluded only if an exclusion matches it without the
-    // optional trailing slash too, as it then covers that route
+    // optional trailing slash too, as it then covers that route. The routes
+    // are matched with the path as it is sent, while a router may decode it
+    // first (the node adapter serves "/x/%70/" with "x/p/{*path}"), so a
+    // path with a percent-encoded character may be served by any of them
     const isServedByAnotherRoute =
       !removesTrailingSlash &&
-      getServedRoutes?.().some(
-        route =>
-          isRequestForRoute(route, pathname) &&
-          !isRequestForRoute(route, pathWithoutSlash),
-      );
+      !!getServedRoutes &&
+      (pathname.includes('%') ||
+        getServedRoutes().some(
+          route =>
+            isRequestForRoute(route, pathname) &&
+            !isRequestForRoute(route, pathWithoutSlash),
+        ));
     if (!isServedByAnotherRoute) {
       return true;
     }

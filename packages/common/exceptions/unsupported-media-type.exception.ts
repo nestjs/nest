@@ -36,8 +36,7 @@ export class UnsupportedMediaTypeException extends HttpException {
   constructor(
     objectOrError?: any,
     descriptionOrOptions:
-      | string
-      | HttpExceptionOptions = 'Unsupported Media Type',
+      string | HttpExceptionOptions = 'Unsupported Media Type',
   ) {
     const { description = 'Unsupported Media Type', httpExceptionOptions } =
       HttpException.extractDescriptionAndOptionsFrom(descriptionOrOptions);

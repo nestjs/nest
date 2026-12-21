@@ -21,7 +21,9 @@ import { MultipartError } from './multipart.error.js';
  * options, with the same rule as platform-express's `mergeMulterOptions`:
  * `limits` is merged key-by-key when both sides define it as an object, and
  * the local value wins outright otherwise. A local option or limit set to
- * `null` or `undefined` keeps the global value, as if it were not set.
+ * `null` or `undefined` keeps the global value, as if it were not set, as
+ * does a local limit set to `NaN` that `isDefaultedLimit()` would give its
+ * default (e.g. `Number()` of a configuration value that is not set).
  */
 export function mergeMultipartOptions(
   options: MultipartModuleOptions = {},
@@ -32,7 +34,14 @@ export function mergeMultipartOptions(
     ...withoutNil(localOptions),
   };
   if (isPlainObject(options.limits) && isPlainObject(localOptions.limits)) {
-    merged.limits = { ...options.limits, ...withoutNil(localOptions.limits) };
+    merged.limits = {
+      ...options.limits,
+      ...Object.fromEntries(
+        Object.entries(localOptions.limits).filter(
+          ([key, value]) => !isDefaultedLimit(key, value),
+        ),
+      ),
+    };
   }
   // `dest` and `storage` both say where files go, and `resolveStorage()`
   // prefers `storage`, so a global storage engine would shadow a local `dest`.
@@ -40,6 +49,24 @@ export function mergeMultipartOptions(
     delete merged.storage;
   }
   return merged;
+}
+
+/**
+ * The limits that get their default when given as `NaN`, as platform-express
+ * and platform-node do for the first three (`jsonFieldsSize` only exists
+ * here). Any other limit given as `NaN` is rejected, as multer does.
+ */
+const LIMITS_DEFAULTED_WHEN_NAN = new Set([
+  'parts',
+  'fieldNestingDepth',
+  'fieldArrayIndexLimit',
+  'jsonFieldsSize',
+]);
+
+export function isDefaultedLimit(key: string, value: number | undefined) {
+  return (
+    value == null || (LIMITS_DEFAULTED_WHEN_NAN.has(key) && Number.isNaN(value))
+  );
 }
 
 function withoutNil<T extends object>(options: T): Partial<T> {

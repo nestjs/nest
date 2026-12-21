@@ -27,6 +27,7 @@ import {
   type PipesContextCreator,
   STATIC_CONTEXT,
 } from '@nestjs/core/internal';
+import { AsyncResource } from 'async_hooks';
 import { defer, isObservable, Observable, ReplaySubject, Subject } from 'rxjs';
 import { PARAM_ARGS_METADATA } from '../constants.js';
 import { RpcException } from '../exceptions/index.js';
@@ -224,13 +225,22 @@ export class RpcContextCreator {
         this.interceptorsConsumer.transformDeferred(executePipeline),
       );
 
-      let index = 0;
-      const next = (): Observable<unknown> => {
-        if (index >= preRequestHooks.length) return pipelineObs;
-        return preRequestHooks[index++](executionContext, next);
-      };
+      // Each hook gets a "next" bound to the hook behind it, so a hook that
+      // calls it again (e.g., to retry) runs the remaining hooks again. The
+      // transport subscribes to the result later, in another async context,
+      // so every result is tied to the context (e.g., an AsyncLocalStorage
+      // store) that is current when it is handed back, as "CallHandler#handle"
+      // does for interceptors.
+      const runHook = (index: number): Observable<unknown> =>
+        bindAsyncScope(
+          index >= preRequestHooks.length
+            ? pipelineObs
+            : preRequestHooks[index](executionContext, () =>
+                runHook(index + 1),
+              ),
+        );
 
-      return next();
+      return runHook(0);
     };
     return this.rpcProxy.create(
       targetCallback,
@@ -482,4 +492,20 @@ export class RpcContextCreator {
       );
     }
   }
+}
+
+/**
+ * Subscribes to the source within the async context (with every
+ * AsyncLocalStorage store) that is current when this function is called. Kept
+ * local, rather than imported from "@nestjs/core", so an older core still
+ * works. A source that is not an Observable is handed back untouched.
+ */
+function bindAsyncScope<T>(source: Observable<T>): Observable<T> {
+  if (!isObservable(source)) {
+    return source;
+  }
+  const resource = new AsyncResource('pre-request-hook-scope');
+  return new Observable<T>(subscriber =>
+    resource.runInAsyncScope(() => source.subscribe(subscriber)),
+  );
 }

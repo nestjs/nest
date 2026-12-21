@@ -9,10 +9,12 @@ import {
   Put,
   RequestMethod,
   Version,
+  VERSION_NEUTRAL,
   VersioningType,
 } from '../../../common/index.js';
 import { MiddlewareConfigProxy } from '../../../common/interfaces/index.js';
 import { ApplicationConfig } from '../../application-config.js';
+import { InvalidMiddlewareConfigurationException } from '../../errors/exceptions/invalid-middleware-configuration.exception.js';
 import { NestContainer } from '../../injector/container.js';
 import { MiddlewareBuilder } from '../../middleware/builder.js';
 import { RouteInfoPathExtractor } from '../../middleware/route-info-path-extractor.js';
@@ -79,6 +81,28 @@ describe('MiddlewareBuilder', () => {
                 },
               ],
             },
+          ]);
+        });
+
+        it('should throw when a middleware is neither a class nor a function', () => {
+          class AuthMiddleware {
+            use(req: unknown, res: unknown, next: () => void) {}
+          }
+          const invalidMiddleware: any[] = [
+            new AuthMiddleware(),
+            { default: (req: unknown, res: unknown, next: () => void) => {} },
+            [[AuthMiddleware]],
+          ];
+          for (const middleware of invalidMiddleware) {
+            expect(() => builder.apply(middleware).forRoutes(Test)).toThrow(
+              InvalidMiddlewareConfigurationException,
+            );
+          }
+          expect(builder.build()).toEqual([]);
+
+          builder.apply(AuthMiddleware, undefined!, [null!]).forRoutes(route);
+          expect(builder.build()).toEqual([
+            { middleware: [AuthMiddleware], forRoutes: [route] },
           ]);
         });
 
@@ -254,6 +278,52 @@ describe('MiddlewareBuilder', () => {
           ]);
         });
 
+        it.each(['{/:lang}', '{/:lang}{/:page}', '{/*path}'])(
+          'should not remove the root route next to "%s"',
+          path => {
+            // An empty match of the route plus a trailing slash is all that
+            // makes it reach "/", and the root route is served at "//" as well
+            const routes = [
+              { path: '/', method: RequestMethod.GET },
+              { path, method: RequestMethod.GET },
+            ];
+            configProxy.forRoutes(...routes);
+
+            expect(builder.build()[0].forRoutes).toEqual(routes);
+          },
+        );
+
+        it('should not remove the root route of a controller next to a controller at an optional parameter', () => {
+          @Controller()
+          class RootController {
+            @Get()
+            findAll() {}
+          }
+
+          @Controller('{/:lang}')
+          class LocalizedController {
+            @Get()
+            findPage() {}
+          }
+          configProxy.forRoutes(RootController, LocalizedController);
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/', method: RequestMethod.GET },
+            { path: '{/:lang}/', method: RequestMethod.GET },
+          ]);
+        });
+
+        it('should remove the root route covered by a route that matches it without a trailing slash', () => {
+          configProxy.forRoutes(
+            { path: '/', method: RequestMethod.GET },
+            { path: '/{:lang}', method: RequestMethod.GET },
+          );
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/{:lang}', method: RequestMethod.GET },
+          ]);
+        });
+
         it('should not remove a route of another version than the parameterized one', () => {
           const routes = [
             { path: '/accounts/:id', method: RequestMethod.GET, version: '1' },
@@ -378,6 +448,70 @@ describe('MiddlewareBuilder', () => {
             },
           ]);
         });
+
+        it.each(['*', '{*path}'])(
+          'should remove a route covered by a wildcard route "%s" of the same method',
+          wildcard => {
+            @Controller('media')
+            class MediaController {
+              @Get('favicon.ico')
+              favicon() {}
+
+              @Get(wildcard)
+              everything() {}
+            }
+            configProxy.forRoutes(MediaController);
+
+            expect(builder.build()[0].forRoutes).toEqual([
+              { path: `/media/${wildcard}`, method: RequestMethod.GET },
+            ]);
+          },
+        );
+
+        it('should remove a route of a specific method covered by an all-methods wildcard route', () => {
+          configProxy.forRoutes(
+            { path: 'media/*', method: RequestMethod.ALL },
+            { path: 'media/favicon.ico', method: RequestMethod.GET },
+          );
+
+          expect(builder.build()[0].forRoutes).toEqual([
+            { path: '/media/*', method: RequestMethod.ALL },
+          ]);
+        });
+
+        it('should not remove a route covered by a wildcard route of another method', () => {
+          // The wildcard route only serves POST requests, so it does not run
+          // the middleware for "media/favicon.ico"
+          const routes = [
+            { path: '/media/*', method: RequestMethod.POST },
+            { path: '/media/favicon.ico', method: RequestMethod.GET },
+          ];
+          configProxy.forRoutes(...routes);
+
+          expect(builder.build()[0].forRoutes).toEqual(routes);
+        });
+
+        it.each(['*', '{*path}'])(
+          'should not remove the root route of a controller next to a wildcard "%s" of its own',
+          wildcard => {
+            // The root route is mounted on "/media/" and served at "/media",
+            // which the wildcard route only matches with the trailing slash
+            @Controller('media')
+            class MediaController {
+              @Get()
+              findAll() {}
+
+              @Get(wildcard)
+              everything() {}
+            }
+            configProxy.forRoutes(MediaController);
+
+            expect(builder.build()[0].forRoutes).toEqual([
+              { path: '/media/', method: RequestMethod.GET },
+              { path: `/media/${wildcard}`, method: RequestMethod.GET },
+            ]);
+          },
+        );
       });
     });
   });
@@ -412,6 +546,54 @@ describe('MiddlewareBuilder', () => {
         { path: '/api/health/{*path}', method: -1 },
         { path: '/health/ready', method: -1 },
         { path: '/health', method: -1 },
+      ]);
+    });
+
+    it('should add the global prefix to a route that only starts with a wildcard', () => {
+      const appConfig = new ApplicationConfig();
+      appConfig.setGlobalPrefix('api');
+      builder = new MiddlewareBuilder(
+        new RoutesMapper(new NestContainer(), appConfig),
+        new NoopHttpAdapter({}),
+        new RouteInfoPathExtractor(appConfig),
+      );
+      const proxy: any = builder.apply().exclude('*tenant/status', '{*path}');
+
+      // Left without the prefix, "*tenant" would swallow it and the exclusion
+      // would match "/api/status" as well
+      expect(proxy.getExcludedRoutes()).toEqual([
+        { path: '/api/*tenant/status', method: -1 },
+        { path: '/{*path}', method: -1 },
+      ]);
+    });
+
+    it('should also exclude the route of the default version for a route without a version', () => {
+      const appConfig = new ApplicationConfig();
+      appConfig.enableVersioning({
+        type: VersioningType.URI,
+        defaultVersion: '1',
+      });
+      builder = new MiddlewareBuilder(
+        new RoutesMapper(new NestContainer(), appConfig),
+        new NoopHttpAdapter({}),
+        new RouteInfoPathExtractor(appConfig),
+      );
+      const proxy: any = builder.apply().exclude(
+        'cats',
+        { path: 'dogs', method: RequestMethod.GET },
+        {
+          path: 'birds',
+          method: RequestMethod.GET,
+          version: VERSION_NEUTRAL,
+        },
+      );
+
+      expect(proxy.getExcludedRoutes()).toEqual([
+        { path: '/cats', method: -1 },
+        { path: '/v1/cats', method: -1 },
+        { path: '/dogs', method: RequestMethod.GET },
+        { path: '/v1/dogs', method: RequestMethod.GET },
+        { path: '/birds', method: RequestMethod.GET, version: VERSION_NEUTRAL },
       ]);
     });
 

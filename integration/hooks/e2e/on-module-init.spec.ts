@@ -18,6 +18,26 @@ describe('OnModuleInit', () => {
     await app.close();
   });
 
+  it('should call onModuleInit once when a factory provider returns another provider', async () => {
+    const module = await Test.createTestingModule({
+      providers: [
+        TestInjectable,
+        {
+          provide: 'ALIAS',
+          useFactory: (instance: TestInjectable) => instance,
+          inject: [TestInjectable],
+        },
+      ],
+    }).compile();
+
+    const app = module.createNestApplication();
+    await app.init();
+    const instance = module.get(TestInjectable);
+    expect(module.get('ALIAS')).toBe(instance);
+    expect(instance.onModuleInit).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
   it('should not throw an error when onModuleInit is null', async () => {
     const module = await Test.createTestingModule({
       providers: [{ provide: 'TEST', useValue: { onModuleInit: null } }],

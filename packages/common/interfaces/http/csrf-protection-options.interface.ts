@@ -46,6 +46,14 @@ export interface CsrfProtectionOptions<TRequest = any> {
    * case-sensitive, without an optional trailing slash, and never for
    * non-canonical request paths (`//`, dot segments, `;`, encoded `/` or
    * `.`), which a router could resolve to a route that is not excluded.
+   *
+   * Paths are matched against the request URL as received (`originalUrl`),
+   * not as rewritten before routing (`req.url` set by a middleware, or
+   * Fastify's `rewriteUrl`). With custom versioning, the version extractor
+   * is called for a route excluded with a version by this check, which runs
+   * before body parsing and Nest middleware, and again by the router: it
+   * must give the same answer both times, so it should only read the
+   * headers or the URL.
    */
   exclude?: (string | RouteInfo)[] | ((request: TRequest) => boolean);
 }

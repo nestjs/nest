@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import type { HttpServer } from '@nestjs/common';
 import { pathToRegexp } from 'path-to-regexp';
 import { ApplicationConfig } from '../application-config.js';
@@ -11,6 +12,7 @@ import {
   VERSIONED_ROUTE_MAPPED_MESSAGE,
 } from '../helpers/messages.js';
 import { RouterMethodFactory } from '../helpers/router-method-factory.js';
+import { withoutStackTrace } from '../helpers/without-stack-trace.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
 import { NestContainer } from '../injector/container.js';
 import { Injector } from '../injector/injector.js';
@@ -378,6 +380,13 @@ export class RouterExplorer {
           throw e;
         }
       }
+      if (!(host instanceof RegExp)) {
+        // Matching against any other value (e.g., an unset environment
+        // variable) would accept every host
+        throw new TypeError(
+          `Unsupported host "${String(host)}": a controller host must be a string or a regular expression.`,
+        );
+      }
       return { regexp: host, keys: [] };
     });
 
@@ -429,7 +438,9 @@ export class RouterExplorer {
         }
         const method = httpAdapterRef.getRequestMethod(req);
         const url = httpAdapterRef.getRequestUrl(req);
-        throw new NotFoundException(`Cannot ${method} ${url}`);
+        throw withoutStackTrace(
+          () => new NotFoundException(`Cannot ${method} ${url}`),
+        );
       }
       return next();
     };
@@ -473,7 +484,11 @@ export class RouterExplorer {
       contextId,
       inquirerId,
     );
-    return this.routerProxy.createProxy(executionContext, exceptionFilter);
+    // The exception filters run in the scope as well, so they see a store
+    // a guard entered
+    return runInRequestScope(
+      this.routerProxy.createProxy(executionContext, exceptionFilter),
+    );
   }
 
   public createRequestScopedHandler(
@@ -521,6 +536,7 @@ export class RouterExplorer {
         );
         const host = new ExecutionContextHost([req, res, next]);
         exceptionFilter.next(err, host);
+        return res;
       }
     };
   }
@@ -558,4 +574,23 @@ export class RouterExplorer {
       );
     }
   }
+}
+
+/**
+ * Runs the route (guards, interceptors, pipes, the handler and the exception
+ * filters) in an async
+ * scope of its own. Node.js emits the requests of a keep-alive connection in
+ * one async resource, and with the async_hooks-based AsyncLocalStorage (the
+ * default before Node.js 24) a store that a guard enters with `enterWith()`
+ * before its first await would otherwise stay current for the next request on
+ * that connection. Stores entered before the route (e.g. by a middleware) are
+ * still seen in it.
+ */
+function runInRequestScope<T extends (...args: any[]) => any>(fn: T): T {
+  return ((...args: Parameters<T>) =>
+    new AsyncResource('nest-route').runInAsyncScope(
+      fn,
+      undefined,
+      ...args,
+    )) as T;
 }

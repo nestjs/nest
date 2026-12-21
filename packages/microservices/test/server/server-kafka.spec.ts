@@ -171,6 +171,82 @@ describe('ServerKafka', () => {
       await server.listen(callback);
       expect(callback).toHaveBeenCalled();
     });
+    it('should skip startup when closed while creating the client', async () => {
+      let resolveClient!: (value: any) => void;
+      vi.spyOn(server, 'createClient').mockImplementation(
+        () =>
+          new Promise(resolve => {
+            resolveClient = resolve;
+          }),
+      );
+      const startSpy = vi.spyOn(server, 'start');
+
+      const listenPromise = server.listen(callback);
+      await server.close();
+      resolveClient(client);
+      await listenPromise;
+
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(consumerStub).not.toHaveBeenCalled();
+      expect(producerStub).not.toHaveBeenCalled();
+      expect(untypedServer.client).toBeNull();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(
+        new Error('Connection closed'),
+      );
+    });
+    it.each(['consumer.connect', 'producer.connect', 'consumer.run'] as const)(
+      'should disconnect and stop startup when closed during %s',
+      async step => {
+        const disconnect = vi.fn().mockResolvedValue(undefined);
+        let finishStep!: () => void;
+        const pending = () =>
+          new Promise<void>(resolve => {
+            finishStep = resolve;
+          });
+        let connects = 0;
+        connect.mockImplementation(() => {
+          connects++;
+          return (step === 'consumer.connect' && connects === 1) ||
+            (step === 'producer.connect' && connects === 2)
+            ? pending()
+            : Promise.resolve();
+        });
+        if (step === 'consumer.run') {
+          run.mockImplementation(pending);
+        }
+        consumerStub.mockImplementation(() => ({
+          connect,
+          subscribe,
+          run,
+          on,
+          disconnect,
+          events: {},
+        }));
+        producerStub.mockImplementation(() => ({
+          connect,
+          send,
+          on,
+          disconnect,
+          events: {},
+        }));
+        server.addHandler('topic', vi.fn() as any);
+
+        const listening = server.listen(callback);
+        await vi.waitFor(() => expect(finishStep).toBeDefined());
+        await server.close();
+        finishStep();
+        await listening;
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(
+          new Error('Connection closed'),
+        );
+        expect(connect).toHaveBeenCalledTimes(
+          step === 'consumer.connect' ? 1 : 2,
+        );
+        // Once by "close()", then once more after the step finished
+        expect(disconnect).toHaveBeenCalledTimes(4);
+      },
+    );
     describe('when "start" throws an exception', () => {
       it('should call callback with a thrown error as an argument', async () => {
         const error = new Error('random error');
@@ -536,11 +612,57 @@ describe('ServerKafka', () => {
         await expect(server.getMessageHandler()(null!)).rejects.toBe(error);
       });
 
-      it('should reject with what is not an error as it is', async () => {
-        const error = { status: 'error', message: 'Internal server error' };
+      // kafkajs reads "retriable" and "name" from the rejection and turns it
+      // into a string, which throws for some of these
+      it.each([
+        [
+          'what the built-in exception filter throws',
+          { status: 'error', message: 'Internal server error' },
+          'Internal server error',
+        ],
+        [
+          'an object without a prototype',
+          Object.assign(Object.create(null), { tenant: 'a' }),
+          "[Object: null prototype] { tenant: 'a' }",
+        ],
+        [
+          'an object with a "toString" that is not a function',
+          { toString: 1, retriable: false },
+          '{ toString: 1, retriable: false }',
+        ],
+        ['undefined', undefined, 'undefined'],
+      ])(
+        'should reject with an error when "handleMessage" rejects with %s',
+        async (_, error, message) => {
+          vi.spyOn(server, 'handleMessage').mockRejectedValue(error);
+
+          const rejection = await server
+            .getMessageHandler()(null!)
+            .catch(err => err);
+
+          expect(rejection).toBeInstanceOf(Error);
+          expect(rejection.message).toBe(message);
+          expect(rejection.cause).toBe(error);
+          expect(String(rejection)).toBe(`Error: ${message}`);
+        },
+      );
+
+      it('should reject with an error kafkajs retries in place of one marked as not retriable', async () => {
+        const error = Object.assign(new Error('rebalancing'), {
+          retriable: false,
+          type: 'REBALANCE_IN_PROGRESS',
+        });
         vi.spyOn(server, 'handleMessage').mockRejectedValue(error);
 
-        await expect(server.getMessageHandler()(null!)).rejects.toBe(error);
+        const rejection = await server
+          .getMessageHandler()(null!)
+          .catch(err => err);
+
+        expect(rejection).not.toBe(error);
+        expect(rejection.retriable).toBeUndefined();
+        expect(rejection.type).toBe('REBALANCE_IN_PROGRESS');
+        expect(rejection.message).toBe('rebalancing');
+        expect(rejection.cause).toBe(error);
       });
 
       // kafkajs does not retry these, and leaves the consumer stopped
@@ -613,12 +735,13 @@ describe('ServerKafka', () => {
       };
       publisher(data);
 
-      expect(sendMessageStub).toHaveBeenCalledWith(
+      // The context holds the decoded request, which a pending reply must
+      // not keep in memory
+      expect(sendMessageStub).toHaveBeenCalledExactlyOnceWith(
         data,
         replyTopic,
         replyPartition,
         correlationId,
-        context,
       );
     });
   });
@@ -907,6 +1030,8 @@ describe('ServerKafka', () => {
         ['a schema payload', '\0test.topic.reply'],
         ['too long', 'a'.repeat(250)],
         ['made of illegal characters', 'test topic/reply'],
+        ['a single dot', '.'],
+        ['two dots', '..'],
       ])(
         'should log an error and not run the handler if it is %s',
         async (_, replyTopicHeader) => {
@@ -1401,6 +1526,82 @@ describe('ServerKafka', () => {
       await flushPublishes();
 
       expect(producerSend).not.toHaveBeenCalled();
+      expect(endHook).toHaveBeenCalledOnce();
+    });
+
+    describe('when a retriable exception fails the stream after its first value', () => {
+      const replyErrors = () =>
+        producerSend.mock.calls.map(([{ messages }]) =>
+          messages[0].headers[KafkaHeaders.NEST_ERR]
+            ? JSON.parse(messages[0].headers[KafkaHeaders.NEST_ERR].toString())
+            : undefined,
+        );
+
+      it('should answer what it holds as the default filter does', async () => {
+        bindHandler(
+          async () =>
+            concat(
+              of('first'),
+              throwError(
+                () => new KafkaRetriableException({ code: 'UNAVAILABLE' }),
+              ),
+            ),
+          { isEventHandler: false },
+        );
+
+        await server.handleMessage(payload);
+        await flushPublishes();
+
+        expect(replyErrors()).toEqual([undefined, { code: 'UNAVAILABLE' }]);
+      });
+
+      it('should answer with an unknown error when it holds an error', async () => {
+        const loggerErrorSpy = vi
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => {});
+        const heldError = Object.assign(new Error('unavailable'), {
+          host: 'db.internal',
+        });
+        bindHandler(
+          async () =>
+            concat(
+              of('first'),
+              throwError(() => new KafkaRetriableException(heldError)),
+            ),
+          { isEventHandler: false },
+        );
+
+        await server.handleMessage(payload);
+        await flushPublishes();
+
+        expect(replyErrors()).toEqual([
+          undefined,
+          { status: 'error', message: 'Internal server error' },
+        ]);
+        expect(loggerErrorSpy).toHaveBeenCalledWith(heldError);
+      });
+    });
+
+    it('should answer with an unknown error when the exception filter fails', async () => {
+      const loggerErrorSpy = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => {});
+      const filterError = Object.assign(new Error('filter failed'), {
+        path: '/srv/data/orders',
+      });
+      const endHook = bindHandler(() => Promise.reject(filterError), {
+        isEventHandler: false,
+      });
+
+      await server.handleMessage(payload);
+      await flushPublishes();
+
+      expect(producerSend).toHaveBeenCalledOnce();
+      const [{ messages }] = producerSend.mock.calls[0];
+      expect(
+        JSON.parse(messages[0].headers[KafkaHeaders.NEST_ERR].toString()),
+      ).toEqual({ status: 'error', message: 'Internal server error' });
+      expect(loggerErrorSpy).toHaveBeenCalledWith(filterError);
       expect(endHook).toHaveBeenCalledOnce();
     });
 

@@ -121,6 +121,53 @@ describe('mapStreamingBody', () => {
     expect(onStop).toHaveBeenCalledTimes(1);
   });
 
+  it('should not leave the error of a Readable stopped unread unhandled', async () => {
+    let fail!: (err: Error) => void;
+    const body = new Readable({
+      objectMode: true,
+      construct(callback) {
+        fail = callback;
+      },
+      read() {},
+    });
+    const mapped = mapStreamingBody(body, project);
+    await new Promise(resolve => process.nextTick(resolve));
+
+    await mapped.return();
+    fail(new Error('failed to open'));
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(body.destroyed).toBe(true);
+    expect(body.errored).toBeInstanceOf(Error);
+  });
+
+  it('should release a Node.js stream wrapped in a ReadableStream that it stops unread', async () => {
+    // As `fs.createReadStream()` does for a file that does not exist
+    const error = new Error('ENOENT');
+    const stream = new Readable({
+      objectMode: true,
+      construct: callback => setImmediate(callback, error),
+      read() {},
+    });
+    const mapped = mapStreamingBody(ReadableStream.from(stream), project);
+
+    // The router, which stops it, ignores a failure to stop it
+    await mapped.return().catch(() => undefined);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(stream.errored).toBe(error);
+  });
+
+  it('should still fail a read of a Readable that fails', async () => {
+    const body = new Readable({ objectMode: true, read() {} });
+    const mapped = mapStreamingBody(body, project);
+
+    const read = mapped.next();
+    body.destroy(new Error('failed'));
+
+    await expect(read).rejects.toThrow('failed');
+  });
+
   it('should stop an async generator that has not started', async () => {
     let started = false;
     const mapped = mapStreamingBody(

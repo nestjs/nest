@@ -5,6 +5,7 @@ import {
   Global,
   Injectable,
   Module,
+  Type,
 } from '@nestjs/common';
 import { LazyModuleLoader } from '@nestjs/core';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -298,6 +299,107 @@ describe('Modules overriding', () => {
       expect(() =>
         testingModule.get<OverwrittenProvider>(OverwrittenProvider),
       ).toThrow();
+    });
+  });
+
+  describe('Re-exported module', () => {
+    @Injectable()
+    class OverwrittenProvider {
+      value() {
+        return 'overwritten';
+      }
+    }
+
+    @Module({
+      providers: [OverwrittenProvider],
+      exports: [OverwrittenProvider],
+    })
+    class OverwrittenModule {}
+
+    @Injectable()
+    class OverrideProvider {
+      value() {
+        return 'override';
+      }
+    }
+
+    @Module({
+      providers: [{ provide: OverwrittenProvider, useClass: OverrideProvider }],
+      exports: [OverwrittenProvider],
+    })
+    class OverrideModule {}
+
+    @Injectable()
+    class ConsumerProvider {
+      constructor(public readonly provider: OverwrittenProvider) {}
+    }
+
+    const createTestingModule = (reExportingModule: Type) => {
+      @Module({
+        imports: [reExportingModule],
+        providers: [ConsumerProvider],
+      })
+      class ConsumerModule {}
+
+      return Test.createTestingModule({
+        imports: [ConsumerModule],
+      })
+        .overrideModule(OverwrittenModule)
+        .useModule(OverrideModule)
+        .compile();
+    };
+
+    it('should override a module that another module re-exports', async () => {
+      @Module({
+        imports: [OverwrittenModule],
+        exports: [OverwrittenModule],
+      })
+      class ReExportingModule {}
+
+      const testingModule = await createTestingModule(ReExportingModule);
+
+      expect(
+        testingModule.get(ConsumerProvider, { strict: false }).provider.value(),
+      ).toBe('override');
+    });
+
+    it('should override a module that another module re-exports through a forward reference', async () => {
+      @Module({
+        imports: [forwardRef(() => OverwrittenModule)],
+        exports: [forwardRef(() => OverwrittenModule)],
+      })
+      class ReExportingModule {}
+
+      const testingModule = await createTestingModule(ReExportingModule);
+
+      expect(
+        testingModule.get(ConsumerProvider, { strict: false }).provider.value(),
+      ).toBe('override');
+    });
+
+    it('should override a module that a lazy loaded module re-exports', async () => {
+      @Module({
+        imports: [OverwrittenModule],
+        exports: [OverwrittenModule],
+      })
+      class ReExportingModule {}
+
+      @Module({
+        imports: [ReExportingModule],
+        providers: [ConsumerProvider],
+      })
+      class LazyConsumerModule {}
+
+      const testingModule = await Test.createTestingModule({})
+        .overrideModule(OverwrittenModule)
+        .useModule(OverrideModule)
+        .compile();
+
+      const moduleRef = await testingModule
+        .get(LazyModuleLoader)
+        .load(() => LazyConsumerModule);
+
+      expect(moduleRef.get(ConsumerProvider).provider.value()).toBe('override');
     });
   });
 });

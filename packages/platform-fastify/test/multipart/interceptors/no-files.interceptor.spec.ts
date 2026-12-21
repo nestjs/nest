@@ -84,6 +84,38 @@ describe('NoFilesInterceptor', () => {
       );
     });
 
+    it('should limit their total size to 1 MiB when jsonFieldsSize is NaN', async () => {
+      for (const limits of [
+        { jsonFieldsSize: NaN },
+        () => ({ jsonFieldsSize: NaN }),
+      ]) {
+        expect(
+          Object.keys(
+            await parse(
+              [
+                jsonField('a', text(512 * 1024)),
+                jsonField('b', text(512 * 1024)),
+              ],
+              { limits },
+            ),
+          ),
+        ).toEqual(['a', 'b']);
+        await expect(
+          parse(
+            [
+              jsonField('a', text(512 * 1024)),
+              jsonField('b', text(512 * 1024 + 1)),
+            ],
+            { limits },
+          ),
+        ).rejects.toEqual(
+          new BadRequestException('JSON field values too large - b', {
+            cause: new MultipartError('LIMIT_JSON_FIELDS_SIZE', 'b'),
+          }),
+        );
+      }
+    });
+
     it('should apply the jsonFieldsSize limit that is set', async () => {
       const limits = { jsonFieldsSize: 14 };
       expect(
@@ -117,14 +149,14 @@ describe('NoFilesInterceptor', () => {
       ).toEqual({ a: 'x'.repeat(100) });
     });
 
-    it('should reject a value nested too deep to be measured', async () => {
-      let value: any = {};
-      for (let i = 0; i < 100_000; i++) {
-        value = { a: value };
-      }
-      await expect(parse([jsonField('deep', value)])).rejects.toEqual(
-        new BadRequestException('JSON field values too large - deep', {
-          cause: new MultipartError('LIMIT_JSON_FIELDS_SIZE', 'deep'),
+    it('should reject a value that cannot be serialized to be measured', async () => {
+      // A value nested deeper than JSON.stringify can recurse cannot be
+      // measured before Node.js 26, which serializes values of any depth. A
+      // BigInt cannot be serialized on any version.
+      const value = { a: 10n };
+      await expect(parse([jsonField('big', value)])).rejects.toEqual(
+        new BadRequestException('JSON field values too large - big', {
+          cause: new MultipartError('LIMIT_JSON_FIELDS_SIZE', 'big'),
         }),
       );
     });
@@ -294,12 +326,12 @@ describe('NoFilesInterceptor', () => {
     return { a: value };
   };
 
-  it('should limit nesting to 32 levels by default', async () => {
+  it('should limit nesting to 5 levels by default', async () => {
     const target = new (NoFilesInterceptor())();
-    expect(await intercept(target, 'a' + '[b]'.repeat(32))).toEqual(
-      nest(32, 'x'),
+    expect(await intercept(target, 'a' + '[b]'.repeat(5))).toEqual(
+      nest(5, 'x'),
     );
-    const name = 'a' + '[b]'.repeat(33);
+    const name = 'a' + '[b]'.repeat(6);
     await expect(intercept(target, name)).rejects.toEqual(
       new BadRequestException(`Field name nesting too deep - ${name}`, {
         cause: new MultipartError('LIMIT_FIELD_NESTING', name),
@@ -324,6 +356,27 @@ describe('NoFilesInterceptor', () => {
         cause: new MultipartError('LIMIT_FIELD_ARRAY_INDEX', 'a[1001]'),
       }),
     );
+  });
+
+  it('should apply the default field name limits when they are NaN', async () => {
+    const deep = 'a' + '[b]'.repeat(33);
+    for (const limits of [
+      { fieldNestingDepth: NaN, fieldArrayIndexLimit: NaN },
+      () => ({ fieldNestingDepth: NaN, fieldArrayIndexLimit: NaN }),
+    ]) {
+      const target = new (NoFilesInterceptor({ limits }))();
+      expect((await intercept(target, 'a[1000]')).a).toEqual(['x']);
+      await expect(intercept(target, 'a[1001]')).rejects.toEqual(
+        new BadRequestException('Field name array index too large - a[1001]', {
+          cause: new MultipartError('LIMIT_FIELD_ARRAY_INDEX', 'a[1001]'),
+        }),
+      );
+      await expect(intercept(target, deep)).rejects.toEqual(
+        new BadRequestException(`Field name nesting too deep - ${deep}`, {
+          cause: new MultipartError('LIMIT_FIELD_NESTING', deep),
+        }),
+      );
+    }
   });
 
   it('should lift the default field name limits when set to Infinity', async () => {
@@ -382,7 +435,7 @@ describe('NoFilesInterceptor', () => {
       { fieldNestingDepth: -1 },
       { fieldNestingDepth: 1.5 },
       { fieldArrayIndexLimit: -1 },
-      { fieldArrayIndexLimit: NaN },
+      { fieldArrayIndexLimit: -Infinity },
     ]) {
       expect(() => new (NoFilesInterceptor({ limits }))()).toThrow(TypeError);
     }

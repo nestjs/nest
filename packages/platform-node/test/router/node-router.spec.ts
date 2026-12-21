@@ -675,6 +675,20 @@ describe('NodeRouter', () => {
 
         expect(seen).toBe('/v/nest%4012 /files?x=1');
       });
+
+      it('should keep a backslash and control characters encoded in the mount path', () => {
+        const seen: string[] = [];
+        router.use('/:shop', (req: NodeRequest, _res: unknown, next: Next) => {
+          seen.push(req.baseUrl);
+          next();
+        });
+
+        dispatch('GET', '/%5Cexample.com/cart');
+        dispatch('GET', '/%09%5c%7F/cart');
+        dispatch('GET', '/caf%C3%A9/cart');
+
+        expect(seen).toEqual(['/%5Cexample.com', '/%09%5C%7F', '/café']);
+      });
     });
 
     it('should only run for requests whose whole path matches', () => {
@@ -735,6 +749,26 @@ describe('NodeRouter', () => {
       dispatch('GET', '/files/2026%2F10');
 
       expect(names).toEqual(['report', '2026/10']);
+    });
+
+    it('should get the wildcard of a path ending with "/" as the route it guards does', () => {
+      const seen: unknown[] = [];
+      router.useExact(
+        'GET',
+        '/documents/*path',
+        (req: any, _res: unknown, next: Next) => {
+          seen.push(req.params.path);
+          next();
+        },
+      );
+      router.get('/documents/*path', (req: any) => seen.push(req.params.path));
+
+      dispatch('GET', '/documents/finance/salaries.csv/');
+
+      expect(seen).toEqual([
+        ['finance', 'salaries.csv', ''],
+        ['finance', 'salaries.csv', ''],
+      ]);
     });
 
     it('should not let a route with an empty parameter skip its middleware', () => {

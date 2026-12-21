@@ -22,6 +22,7 @@ import {
 import {
   diskStorage,
   FileInterceptor,
+  FilesInterceptor,
   FileStreamInterceptor,
   MultipartModule,
   NoFilesInterceptor,
@@ -31,7 +32,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'fs';
 import { Agent } from 'http';
 import type { AddressInfo } from 'net';
 import { connect } from 'net';
-import { throwError, timeout } from 'rxjs';
+import { catchError, throwError, timeout } from 'rxjs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import request from 'supertest';
@@ -50,6 +51,58 @@ class TimeoutInterceptor implements NestInterceptor {
     );
   }
 }
+
+/** Records errors raised while parsing or handling `/stalled-stream`. */
+const stalledStreamErrors: string[] = [];
+
+class RecordErrorInterceptor implements NestInterceptor {
+  intercept(_context: ExecutionContext, next: CallHandler) {
+    return next.handle().pipe(
+      catchError(err => {
+        stalledStreamErrors.push(err.message);
+        return throwError(() => err);
+      }),
+    );
+  }
+}
+
+/**
+ * Whether the request had been detached from the parser when the storage
+ * engine of `/held-files` called back, and the files it removed.
+ */
+const heldFiles = { detachedWhileStoring: [] as boolean[], removed: 0 };
+
+/**
+ * Holds on to each file until the request is detached from the parser (an
+ * `unpipe()` from all destinations, which the plugin itself never does), or
+ * for two seconds at most, as a slow disk would.
+ */
+const heldStorage = {
+  _handleFile(req: any, file: any, cb: (err: any, info?: any) => void) {
+    let detached = false;
+    const { raw } = req;
+    const unpipe = raw.unpipe;
+    raw.unpipe = function (...args: unknown[]) {
+      detached ||= args.length === 0;
+      return unpipe.apply(this, args);
+    };
+    file.stream.resume();
+    const deadline = Date.now() + 2000;
+    const check = () => {
+      if (!detached && Date.now() < deadline) {
+        return void setTimeout(check, 10);
+      }
+      raw.unpipe = unpipe;
+      heldFiles.detachedWhileStoring.push(detached);
+      cb(null, { size: 1 });
+    };
+    file.stream.once('end', check);
+  },
+  _removeFile(_req: any, _file: any, cb: (err: any) => void) {
+    heldFiles.removed++;
+    cb(null);
+  },
+};
 
 /** How the handler of `/slow-stream` finished reading its upload. */
 const slowStreamOutcomes: string[] = [];
@@ -92,10 +145,23 @@ class FastifyUploadController {
     return { size: file.size };
   }
 
+  // As with `parts: Number(process.env.MAX_PARTS)` for a variable not set.
+  @Post('nan-limits')
+  @UseInterceptors(FileInterceptor('doc', { limits: { parts: NaN } }))
+  nanLimits(@UploadedFile() file: any) {
+    return { size: file.size };
+  }
+
   @Post('fields')
   @UseInterceptors(NoFilesInterceptor())
   fields(@Body() body: any) {
     return { body };
+  }
+
+  @Post('held-files')
+  @UseInterceptors(FilesInterceptor('docs', 5, { storage: heldStorage }))
+  heldFiles() {
+    return {};
   }
 
   @Post('ignore-stream')
@@ -126,6 +192,12 @@ class FastifyUploadController {
   )
   echo(@UploadedFile() file: any) {
     return new StreamableFile(file.stream, { type: file.mimetype });
+  }
+
+  @Post('stalled-stream')
+  @UseInterceptors(RecordErrorInterceptor, FileStreamInterceptor('upload'))
+  stalledStream() {
+    return {};
   }
 }
 
@@ -217,6 +289,26 @@ describe('File upload (Fastify)', () => {
       rmSync(join(uploadDir, 'custom-a.txt'));
     });
 
+    it('should reject a NUL file name with 400 before diskStorage uses it', async () => {
+      const boundary = '----nestboundary';
+      const res = await http()
+        .post('/custom-disk')
+        .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+        .send(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="doc"; filename*=utf-8''a.%00txt\r\n` +
+            'Content-Type: text/plain\r\n\r\nabc\r\n' +
+            `--${boundary}--\r\n`,
+        );
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid file name',
+      });
+      expect(readdirSync(uploadDir)).toEqual([]);
+    });
+
     it('should apply the plugin limits when the route sets none', async () => {
       await http()
         .post('/plugin-limits')
@@ -233,6 +325,25 @@ describe('File upload (Fastify)', () => {
         .post('/undefined-limits')
         .attach('doc', Buffer.from('123456789'), txt('big.txt'))
         .expect(413);
+    });
+
+    it('should apply the plugin limits in place of a NaN parts limit', async () => {
+      await http()
+        .post('/nan-limits')
+        .attach('doc', Buffer.from('12345678'), txt('ok.txt'))
+        .expect(201, { size: 8 });
+      await http()
+        .post('/nan-limits')
+        .attach('doc', Buffer.from('123456789'), txt('big.txt'))
+        .expect(413);
+      // 1,000 fields and the file: one part over the plugin's default
+      const req = http().post('/nan-limits');
+      for (let i = 0; i < 1000; i++) {
+        req.field(`f${i}`, 'x');
+      }
+      const res = await req.attach('doc', Buffer.from('1'), txt('a.txt'));
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('Too many parts');
     });
 
     it('should reject field names that would pollute a prototype', async () => {
@@ -258,6 +369,24 @@ describe('File upload (Fastify)', () => {
         .field('b', big, json as any);
       expect(res.status).toBe(400);
       expect(res.body.message).toBe('JSON field values too large - b');
+    });
+
+    it('should count the JSON fields parsed while a file is being stored', async () => {
+      heldFiles.detachedWhileStoring.length = 0;
+      heldFiles.removed = 0;
+      const json = { contentType: 'application/json' };
+      const big = JSON.stringify({ s: 'x'.repeat(600 * 1024) });
+      const res = await http()
+        .post('/held-files')
+        .attach('docs', Buffer.from('x'), 'a.txt')
+        .field('a', big, json as any)
+        .field('b', big, json as any)
+        // The fields are looked at once per 64 KiB of the body that follows
+        .field('c', 'x'.repeat(128 * 1024));
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('JSON field values too large - b');
+      expect(heldFiles.detachedWhileStoring).toEqual([true]);
+      expect(heldFiles.removed).toBe(1);
     });
 
     it('should fail the stream of a handler still reading it when a timeout answers', async () => {
@@ -317,6 +446,33 @@ describe('File upload (Fastify)', () => {
         socket.destroy();
       }
       await vi.waitFor(() => expect(stored()).toEqual([]));
+    });
+
+    it('should fail a streamed upload when the client leaves a form the parser never finishes', async () => {
+      stalledStreamErrors.length = 0;
+      const { port } = app.getHttpServer().address() as AddressInfo;
+      const socket = connect(port, '127.0.0.1');
+      await once(socket, 'connect');
+      const boundary = '----nestboundary';
+      // Part headers with no empty line after them: @fastify/busboy stalls
+      // waiting for the header block to end.
+      const body =
+        `--${boundary}\r\n` +
+        'Content-Disposition: form-data; name="x"\r\n' +
+        `--${boundary}--\r\n`;
+      socket.write(
+        'POST /stalled-stream HTTP/1.1\r\nHost: 127.0.0.1\r\n' +
+          `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
+          `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
+          body,
+      );
+      await new Promise(resolve => setTimeout(resolve, 50));
+      socket.destroy();
+      await vi.waitFor(() =>
+        expect(stalledStreamErrors).toEqual([
+          'Multipart: Unexpected end of form',
+        ]),
+      );
     });
 
     const upload = (i: number) => ({

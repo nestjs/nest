@@ -108,6 +108,23 @@ describe('DependenciesScanner', () => {
     stub.mockRestore();
   });
 
+  it('should warn of a controller declared with transient scope', () => {
+    @Controller({ scope: Scope.TRANSIENT })
+    class TransientController {}
+
+    const warn = vi
+      .spyOn((scanner as any).logger, 'warn')
+      .mockImplementation(() => {});
+    vi.spyOn(untypedScanner.container, 'addController').mockImplementation(
+      () => {},
+    );
+    scanner.insertController(TransientController, 'token');
+    scanner.insertController(TestComponent as any, 'token');
+
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0][0]).toContain('TransientController');
+  });
+
   it('should "insertController" call twice (2 components) container method "addController"', async () => {
     const addControllerSpy = vi.spyOn(container, 'addController');
     await scanner.scan(TestModule);
@@ -1098,6 +1115,79 @@ describe('DependenciesScanner', () => {
       expect(addEnhancerMetadataOwnProviderSpy).toHaveBeenCalledWith(instance);
       expect(addEnhancerMetadataOtherControllerSpy).not.toHaveBeenCalled();
       expect(addEnhancerMetadataOtherProviderSpy).not.toHaveBeenCalled();
+    });
+
+    it('should only add enhancers metadata to the given modules', () => {
+      untypedScanner.applicationProvidersApplyMap = [provider];
+
+      const instance = new InstanceWrapper({ name: 'test' });
+      const eagerController = new InstanceWrapper();
+      const lazyController = new InstanceWrapper();
+
+      const fakeModuleRef = (controller: InstanceWrapper) => ({
+        injectables: { get: () => instance },
+        controllers: new Map([['test', controller]]),
+        entryProviders: [],
+      });
+      const eagerModuleRef = fakeModuleRef(eagerController);
+
+      vi.spyOn(container, 'getModules').mockImplementation(
+        () =>
+          ({
+            get: () => eagerModuleRef,
+            values() {
+              return [eagerModuleRef];
+            },
+          }) as any,
+      );
+
+      scanner.addScopedEnhancersMetadata();
+
+      const eagerSpy = vi.spyOn(eagerController, 'addEnhancerMetadata');
+      const lazySpy = vi.spyOn(lazyController, 'addEnhancerMetadata');
+
+      scanner.addScopedEnhancersMetadata(
+        new Map([['lazyModule', fakeModuleRef(lazyController) as any]]),
+      );
+
+      expect(lazySpy).toHaveBeenCalledWith(instance);
+      expect(eagerSpy).not.toHaveBeenCalled();
+    });
+
+    it('should only add the enhancers collected on the first pass', () => {
+      untypedScanner.applicationProvidersApplyMap = [];
+
+      const instance = new InstanceWrapper({ name: 'test' });
+      const lazyController = new InstanceWrapper();
+
+      const fakeModuleRef = (controller: InstanceWrapper) => ({
+        injectables: { get: () => instance },
+        controllers: new Map([['test', controller]]),
+        entryProviders: [],
+      });
+      const eagerModuleRef = fakeModuleRef(new InstanceWrapper());
+
+      vi.spyOn(container, 'getModules').mockImplementation(
+        () =>
+          ({
+            get: () => eagerModuleRef,
+            values() {
+              return [eagerModuleRef];
+            },
+          }) as any,
+      );
+
+      scanner.addScopedEnhancersMetadata();
+
+      // as a lazily loaded module declaring its own scoped global enhancer does
+      untypedScanner.applicationProvidersApplyMap = [provider];
+      const lazySpy = vi.spyOn(lazyController, 'addEnhancerMetadata');
+
+      scanner.addScopedEnhancersMetadata(
+        new Map([['lazyModule', fakeModuleRef(lazyController) as any]]),
+      );
+
+      expect(lazySpy).not.toHaveBeenCalled();
     });
   });
 

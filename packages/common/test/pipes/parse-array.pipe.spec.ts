@@ -273,6 +273,27 @@ describe('ParseArrayPipe', () => {
           ).rejects.toThrow(`[${index}] item must be a boolean value`);
         }
       });
+      it('should reject an array or an object in the array when items is String', async () => {
+        target = new ParseArrayPipe({ items: String });
+
+        for (const [value, index] of [
+          [[['a', 'b']], 0],
+          [[['a', ['b', ['c']]]], 0],
+          [['a', {}], 1],
+          [['a', { b: 'c' }], 1],
+        ] as const) {
+          await expect(
+            target.transform(value, {} as ArgumentMetadata),
+          ).rejects.toThrow(`[${index}] item must be a string`);
+        }
+      });
+      it('should still convert other items to strings when items is String', async () => {
+        target = new ParseArrayPipe({ items: String });
+
+        expect(
+          await target.transform(['a', 1, true, null], {} as ArgumentMetadata),
+        ).toEqual(['a', '1', 'true', 'null']);
+      });
       it('should not parse a JSON string nested in the array when items is a class', async () => {
         class ArrItemWithProp {
           @IsNumber()
@@ -486,6 +507,102 @@ describe('ParseArrayPipe', () => {
           ).rejects.toBe(error);
         });
 
+        it('should rethrow a value that is not an Error thrown by a transformation', async () => {
+          const thrown = { code: 'ECONNREFUSED', address: '10.0.0.5' };
+          class ArrItemWithTransform {
+            @Transform(({ value }) => {
+              if (value === 'unknown') {
+                throw thrown;
+              }
+              return value;
+            })
+            @IsString()
+            name: string;
+          }
+          const exceptionFactory = vi.fn(
+            (errors: any) => new BadRequestException(errors),
+          );
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithTransform,
+            stopAtFirstError: false,
+            exceptionFactory,
+          });
+
+          await expect(
+            pipe.transform(
+              [{ name: 1 }, { name: 'unknown' }] as any[],
+              {} as ArgumentMetadata,
+            ),
+          ).rejects.toBe(thrown);
+          expect(exceptionFactory).toHaveBeenCalledTimes(1);
+        });
+
+        it('should rethrow a string rejected by an async constraint', async () => {
+          @ValidatorConstraint({ name: 'isKnownName', async: true })
+          class IsKnownName implements ValidatorConstraintInterface {
+            async validate(value: string) {
+              if (value === 'unknown') {
+                throw 'lookup failed';
+              }
+              return true;
+            }
+          }
+          class ArrItemWithConstraint {
+            @Validate(IsKnownName)
+            name: string;
+          }
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithConstraint,
+            stopAtFirstError: false,
+          });
+
+          await expect(
+            pipe.transform(
+              [{ name: 'known' }, { name: 'unknown' }] as any[],
+              {} as ArgumentMetadata,
+            ),
+          ).rejects.toBe('lookup failed');
+        });
+
+        it('should reject an invalid item whose exception has no messages', async () => {
+          class Role {
+            @IsString()
+            name: string;
+          }
+          class ArrItemWithNested {
+            @ValidateNested()
+            @Type(() => Role)
+            role: Role;
+          }
+          // Reads only the constraints of the top-level properties, so an
+          // item whose only error is nested gets an empty list
+          const exceptionFactory = vi.fn(
+            (errors: any[]) =>
+              new BadRequestException(
+                errors.flatMap(error =>
+                  typeof error === 'string'
+                    ? [error]
+                    : Object.values(error.constraints ?? {}),
+                ),
+              ),
+          );
+          const pipe = new ParseArrayPipe({
+            items: ArrItemWithNested,
+            stopAtFirstError: false,
+            exceptionFactory,
+          });
+
+          const error = await pipe
+            .transform(
+              [{ role: { name: 'user' } }, { role: { name: 1 } }] as any[],
+              {} as ArgumentMetadata,
+            )
+            .catch(err => err);
+
+          expect(error).toBeInstanceOf(BadRequestException);
+          expect(exceptionFactory).toHaveBeenLastCalledWith([]);
+        });
+
         it('should rethrow the rejection of an async constraint', async () => {
           const error = new Error('lookup failed');
           @ValidatorConstraint({ name: 'isKnown', async: true })
@@ -543,6 +660,113 @@ describe('ParseArrayPipe', () => {
               {} as ArgumentMetadata,
             ),
           ).rejects.toBe(error);
+        });
+
+        describe('and a custom exception factory returns an Error that is not an HttpException', () => {
+          // As an RpcException or a WsException: the message of a string,
+          // or else the name of the class, and the error it was given.
+          class ItemException extends Error {
+            constructor(private readonly error: string | object) {
+              super(typeof error === 'string' ? error : 'Item Exception');
+            }
+            getError() {
+              return this.error;
+            }
+          }
+          class ArrItemWithProp {
+            @IsNumber()
+            number: number;
+          }
+
+          it('should hand the message of every invalid item to the factory', async () => {
+            const exceptionFactory = vi.fn((error: any) => new Error(error));
+            const pipe = new ParseArrayPipe({
+              items: Number,
+              stopAtFirstError: false,
+              exceptionFactory,
+            });
+
+            const error = await pipe
+              .transform('a,1,b', {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(Error);
+            expect(exceptionFactory).toHaveBeenLastCalledWith([
+              '[0] item must be a number',
+              '[2] item must be a number',
+            ]);
+          });
+
+          it('should hand the errors that an exception holds to the factory', async () => {
+            const exceptionFactory = vi.fn(
+              (error: any) => new ItemException(error),
+            );
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              exceptionFactory,
+            });
+
+            const error = await pipe
+              .transform(
+                [{ number: 'a' }, { number: 1 }, { number: 'b' }] as any[],
+                {} as ArgumentMetadata,
+              )
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(ItemException);
+            expect(error.getError()).toEqual([
+              expect.stringMatching(/^\[0\] .*property number has failed/s),
+              expect.stringMatching(/^\[2\] .*property number has failed/s),
+            ]);
+          });
+
+          it('should collect the exceptions of an async exception factory', async () => {
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              exceptionFactory: async (error: any) => new ItemException(error),
+            });
+
+            const error = await pipe
+              .transform(
+                [{ number: 'a' }, { number: 'b' }] as any[],
+                {} as ArgumentMetadata,
+              )
+              .catch(err => err);
+
+            expect(error).toBeInstanceOf(ItemException);
+            expect(error.getError()).toEqual([
+              expect.stringMatching(/^\[0\] .*property number has failed/s),
+              expect.stringMatching(/^\[1\] .*property number has failed/s),
+            ]);
+          });
+
+          it('should still rethrow an error thrown by a transformation', async () => {
+            const error = new Error('lookup failed');
+            class ArrItemWithTransform {
+              @Transform(({ value }) => {
+                if (value === 'unknown') {
+                  throw error;
+                }
+                return value;
+              })
+              @IsString()
+              name: string;
+            }
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithTransform,
+              stopAtFirstError: false,
+              exceptionFactory: (errors: any) => new ItemException(errors),
+            });
+
+            await expect(
+              pipe.transform(
+                [{ name: 1 }, { name: 'unknown' }] as any[],
+                {} as ArgumentMetadata,
+              ),
+            ).rejects.toBe(error);
+          });
         });
 
         it('should collect the errors without copying them for each item', async () => {
@@ -705,6 +929,41 @@ describe('ParseArrayPipe', () => {
           expect(exceptionFactory).toHaveBeenLastCalledWith(
             expect.arrayContaining(['[9] item must be a number']),
           );
+        });
+
+        it('should limit the validation errors that a custom factory hands back', async () => {
+          class Line {
+            @IsString()
+            sku: string;
+          }
+          class Order {
+            @ValidateNested({ each: true })
+            @Type(() => Line)
+            lines: Line[];
+          }
+          const exceptionFactory = vi.fn(
+            (errors: any) => new BadRequestException(errors),
+          );
+          const pipe = new ParseArrayPipe({
+            items: Order,
+            stopAtFirstError: false,
+            maxErrorMessagesLength: 200,
+            exceptionFactory,
+          });
+
+          const error = await pipe
+            .transform(
+              new Array(10).fill({ lines: new Array(5).fill({}) }),
+              {} as ArgumentMetadata,
+            )
+            .catch(err => err);
+
+          const messages: string[] = exceptionFactory.mock.lastCall![0];
+          expect(messages.at(-1)).toBe(
+            'Further validation errors were omitted',
+          );
+          expect(messages.length).toBeLessThan(10);
+          expect(error.getResponse().message).toBe(messages);
         });
 
         it('should collect every error when "maxErrorMessagesLength" is Infinity', async () => {

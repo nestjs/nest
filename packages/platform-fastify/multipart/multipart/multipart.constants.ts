@@ -19,6 +19,7 @@ export const multerExceptions = {
   // A multer 2.4 code that platform-express's table lacks. Raised here for
   // field names that would pollute a prototype, which multer accepts.
   INVALID_FIELD_NAME: 'Invalid field name',
+  INVALID_FILE_NAME: 'Invalid file name',
   // Not a multer code: multer never parses the text fields it receives.
   // Raised when the fields `@fastify/multipart` parsed as JSON go over
   // `limits.jsonFieldsSize`.
@@ -31,13 +32,15 @@ export type MultipartErrorCode = keyof typeof multerExceptions;
  * Defaults of the field name limits that multer leaves at `Infinity`, which
  * let a single small request build an arbitrarily deep `req.body`
  * (`fieldNestingDepth`) or arrays of arbitrary length (`fieldArrayIndexLimit`).
- * `32` is the nesting depth `body-parser` allows in the urlencoded bodies the
- * ExpressAdapter parses; `1000` is the number of parameters it parses, and
- * the number of parts `@fastify/multipart` accepts. Kept identical to
- * platform-express's `DEFAULT_FIELD_NAME_LIMITS`.
+ * `5` is the nesting depth `qs` allows by default: each level a field name
+ * adds makes another object or array for that field, so a deeper default
+ * lets a small form build a far larger `req.body`. `1000` is the number of
+ * parameters `body-parser` parses in the urlencoded bodies the
+ * ExpressAdapter parses, and the number of parts `@fastify/multipart`
+ * accepts. Kept identical to platform-express's `DEFAULT_FIELD_NAME_LIMITS`.
  */
 export const DEFAULT_FIELD_NAME_LIMITS = {
-  fieldNestingDepth: 32,
+  fieldNestingDepth: 5,
   fieldArrayIndexLimit: 1000,
 } as const;
 

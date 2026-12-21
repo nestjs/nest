@@ -111,6 +111,11 @@ class FilesController {
     return RETURN_VALUE;
   }
 
+  @Get(':id/thumbnail')
+  thumbnail() {
+    return RETURN_VALUE;
+  }
+
   @Get('*')
   findAll() {
     return RETURN_VALUE;
@@ -172,6 +177,7 @@ class RouteMatchingModule {
       .exclude(
         'users/login',
         'files/public',
+        'files/:id/thumbnail',
         'reports',
         'docs/:page',
         'thumbnails/:id.png',
@@ -363,6 +369,12 @@ describe('Exclude middleware (fastify) - route matching', () => {
         .get('/files/public/')
         .expect(200, MIDDLEWARE_VALUE);
     });
+
+    it(`should exclude "/files/%C4%B0/thumbnail", which the router serves with "/files/:id/thumbnail"`, () => {
+      return request(app.getHttpServer())
+        .get('/files/%C4%B0/thumbnail')
+        .expect(200, RETURN_VALUE);
+    });
   });
 
   describe('when the router is case-insensitive', () => {
@@ -389,6 +401,23 @@ describe('Exclude middleware (fastify) - route matching', () => {
         .get('/thumbnails/7.PNG')
         .expect(200, MIDDLEWARE_VALUE);
     });
+
+    it(`should exclude "/files/7/thumbnail" endpoint`, () => {
+      return request(app.getHttpServer())
+        .get('/files/7/thumbnail')
+        .expect(200, RETURN_VALUE);
+    });
+
+    // U+0130 is two characters in lower case ("i" and U+0307), so the router
+    // does not find the "/" that follows it
+    it.each(['%C4%B0', '%c4%b0', 'a%C4%B0'])(
+      `should not exclude "/files/%s/thumbnail", which the router serves with "/files/*"`,
+      id => {
+        return request(app.getHttpServer())
+          .get(`/files/${id}/thumbnail`)
+          .expect(200, MIDDLEWARE_VALUE);
+      },
+    );
   });
 
   describe('when the router matches longer parameters', () => {

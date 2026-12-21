@@ -36,6 +36,21 @@ export class NatsContext extends BaseRpcContext<NatsContextArgs> {
    */
   getMetadata(): PacketMetadata | undefined {
     const headers = this.args[1] as MsgHdrs | undefined;
+    // The headers iterate over their names and values, which reads each of
+    // them once. `values()` looks up its name among all of them and spreads
+    // the values into a call, which throws for a header repeated many times.
+    if (isFunction((headers as any)?.[Symbol.iterator])) {
+      const entries: [string, unknown][] = [];
+      for (const [key, values] of headers as unknown as Iterable<
+        [string, unknown]
+      >) {
+        entries.push([
+          key,
+          Array.isArray(values) && values.length === 1 ? values[0] : undefined,
+        ]);
+      }
+      return toPacketMetadata(entries);
+    }
     if (!isFunction(headers?.keys) || !isFunction(headers?.values)) {
       return undefined;
     }

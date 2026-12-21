@@ -63,6 +63,24 @@ interface KafkaConnectionAttempt {
 }
 
 /**
+ * Kafka encodes a topic name with a two-byte signed length. kafkajs adds a
+ * topic to the producer's metadata before it encodes the request, and keeps
+ * one it cannot encode there, so every later send of the producer fails.
+ */
+const KAFKA_MAX_ENCODABLE_TOPIC_LENGTH = 32767;
+
+function assertEncodableTopic(topic: unknown) {
+  if (
+    typeof topic !== 'string' ||
+    Buffer.byteLength(topic) > KAFKA_MAX_ENCODABLE_TOPIC_LENGTH
+  ) {
+    throw new Error(
+      `The Kafka topic must be a string of at most ${KAFKA_MAX_ENCODABLE_TOPIC_LENGTH} bytes`,
+    );
+  }
+}
+
+/**
  * @publicApi
  */
 export class ClientKafka
@@ -82,6 +100,10 @@ export class ClientKafka
   protected connectionAttempt: KafkaConnectionAttempt | null = null;
   protected responsePatterns: string[] = [];
   protected consumerAssignments: { [key: string]: number } = {};
+  protected readonly pendingRequestPartitions = new Map<
+    string,
+    { replyTopic: string; replyPartition: number }
+  >();
   protected brokers: string[] | BrokersFunction;
   protected clientId: string;
   protected groupId: string;
@@ -175,6 +197,7 @@ export class ClientKafka
   }
 
   public handleClose() {
+    this.pendingRequestPartitions.clear();
     if (this.routingMap.size > 0) {
       const err = new Error('Connection closed');
       const callbacks = [...this.routingMap.values()];
@@ -457,24 +480,50 @@ export class ClientKafka
   }
 
   protected registerConsumerEventListeners() {
-    if (!this._consumer) {
+    const consumer = this._consumer;
+    if (!consumer) {
       return;
     }
-    this._consumer.on(this._consumer.events.CONNECT, () =>
-      this._status$.next(KafkaStatus.CONNECTED),
-    );
-    this._consumer.on(this._consumer.events.DISCONNECT, () =>
-      this._status$.next(KafkaStatus.DISCONNECTED),
-    );
-    this._consumer.on(this._consumer.events.REBALANCING, () =>
-      this._status$.next(KafkaStatus.REBALANCING),
-    );
-    this._consumer.on(this._consumer.events.STOP, () =>
-      this._status$.next(KafkaStatus.STOPPED),
-    );
-    this._consumer.on(this._consumer.events.CRASH, () =>
-      this._status$.next(KafkaStatus.CRASHED),
-    );
+    consumer.on(consumer.events.CONNECT, () => {
+      if (consumer !== this._consumer) {
+        return;
+      }
+      this._status$.next(KafkaStatus.CONNECTED);
+    });
+    consumer.on(consumer.events.DISCONNECT, () => {
+      if (consumer !== this._consumer) {
+        return;
+      }
+      this._status$.next(KafkaStatus.DISCONNECTED);
+    });
+    consumer.on(consumer.events.REBALANCING, () => {
+      if (consumer !== this._consumer) {
+        return;
+      }
+      this._status$.next(KafkaStatus.REBALANCING);
+    });
+    consumer.on(consumer.events.STOP, () => {
+      if (consumer !== this._consumer) {
+        return;
+      }
+      this._status$.next(KafkaStatus.STOPPED);
+      // A stopped consumer reads no more replies. kafkajs also stops (and
+      // leaves the group) before it reports a crash, restarting or not, so
+      // this covers a crash as well.
+      this.handleClose();
+    });
+    consumer.on(consumer.events.CRASH, (event: any) => {
+      if (consumer !== this._consumer) {
+        return;
+      }
+      this._status$.next(KafkaStatus.CRASHED);
+      if (event?.payload?.restart === false) {
+        // Nothing reads the reply topics any longer, so a request sent now
+        // would never be answered: it fails instead, until the client is
+        // closed and connected again, which assigns them anew
+        this.consumerAssignments = {};
+      }
+    });
   }
 
   protected registerProducerEventListeners() {
@@ -496,6 +545,7 @@ export class ClientKafka
       return;
     }
     const pattern = this.normalizePattern(packets.pattern);
+    assertEncodableTopic(pattern);
     const outgoingEvents = await Promise.all(
       packets.data.messages.map(message => {
         return this.serializer.serialize(message as any, { pattern });
@@ -518,6 +568,7 @@ export class ClientKafka
 
   protected async dispatchEvent(packet: OutgoingEvent): Promise<any> {
     const pattern = this.normalizePattern(packet.pattern);
+    assertEncodableTopic(pattern);
     const outgoingEvent = this.withoutReplyHeaders(
       this.mergeMetadata(
         await this.serializer.serialize(packet.data, { pattern }),
@@ -550,7 +601,10 @@ export class ClientKafka
     const packet = this.assignPacketId(partialPacket);
     this.routingMap.set(packet.id, callback);
 
-    const cleanup = () => this.routingMap.delete(packet.id);
+    const cleanup = () => {
+      this.pendingRequestPartitions.delete(packet.id);
+      this.routingMap.delete(packet.id);
+    };
     const errorCallback = (err: unknown) => {
       cleanup();
       callback({ err });
@@ -558,11 +612,20 @@ export class ClientKafka
 
     try {
       const pattern = this.normalizePattern(partialPacket.pattern);
+      assertEncodableTopic(pattern);
       const replyTopic = this.getResponsePatternName(pattern);
       const replyPartition = this.getReplyTopicPartition(replyTopic);
+      this.pendingRequestPartitions.set(packet.id, {
+        replyTopic,
+        replyPartition: Number(replyPartition),
+      });
 
       Promise.resolve(this.serializer.serialize(packet.data, { pattern }))
         .then((serializedRequest: KafkaRequest) => {
+          // Torn down or failed (e.g., by a rebalance) while serializing
+          if (!this.routingMap.has(packet.id)) {
+            return;
+          }
           // Ahead of the reply headers, which no metadata entry may replace
           const serializedPacket = this.mergeMetadata(
             serializedRequest,
@@ -581,7 +644,11 @@ export class ClientKafka
 
           return this.producer.send(message);
         })
-        .catch(err => errorCallback(err));
+        .catch(err => {
+          if (this.routingMap.has(packet.id)) {
+            errorCallback(err);
+          }
+        });
 
       return cleanup;
     } catch (err) {
@@ -641,6 +708,26 @@ export class ClientKafka
     }
 
     this.consumerAssignments = consumerAssignments;
+
+    if (this.pendingRequestPartitions.size > 0) {
+      const err = new Error('Connection closed');
+      for (const [id, { replyTopic, replyPartition }] of this
+        .pendingRequestPartitions) {
+        const assignedPartitions = data.payload.memberAssignment[replyTopic];
+        if (!assignedPartitions?.includes(replyPartition)) {
+          this.pendingRequestPartitions.delete(id);
+          const callback = this.routingMap.get(id);
+          if (callback) {
+            this.routingMap.delete(id);
+            try {
+              callback({ err });
+            } catch (callbackErr) {
+              this.logger.error(callbackErr);
+            }
+          }
+        }
+      }
+    }
   }
 
   protected initializeSerializer(options: KafkaOptions['options']) {

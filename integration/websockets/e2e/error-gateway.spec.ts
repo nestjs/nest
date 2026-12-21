@@ -27,9 +27,9 @@ describe('ErrorGateway', () => {
         expect(error).toEqual({
           status: 'error',
           message: 'test',
+          // A stream's error does not carry the message data
           cause: {
             pattern,
-            data,
           },
         });
         resolve();

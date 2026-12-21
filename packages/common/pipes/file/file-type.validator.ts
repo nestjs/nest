@@ -218,6 +218,11 @@ export class FileTypeValidator extends FileValidator<
 
   private matchesFileType(mimetype: string): boolean {
     const { fileType } = this.validationOptions;
+    // A missing or empty type (e.g. from an unset environment variable)
+    // would match every MIME type as an empty pattern, so it matches none.
+    if (fileType == null || fileType === '') {
+      return false;
+    }
     // A string is coerced into a RegExp by `String#match`, so MIME types holding
     // regex metacharacters (the `+` in `image/svg+xml`) never match themselves.
     if (typeof fileType === 'string' && mimetype === fileType) {
