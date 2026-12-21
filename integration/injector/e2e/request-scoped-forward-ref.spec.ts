@@ -811,6 +811,294 @@ describe('Request-scoped providers with a forward reference', () => {
     });
   });
 
+  describe('when a durable provider that throws references one of its dependents through a property', () => {
+    const knownTenants = ['acme'];
+    const tenantSubTrees = new Map<string, ContextId>();
+    // Constructions of TenantConnection per tenant. It lets a tenant in after
+    // this many of them, so that loads that keep building its dependents
+    // again fail the test instead of never leaving the microtask queue
+    const maxRefusals = 100;
+    const constructions = new Map<string, number>();
+
+    class TenantContextIdStrategy implements ContextIdStrategy<Request> {
+      attach(contextId: ContextId, request: Request) {
+        const tenantId = request.headers['x-tenant-id']!;
+        if (!tenantSubTrees.has(tenantId)) {
+          tenantSubTrees.set(tenantId, ContextIdFactory.create());
+        }
+        const tenantSubTree = tenantSubTrees.get(tenantId)!;
+        return {
+          resolve: (info: HostComponentInfo) =>
+            info.isTreeDurable ? tenantSubTree : contextId,
+          payload: { tenantId },
+        };
+      }
+    }
+
+    @Injectable({ scope: Scope.REQUEST, durable: true })
+    class TenantConnection {
+      @Inject(forwardRef(() => AuditService))
+      public readonly audit: any;
+
+      constructor(@Inject(REQUEST) { tenantId }: { tenantId: string }) {
+        const count = (constructions.get(tenantId) ?? 0) + 1;
+        constructions.set(tenantId, count);
+        if (!knownTenants.includes(tenantId) && count < maxRefusals) {
+          throw new UnauthorizedException();
+        }
+      }
+    }
+
+    @Injectable()
+    class UsersService {
+      constructor(
+        @Inject(forwardRef(() => TenantConnection))
+        public readonly connection: any,
+      ) {}
+    }
+
+    @Injectable()
+    class NotificationsService {
+      constructor(public readonly connection: TenantConnection) {}
+    }
+
+    // Asks for UsersService through a property, after its load has failed
+    @Injectable()
+    class AuditService {
+      @Inject(forwardRef(() => UsersService))
+      public readonly users: any;
+
+      constructor(
+        @Inject(forwardRef(() => NotificationsService))
+        public readonly notifications: any,
+      ) {}
+    }
+
+    @Controller('users')
+    class UsersController {
+      constructor(public readonly users: UsersService) {}
+
+      @Get()
+      list() {
+        return [];
+      }
+    }
+
+    let app: INestApplication;
+
+    beforeAll(async () => {
+      const moduleRef = await Test.createTestingModule({
+        controllers: [UsersController],
+        providers: [
+          TenantConnection,
+          UsersService,
+          NotificationsService,
+          AuditService,
+        ],
+      }).compile();
+      app = moduleRef.createNestApplication();
+      await listenOnLoopback(app);
+      ContextIdFactory.apply(new TenantContextIdStrategy());
+    });
+
+    afterAll(async () => {
+      ContextIdFactory.apply({ attach: () => undefined });
+      await app.close();
+    });
+
+    const resolve = <T>(type: Type<T>, tenantId: string) => {
+      const request: Request = { headers: { 'x-tenant-id': tenantId } };
+      const contextId = ContextIdFactory.getByRequest(request);
+      // as the router does for a durable tree
+      app.registerRequestByContextId(contextId.payload, contextId);
+      return app.resolve(type, contextId);
+    };
+    // Lets the loads that a request left behind run
+    const settle = () => new Promise(resolve => setTimeout(resolve, 10));
+
+    it('should construct its dependents for a tenant that it accepts', async () => {
+      const users = await resolve(UsersService, 'acme');
+
+      expect(users.connection).toBeInstanceOf(TenantConnection);
+      expect(users.connection.audit.users).toBe(users);
+    });
+
+    it('should reject every request of the tenant, and construct the provider once per request', async () => {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await expect(resolve(UsersService, 'soylent')).rejects.toBeInstanceOf(
+          UnauthorizedException,
+        );
+        await settle();
+        expect(constructions.get('soylent')).toBe(attempt);
+      }
+    });
+
+    it('should answer every request of the tenant over HTTP, and construct the provider once per request', async () => {
+      const server = app.getHttpServer();
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        await request(server)
+          .get('/users')
+          .set('x-tenant-id', 'initech')
+          .expect(401);
+        await settle();
+        expect(constructions.get('initech')).toBe(attempt);
+      }
+      await request(server)
+        .get('/users')
+        .set('x-tenant-id', 'acme')
+        .expect(200);
+    });
+
+    it('should construct its dependents for the next request of the tenant once it accepts it', async () => {
+      await expect(resolve(UsersService, 'stark')).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+      await settle();
+
+      knownTenants.push('stark');
+      const users = await resolve(UsersService, 'stark');
+      expect(users.connection).toBeInstanceOf(TenantConnection);
+      expect(users.connection.audit.users).toBe(users);
+      expect(constructions.get('stark')).toBe(2);
+    });
+  });
+
+  describe('when a durable provider waits for an async provider before its forward-referenced property is loaded', () => {
+    const knownTenants = ['acme', 'globex'];
+    const tenantSubTrees = new Map<string, ContextId>();
+
+    class TenantContextIdStrategy implements ContextIdStrategy<Request> {
+      attach(contextId: ContextId, request: Request) {
+        const tenantId = request.headers['x-tenant-id']!;
+        if (!tenantSubTrees.has(tenantId)) {
+          tenantSubTrees.set(tenantId, ContextIdFactory.create());
+        }
+        const tenantSubTree = tenantSubTrees.get(tenantId)!;
+        return {
+          resolve: (info: HostComponentInfo) =>
+            info.isTreeDurable ? tenantSubTree : contextId,
+          payload: { tenantId },
+        };
+      }
+    }
+
+    const TENANT_DATABASE = Symbol('TENANT_DATABASE');
+    const TENANT_LICENSE = Symbol('TENANT_LICENSE');
+
+    // Stands for I/O
+    const createTenantProvider = (token: symbol): Provider => ({
+      provide: token,
+      scope: Scope.REQUEST,
+      durable: true,
+      inject: [REQUEST],
+      useFactory: async ({ tenantId }: { tenantId: string }) => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return { tenantId };
+      },
+    });
+
+    @Injectable()
+    class TenantPolicy {
+      public readonly tenantId: string;
+
+      constructor(
+        @Inject(TENANT_LICENSE) { tenantId }: { tenantId: string },
+        @Inject(forwardRef(() => OrdersService)) public readonly orders: any,
+      ) {
+        if (!knownTenants.includes(tenantId)) {
+          throw new UnauthorizedException();
+        }
+        this.tenantId = tenantId;
+      }
+    }
+
+    @Injectable()
+    class OrdersService {
+      // Properties are resolved after the constructor dependencies, so the
+      // load of TenantPolicy is deferred only once TENANT_DATABASE is ready,
+      // when the next requests of the tenant have already arrived
+      @Inject(forwardRef(() => TenantPolicy))
+      public readonly policy: any;
+
+      constructor(@Inject(TENANT_DATABASE) public readonly database: unknown) {}
+    }
+
+    @Injectable()
+    class Consumer {
+      constructor(public readonly orders: OrdersService) {}
+    }
+
+    let moduleRef: TestingModule;
+
+    const resolve = <T>(type: Type<T>, tenantId: string) => {
+      const request: Request = { headers: { 'x-tenant-id': tenantId } };
+      const contextId = ContextIdFactory.getByRequest(request);
+      // as the router does for a durable tree
+      moduleRef.registerRequestByContextId(contextId.payload, contextId);
+      return moduleRef.resolve(type, contextId);
+    };
+
+    beforeAll(async () => {
+      moduleRef = await Test.createTestingModule({
+        providers: [
+          createTenantProvider(TENANT_DATABASE),
+          createTenantProvider(TENANT_LICENSE),
+          TenantPolicy,
+          OrdersService,
+          Consumer,
+        ],
+      }).compile();
+      ContextIdFactory.apply(new TenantContextIdStrategy());
+      // The forward reference of a property is known once it is resolved
+      // for the first time; only then is its load deferred
+      await resolve(Consumer, 'acme');
+    });
+
+    afterAll(async () => {
+      ContextIdFactory.apply({ attach: () => undefined });
+      await moduleRef.close();
+    });
+
+    it('should reject the overlapping requests of the tenant when the constructor of the property throws', async () => {
+      const results = await Promise.allSettled(
+        [Consumer, Consumer, OrdersService].map(type =>
+          resolve<object>(type, 'hooli'),
+        ),
+      );
+
+      for (const result of results) {
+        expect(result).toEqual({
+          status: 'rejected',
+          reason: expect.any(UnauthorizedException),
+        });
+      }
+    });
+
+    it('should construct the property before the overlapping requests of the tenant use it', async () => {
+      const instances = await Promise.all(
+        [Consumer, Consumer, OrdersService].map(type =>
+          resolve<object>(type, 'globex'),
+        ),
+      );
+      const tenantIds = instances.map(instance => {
+        const orders = (
+          instance instanceof Consumer ? instance.orders : instance
+        ) as OrdersService;
+        return orders.policy.tenantId;
+      });
+
+      expect(tenantIds).toEqual(['globex', 'globex', 'globex']);
+    });
+
+    it('should reject every later request of the tenant', async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await expect(resolve(Consumer, 'hooli')).rejects.toBeInstanceOf(
+          UnauthorizedException,
+        );
+      }
+    });
+  });
+
   describe('when a durable factory of a pair that references each other resolves its other side through "ModuleRef"', () => {
     const tenantSubTrees = new Map<string, ContextId>();
 

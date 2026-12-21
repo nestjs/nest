@@ -88,13 +88,9 @@ export function MessageBody(
 ): ParameterDecorator;
 export function MessageBody(
   propertyOrPipe?:
-    | string
-    | (Type<PipeTransform> | PipeTransform)
-    | ParameterDecoratorOptions,
+    string | (Type<PipeTransform> | PipeTransform) | ParameterDecoratorOptions,
   optionsOrPipe?:
-    | ParameterDecoratorOptions
-    | Type<PipeTransform>
-    | PipeTransform,
+    ParameterDecoratorOptions | Type<PipeTransform> | PipeTransform,
   ...pipes: (Type<PipeTransform> | PipeTransform)[]
 ): ParameterDecorator {
   return createPipesWsParamDecorator(WsParamtype.PAYLOAD)(

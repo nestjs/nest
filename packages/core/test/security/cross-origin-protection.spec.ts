@@ -470,6 +470,39 @@ describe('CrossOriginProtection', () => {
       expect(isExcluded(unlimited, `/webhooks/${'a'.repeat(11)}`)).toBe(true);
     });
 
+    it('does not exclude a path that a case-insensitive router lower-cases into a longer one', () => {
+      const createFor = (caseSensitive: boolean) => {
+        class FindMyWayAdapter extends TestAdapter {
+          getRouteMatchingOptions() {
+            return {
+              caseSensitive,
+              ignoreTrailingSlash: false,
+              caseSensitiveParamSuffix: true,
+            };
+          }
+        }
+        const protection = new CrossOriginProtection(new FindMyWayAdapter({}), {
+          exclude: ['hooks/:provider/callback'],
+        });
+        protection.resolveExclusions(
+          new RouteInfoPathExtractor(new ApplicationConfig()),
+        );
+        return protection;
+      };
+      // U+0130 is two characters in lower case ("i" and U+0307): the router
+      // no longer finds the "/" that ends the parameter, and another route
+      // serves the path
+      const lowerCasing = createFor(false);
+      expect(isExcluded(lowerCasing, '/hooks/stripe/callback')).toBe(true);
+      expect(isExcluded(lowerCasing, '/hooks/%C4%B0/callback')).toBe(false);
+      expect(isExcluded(lowerCasing, '/hooks/a%c4%b0/callback')).toBe(false);
+      expect(isExcluded(lowerCasing, '/hooks/\u0130/callback')).toBe(false);
+
+      expect(isExcluded(createFor(true), '/hooks/%C4%B0/callback')).toBe(true);
+      const other = createProtection(['hooks/:provider/callback']);
+      expect(isExcluded(other, '/hooks/%C4%B0/callback')).toBe(true);
+    });
+
     it('excludes nothing until the exclusions are resolved (app.init())', () => {
       const protection = new CrossOriginProtection(adapter, {
         exclude: ['webhooks'],
@@ -486,6 +519,17 @@ describe('CrossOriginProtection', () => {
       expect(isExcluded(protection, '/api/api/webhooks')).toBe(false);
       expect(isExcluded(protection, '/apiwebhooks')).toBe(false);
       expect(isExcluded(protection, '/api/items')).toBe(false);
+    });
+
+    it('adds the global prefix to a route that only starts with a wildcard', () => {
+      const protection = createProtection(['*tenant/status'], config =>
+        config.setGlobalPrefix('api'),
+      );
+      expect(isExcluded(protection, '/api/acme/status')).toBe(true);
+      expect(isExcluded(protection, '/api/acme/billing/status')).toBe(true);
+      // The prefix is not a value the wildcard may take
+      expect(isExcluded(protection, '/api/status')).toBe(false);
+      expect(isExcluded(protection, '/acme/status')).toBe(false);
     });
 
     it('does not add the global prefix to routes excluded from it', () => {
@@ -551,6 +595,22 @@ describe('CrossOriginProtection', () => {
       );
       expect(isExcluded(protection, '/api/v1/webhooks')).toBe(true);
       expect(isExcluded(protection, '/api/webhooks')).toBe(false);
+      expect(isExcluded(protection, '/api/v2/webhooks')).toBe(false);
+    });
+
+    it('also excludes the route of the default version for a route without a version (URI versioning)', () => {
+      const protection = createProtection(
+        [{ path: 'webhooks', method: RequestMethod.POST }],
+        config => {
+          config.setGlobalPrefix('api');
+          config.enableVersioning({
+            type: VersioningType.URI,
+            defaultVersion: '1',
+          });
+        },
+      );
+      expect(isExcluded(protection, '/api/v1/webhooks')).toBe(true);
+      expect(isExcluded(protection, '/api/webhooks')).toBe(true);
       expect(isExcluded(protection, '/api/v2/webhooks')).toBe(false);
     });
 

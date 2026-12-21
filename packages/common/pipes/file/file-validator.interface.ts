@@ -14,6 +14,11 @@ export abstract class FileValidator<
 
   /**
    * Indicates if this file should be considered valid, according to the options passed in the constructor.
+   *
+   * `ParseFilePipe` calls it once for each file: for an array of files, and
+   * for the files grouped by field name that `FileFieldsInterceptor` sets
+   * (`{ avatar: [file], documents: [file, file] }`) as well. The field of a
+   * file is in its `fieldname`.
    * @param file the file from the request object
    */
   abstract isValid(

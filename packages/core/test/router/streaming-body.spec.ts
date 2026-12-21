@@ -249,6 +249,51 @@ describe('streaming body', () => {
       expect(onCancel).toHaveBeenCalledTimes(1);
     });
 
+    it('should release a Node.js stream wrapped in a Response', async () => {
+      const stream = new Readable({
+        read() {
+          this.push('chunk');
+        },
+      });
+
+      await cancelStreamingBody(new Response(stream as any));
+
+      await vi.waitFor(() => expect(stream.destroyed).toBe(true));
+    });
+
+    it('should release a wrapped Node.js stream that opens once it is cancelled', async () => {
+      const stream = new Readable({
+        construct: callback => setTimeout(callback, 50),
+        read() {
+          this.push('chunk');
+        },
+      });
+
+      await cancelStreamingBody(new Response(stream as any));
+
+      await vi.waitFor(() => expect(stream.destroyed).toBe(true));
+    });
+
+    it.each([
+      ['a Response', (stream: any) => new Response(stream)],
+      ['a ReadableStream', (stream: any) => ReadableStream.from(stream)],
+    ])(
+      'should not leave the failure to open a Node.js stream wrapped in %s unhandled',
+      async (_, wrap) => {
+        // As `fs.createReadStream()` does for a file that does not exist
+        const error = new Error('ENOENT');
+        const stream = new Readable({
+          construct: callback => setTimeout(callback, 50, error),
+          read() {},
+        });
+
+        await cancelStreamingBody(wrap(stream));
+
+        await vi.waitFor(() => expect(stream.errored).toBe(error));
+        await flush();
+      },
+    );
+
     it('should accept a Response with a null body', async () => {
       await expect(
         cancelStreamingBody(new Response(null)),

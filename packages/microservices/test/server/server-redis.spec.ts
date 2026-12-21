@@ -4,6 +4,7 @@ import { NO_MESSAGE_HANDLER } from '../../constants.js';
 import { BaseRpcContext } from '../../ctx-host/base-rpc.context.js';
 import { RedisContext } from '../../ctx-host/index.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
+import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
 import { MaxRedisChannelLengthExceededException } from '../../errors/max-redis-channel-length-exceeded.exception.js';
 import { ServerRedis } from '../../server/server-redis.js';
 import { objectToMap } from './utils/object-to-map.js';
@@ -100,6 +101,49 @@ describe('ServerRedis', () => {
       subClient.emit('end');
 
       expect(statuses).not.toContain('disconnected');
+    });
+    it('should disconnect the new clients when closed while creating them', async () => {
+      let resolveClient!: (value: any) => void;
+      const subClient = { disconnect: vi.fn(), quit: vi.fn(), on: vi.fn() };
+      const pubClient = { disconnect: vi.fn(), quit: vi.fn(), on: vi.fn() };
+      vi.spyOn(server, 'createRedisClient')
+        .mockImplementationOnce(
+          () =>
+            new Promise(resolve => {
+              resolveClient = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(pubClient as any);
+      const startSpy = vi.spyOn(server, 'start').mockImplementation(() => {});
+
+      const listenPromise = server.listen(callbackSpy);
+      await server.close();
+      resolveClient(subClient);
+      await listenPromise;
+
+      // "quit" would make a lazily connecting client connect first
+      expect(subClient.disconnect).toHaveBeenCalledOnce();
+      expect(pubClient.disconnect).toHaveBeenCalledOnce();
+      expect(subClient.quit).not.toHaveBeenCalled();
+      expect(pubClient.quit).not.toHaveBeenCalled();
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(untypedServer.subClient).toBeUndefined();
+      expect(untypedServer.pubClient).toBeUndefined();
+      expect(callbackSpy).toHaveBeenCalledExactlyOnceWith(
+        new Error('Connection closed'),
+      );
+    });
+    it('should disconnect the subscriber when the publisher cannot be created', async () => {
+      const error = new Error('random error');
+      const subClient = { disconnect: vi.fn(), on: vi.fn() };
+      vi.spyOn(server, 'createRedisClient')
+        .mockResolvedValueOnce(subClient as any)
+        .mockRejectedValueOnce(error);
+
+      await server.listen(callbackSpy);
+
+      expect(subClient.disconnect).toHaveBeenCalledOnce();
+      expect(callbackSpy).toHaveBeenCalledExactlyOnceWith(error);
     });
     describe('when "start" throws an exception', () => {
       it('should call callback with a thrown error as an argument', async () => {
@@ -406,6 +450,43 @@ describe('ServerRedis', () => {
       vi.spyOn(server, 'getPublisher').mockImplementation(
         () => getPublisherSpy,
       );
+    });
+    describe('when the message is longer than "maxMessageSize"', () => {
+      it('should reject it without decoding it', async () => {
+        const limitedServer = new ServerRedis({ maxMessageSize: 16 });
+        const handler = vi.fn();
+        limitedServer.addHandler(channel, handler);
+        const parseMessageSpy = vi.spyOn(limitedServer, 'parseMessage');
+
+        await expect(
+          limitedServer.handleMessage(
+            channel,
+            JSON.stringify({ id, pattern: channel, data }),
+            null,
+            channel,
+          ),
+        ).rejects.toBeInstanceOf(MaxPacketLengthExceededException);
+        expect(parseMessageSpy).not.toHaveBeenCalled();
+        expect(handler).not.toHaveBeenCalled();
+      });
+      it('should handle a message of exactly "maxMessageSize" characters', async () => {
+        const payload = JSON.stringify({ pattern: '', data });
+        const limitedServer = new ServerRedis({
+          maxMessageSize: payload.length,
+        });
+        const handleEventSpy = vi
+          .spyOn(limitedServer, 'handleEvent')
+          .mockResolvedValue(undefined);
+
+        await limitedServer.handleMessage(channel, payload, null, channel);
+        expect(handleEventSpy).toHaveBeenCalled();
+      });
+      it('should use the default limit when the option is not a number', () => {
+        expect(new ServerRedis({ maxMessageSize: NaN })['maxMessageSize']).toBe(
+          16 * 1024 * 1024,
+        );
+        expect(server['maxMessageSize']).toBe(16 * 1024 * 1024);
+      });
     });
     it('should call "handleEvent" if identifier is not present', async () => {
       const handleEventSpy = vi.spyOn(server, 'handleEvent');

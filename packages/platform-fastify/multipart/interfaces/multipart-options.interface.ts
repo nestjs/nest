@@ -53,7 +53,7 @@ export interface MultipartLimits {
   /** For multipart forms, the max number of header key => value pairs to parse (Default: 2000) */
   headerPairs?: number;
   /**
-   * Max nesting depth of field names; `a[b][c]` has 2 levels (Default: 32,
+   * Max nesting depth of field names; `a[b][c]` has 2 levels (Default: 5,
    * where multer's own default is Infinity). Set it to `Infinity` to lift
    * the limit. Like `fieldNameSize`, it does not fall back to the options
    * `@fastify/multipart` was registered with.

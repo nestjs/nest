@@ -1,5 +1,6 @@
-import { HttpException } from '@nestjs/common';
+import { HttpException, IntrinsicException } from '@nestjs/common';
 import { isNil, isObject } from '@nestjs/common/utils/shared.utils.js';
+import { EventEmitter } from 'events';
 import createHttpError from 'http-errors';
 import { of, throwError } from 'rxjs';
 import { PassThrough } from 'stream';
@@ -82,6 +83,21 @@ describe('ExceptionsHandler', () => {
       expect(jsonStub).toHaveBeenCalledWith({
         statusCode: 400,
         message: "body must have required property 'name'",
+      });
+    });
+    it('should not send the message of an error thrown inside a fastify validator', () => {
+      // What Fastify passes on when a validator throws instead of returning
+      // the validation errors
+      const thrownError = Object.assign(new Error('connect ECONNREFUSED'), {
+        statusCode: 500,
+        code: 'FST_ERR_VALIDATION',
+      });
+      handler.next(thrownError, new ExecutionContextHost([0, response]));
+
+      expect(statusStub).toHaveBeenCalledWith(500);
+      expect(jsonStub).toHaveBeenCalledWith({
+        statusCode: 500,
+        message: 'Internal server error',
       });
     });
     it('should not treat errors from external API calls with statusCode as http errors', () => {
@@ -266,7 +282,7 @@ describe('ExceptionsHandler', () => {
     // What an RPC exception filter (such as GrpcExceptionFilter) does when a
     // hybrid application binds it to its HTTP routes as a global filter
     describe('when a custom filter returns a stream', () => {
-      it('should answer as if no filter had matched', () => {
+      it('should answer as if no filter had matched', async () => {
         handler.setCustomFilters([
           {
             exceptionMetatypes: [],
@@ -277,6 +293,8 @@ describe('ExceptionsHandler', () => {
           new HttpException('Not Found', 404),
           new ExecutionContextHost([0, response]),
         );
+        // Once a filter that answers later itself would have answered
+        await new Promise(resolve => setImmediate(resolve));
 
         expect(statusStub).toHaveBeenCalledWith(404);
         expect(jsonStub).toHaveBeenCalledWith({
@@ -302,7 +320,7 @@ describe('ExceptionsHandler', () => {
     // What a GraphQL exception filter does when it is bound globally, and so
     // to the HTTP routes as well
     describe('when a custom filter returns the exception', () => {
-      it('should answer as if no filter had matched', () => {
+      it('should answer as if no filter had matched', async () => {
         handler.setCustomFilters([
           { exceptionMetatypes: [], func: (exception: unknown) => exception },
         ]);
@@ -310,6 +328,8 @@ describe('ExceptionsHandler', () => {
           new HttpException('Not Found', 404),
           new ExecutionContextHost([0, response]),
         );
+        // Once a filter that answers later itself would have answered
+        await new Promise(resolve => setImmediate(resolve));
 
         expect(statusStub).toHaveBeenCalledWith(404);
         expect(jsonStub).toHaveBeenCalledWith({
@@ -328,6 +348,132 @@ describe('ExceptionsHandler', () => {
           new ExecutionContextHost([0, response]),
         );
 
+        expect(statusStub).not.toHaveBeenCalled();
+        expect(jsonStub).not.toHaveBeenCalled();
+      });
+    });
+    describe('when the headers have been sent already', () => {
+      beforeEach(() => {
+        vi.spyOn(adapter, 'isHeadersSent').mockReturnValue(true);
+      });
+
+      describe.each([
+        ['an HttpException', () => new HttpException('Timeout', 408)],
+        ['an unknown error', () => new IntrinsicException('unknown')],
+      ])('and the exception is %s', (_, getException) => {
+        // e.g. a handler on "@Res()" that is still writing when a timeout
+        // interceptor fails the request
+        it('should destroy a response that has not been ended', () => {
+          const endSpy = vi.spyOn(adapter, 'end');
+          const res = { writableEnded: false, destroy: vi.fn() };
+
+          handler.next(getException(), new ExecutionContextHost([0, res]));
+
+          expect(res.destroy).toHaveBeenCalledOnce();
+          expect(endSpy).not.toHaveBeenCalled();
+        });
+
+        it('should destroy the raw response of a reply that has not been ended', () => {
+          const endSpy = vi.spyOn(adapter, 'end');
+          const raw = { writableEnded: false, destroy: vi.fn() };
+
+          handler.next(getException(), new ExecutionContextHost([0, { raw }]));
+
+          expect(raw.destroy).toHaveBeenCalledOnce();
+          expect(endSpy).not.toHaveBeenCalled();
+        });
+
+        it('should leave a response that has been ended to the adapter', () => {
+          const endSpy = vi.spyOn(adapter, 'end');
+          const res = { writableEnded: true, destroy: vi.fn() };
+
+          handler.next(getException(), new ExecutionContextHost([0, res]));
+
+          expect(res.destroy).not.toHaveBeenCalled();
+          expect(endSpy).toHaveBeenCalledWith(res);
+        });
+
+        // e.g. "compression" and "express-session", which end the response
+        // once the body is compressed or the session is saved
+        describe('and a middleware has replaced the end() of the response', () => {
+          let res: EventEmitter & {
+            writableEnded: boolean;
+            destroy: ReturnType<typeof vi.fn>;
+          };
+
+          beforeEach(() => {
+            vi.useFakeTimers();
+            res = Object.assign(new EventEmitter(), {
+              writableEnded: false,
+              destroy: vi.fn(),
+              end: vi.fn(),
+            });
+          });
+
+          afterEach(() => {
+            vi.restoreAllMocks();
+            vi.useRealTimers();
+          });
+
+          it('should leave the response to end a little later', () => {
+            const endSpy = vi.spyOn(adapter, 'end');
+
+            handler.next(getException(), new ExecutionContextHost([0, res]));
+            expect(res.destroy).not.toHaveBeenCalled();
+            expect(endSpy).not.toHaveBeenCalled();
+
+            res.writableEnded = true;
+            res.emit('close');
+            expect(vi.getTimerCount()).toBe(0);
+            expect(res.destroy).not.toHaveBeenCalled();
+          });
+
+          it('should destroy a response that does not end', () => {
+            handler.next(getException(), new ExecutionContextHost([0, res]));
+            vi.runAllTimers();
+
+            expect(res.destroy).toHaveBeenCalledOnce();
+          });
+
+          it('should not keep the process alive for it', () => {
+            const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+
+            handler.next(getException(), new ExecutionContextHost([0, res]));
+
+            expect(setTimeoutSpy).toHaveBeenCalledOnce();
+            expect(setTimeoutSpy.mock.results[0].value.hasRef()).toBe(false);
+          });
+        });
+      });
+    });
+    // e.g. a filter shared with GraphQL that answers HTTP with res.render(),
+    // which sends from the next tick, and returns the exception
+    describe('when a custom filter answers a little later and returns the exception', () => {
+      it.each([
+        ['on the next tick', (fn: () => void) => process.nextTick(fn)],
+        ['after an await', (fn: () => void) => void Promise.resolve().then(fn)],
+      ])('should leave the request to the filter (%s)', async (_, defer) => {
+        let headersSent = false;
+        vi.spyOn(adapter, 'isHeadersSent').mockImplementation(
+          () => headersSent,
+        );
+        const filterAnswer = vi.fn(() => (headersSent = true));
+        handler.setCustomFilters([
+          {
+            exceptionMetatypes: [],
+            func: (exception: unknown) => {
+              defer(filterAnswer);
+              return exception;
+            },
+          },
+        ]);
+        handler.next(
+          new HttpException('Not Found', 404),
+          new ExecutionContextHost([0, response]),
+        );
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(filterAnswer).toHaveBeenCalledOnce();
         expect(statusStub).not.toHaveBeenCalled();
         expect(jsonStub).not.toHaveBeenCalled();
       });
@@ -359,7 +505,11 @@ describe('ExceptionsHandler', () => {
       });
     });
     describe('when a custom filter is async', () => {
-      const settled = () => new Promise(resolve => setImmediate(resolve));
+      // The filter's promise, then the turn its own late answer gets
+      const settled = async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+      };
       const next = () =>
         handler.next(
           new HttpException('Not Found', 404),

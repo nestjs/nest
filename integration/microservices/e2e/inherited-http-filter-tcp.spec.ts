@@ -72,6 +72,22 @@ class RpcStyleFilter implements ExceptionFilter {
   }
 }
 
+// A catch-everything filter shaped like the one of the GraphQL chapter: it
+// hands the error back, for GraphQL to report
+@Catch()
+class GqlStyleFilter implements ExceptionFilter {
+  catch(exception: unknown) {
+    return exception;
+  }
+}
+
+@Catch()
+class AsyncGqlStyleFilter implements ExceptionFilter {
+  async catch(exception: unknown) {
+    return exception;
+  }
+}
+
 class DenyGuard implements CanActivate {
   canActivate() {
     return false;
@@ -235,4 +251,33 @@ describe('Inherited HTTP exception filter (TCP)', () => {
     );
     await expectEveryRequestAnswered();
   });
+
+  it.each([
+    ['a GraphQL exception filter', GqlStyleFilter],
+    ['an async GraphQL exception filter', AsyncGqlStyleFilter],
+  ])(
+    'answers with an error, not with the exception, when %s is inherited',
+    async (_, Filter) => {
+      await connect(() => new Filter());
+
+      await expect(call('ok')).resolves.toEqual({ n: 2 });
+      await expect(call('throw')).rejects.toEqual(UNKNOWN_ERROR);
+      await expect(call('reject')).rejects.toEqual(UNKNOWN_ERROR);
+      await expect(call('http')).rejects.toEqual(UNKNOWN_ERROR);
+      await expect(call('rpc')).rejects.toEqual({
+        status: 'error',
+        message: 'nope',
+      });
+      await expect(call('guard')).rejects.toEqual({
+        status: 'error',
+        message: 'Forbidden resource',
+      });
+      await expect(call('intercepted')).rejects.toEqual(UNKNOWN_ERROR);
+      await expect(call('stream')).rejects.toEqual(UNKNOWN_ERROR);
+      await expect(call('rpc-filter')).rejects.toEqual({
+        status: 'error',
+        message: 'kept',
+      });
+    },
+  );
 });

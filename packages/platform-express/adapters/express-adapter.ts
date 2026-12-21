@@ -18,6 +18,7 @@ import * as https from 'https';
 import { pathToRegexp } from 'path-to-regexp';
 import { Duplex, Readable, Transform, Writable } from 'stream';
 import { types } from 'util';
+import type { NestExpressApplication } from '../interfaces/nest-express-application.interface.js';
 import {
   NestExpressBodyParserOptionsFor,
   NestExpressBodyParserType,
@@ -55,6 +56,10 @@ type VersionedRoute = <
   next: () => void,
 ) => any;
 
+// Set to `true` on the HTTP server once the application shuts down: from then
+// on, responses close their connection
+const SHUTTING_DOWN = Symbol('nestjs.express.shuttingDown');
+
 // Covers "application/json" and the "+json" structured syntax suffix (RFC 6839),
 // e.g. "application/problem+json", with or without parameters.
 function isJsonContentType(contentType: string): boolean {
@@ -70,11 +75,13 @@ function isJsonContentType(contentType: string): boolean {
 export class ExpressAdapter extends AbstractHttpAdapter<
   http.Server | https.Server
 > {
+  declare protected readonly __nestApplicationType: NestExpressApplication;
   private readonly routerMethodFactory = new RouterMethodFactory();
   private readonly logger = new Logger(ExpressAdapter.name);
   private readonly openConnections = new Set<Duplex>();
   private readonly registeredPrefixes = new Set<string>();
   private isShuttingDown = false;
+  private return503OnClosing = false;
   private onRequestHook?: (
     req: express.Request,
     res: express.Response,
@@ -169,17 +176,38 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     if (!isNil(statusCode)) {
       response.status(statusCode);
     }
+    if (!(body instanceof StreamableFile)) {
+      this.removeTrailerHeader(response);
+    }
     if (isNil(body)) {
       return response.send();
     }
     if (body instanceof StreamableFile) {
       // A stream that failed before the reply (e.g. while an interceptor
-      // awaited) has already emitted its 'error' event.
-      const { errored } = body.getStream();
-      if (errored) {
-        return body.errorHandler(errored, response);
+      // awaited) has already emitted its 'error' event, and one destroyed
+      // without an error emits nothing more, so piping either of them would
+      // never end the response.
+      const earlyError = getEarlyStreamError(body.getStream());
+      if (earlyError) {
+        this.removeTrailerHeader(response);
+        return body.errorHandler(earlyError, response);
+      }
+      // No body for a 204, 205 or 304 (RFC 9110): res.send() strips it and
+      // the headers describing it, as for any other body
+      if ([204, 205, 304].includes(response.statusCode)) {
+        body.getStream().destroy();
+        this.removeTrailerHeader(response);
+        return response.send();
       }
       this.applyStreamHeaders(response, body);
+      if (
+        response.req?.method === 'HEAD' ||
+        response.getHeader('Content-Length') !== undefined ||
+        // HTTP/1.0 without "TE: chunked"
+        response.useChunkedEncodingByDefault === false
+      ) {
+        this.removeTrailerHeader(response);
+      }
       const stream = body.getStream();
       stream.once('error', err => {
         this.handleStreamError(body, err, response);
@@ -197,7 +225,15 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       // ends once the source is readable or has ended instead, which still
       // leaves an error opening it (e.g. a missing file) to the error handler.
       if (response.req?.method === 'HEAD') {
-        const end = () => response.end();
+        // Called from a stream listener, where nothing else would catch a
+        // throw from committing the headers (e.g. an invalid status message)
+        const end = () => {
+          try {
+            response.end();
+          } catch (err) {
+            this.handleStreamError(body, err, response);
+          }
+        };
         if (stream.readableEnded) {
           end();
         } else {
@@ -252,7 +288,25 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     // object it is given. Here that is the value the handler returned, which
     // may outlive the request (e.g. a cached view model). The view gets the
     // same variables from a copy, as app.render() spreads them anyway.
-    return response.render(view, isObject(options) ? { ...options } : options);
+    //
+    // Express' default callback sends the html on a later tick, after the
+    // router's error handling has returned, so a throw from res.send() (e.g.
+    // a response already answered) would go unhandled. Both kinds of error
+    // go to the next error handler instead, as Express does for a view error.
+    return response.render(
+      view,
+      isObject(options) ? { ...options } : options,
+      (err: Error | null, html?: string) => {
+        if (err) {
+          return response.req.next(err);
+        }
+        try {
+          response.send(html);
+        } catch (sendError) {
+          response.req.next(sendError);
+        }
+      },
+    );
   }
 
   public redirect(response: any, statusCode: number, url: string) {
@@ -361,11 +415,11 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   }
 
   public beforeClose() {
-    this.isShuttingDown = true;
+    this.markShuttingDown();
   }
 
   public close() {
-    this.isShuttingDown = true;
+    this.markShuttingDown();
     this.closeOpenConnections();
 
     if (!this.httpServer) {
@@ -391,10 +445,14 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   }
 
   public useStaticAssets(path: string, options: ServeStaticOptions) {
-    if (options && options.prefix) {
-      return this.use(options.prefix, express.static(path, options));
+    if (isFunction(options?.setHeaders)) {
+      options = { ...options, setHeaders: this.guardSetHeaders(options) };
     }
-    return this.use(express.static(path, options));
+    const serve = serveFiles(express.static(path, options));
+    if (options && options.prefix) {
+      return this.use(options.prefix, serve);
+    }
+    return this.use(serve);
   }
 
   public setBaseViewsDir(path: string | string[]) {
@@ -418,7 +476,70 @@ export class ExpressAdapter extends AbstractHttpAdapter<
   }
 
   public enableCors(options: CorsOptions | CorsOptionsDelegate<any>) {
-    return this.use(cors(options as any));
+    // The cors package drops what the options delegate and the origin
+    // function return, so the rejection of an async one would go unhandled.
+    // It fails the request through the function's callback instead.
+    const withOrigin = (corsOptions: CorsOptions | undefined) =>
+      isFunction(corsOptions?.origin)
+        ? {
+            ...corsOptions,
+            origin: this.observeCorsCallback(corsOptions.origin),
+          }
+        : corsOptions;
+    if (isFunction(options)) {
+      const delegate = this.observeCorsCallback(options);
+      return this.use(
+        cors((req: any, callback: Function) =>
+          delegate(req, (err: Error | null, corsOptions?: CorsOptions) =>
+            callback(err, withOrigin(corsOptions)),
+          ),
+        ),
+      );
+    }
+    return this.use(cors(withOrigin(options) as any));
+  }
+
+  private observeCorsCallback(fn: Function) {
+    return (arg: unknown, callback: Function) => {
+      let completed = false;
+      const callbackOnce = (err: Error | null, value?: unknown) => {
+        if (completed) {
+          if (err) {
+            this.logger.error(err);
+          }
+          return;
+        }
+        completed = true;
+        callback(err, value);
+      };
+      const result = fn(arg, callbackOnce);
+      if (result && typeof result.then === 'function') {
+        result.then(undefined, (err: unknown) =>
+          callbackOnce(
+            err instanceof Error ? err : new Error('CORS callback failed'),
+          ),
+        );
+      }
+    };
+  }
+
+  private guardSetHeaders(options: ServeStaticOptions) {
+    const { setHeaders } = options;
+    const logger = this.logger;
+    // send calls it from a file system callback, where nothing else would
+    // catch a throw. The response is destroyed, as send goes on to stream
+    // the file once it returns.
+    return function (this: unknown, res: any, path: string, stat: any) {
+      try {
+        const result = setHeaders!.call(this, res, path, stat);
+        if (result && typeof result.then === 'function') {
+          result.then(undefined, (err: unknown) => logger.error(err));
+        }
+      } catch (err) {
+        logger.error(err);
+        res.destroy();
+      }
+    };
   }
 
   public createMiddlewareFactory(
@@ -444,12 +565,15 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         // With "strict routing", the router serves a route the core passes
         // with a trailing slash (the root route of a controller, "/users/")
         // without it ("/users"), so the path is registered without it too.
-        if (
-          this.instance.router?.strict &&
-          convertedPath.length > 1 &&
-          convertedPath.endsWith('/')
-        ) {
-          router.call(this.instance, stripEndSlash(convertedPath), callback);
+        // The reverse holds for an exact-match path: a strict "/api" leaves
+        // "/api/" uncovered, yet a route with an optional last segment
+        // ("/api/{*path}") answers there, so "/api/" is registered as well.
+        if (this.instance.router?.strict && convertedPath.length > 1) {
+          if (convertedPath.endsWith('/')) {
+            router.call(this.instance, stripEndSlash(convertedPath), callback);
+          } else if (isExactPath) {
+            router.call(this.instance, `${convertedPath}/`, callback);
+          }
         }
         return router.call(this.instance, convertedPath, callback);
       } catch (e) {
@@ -471,6 +595,8 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     } else {
       this.httpServer = http.createServer(this.getInstance());
     }
+    this.return503OnClosing = !!options?.return503OnClosing;
+    this.closeConnectionsOnShutdown();
 
     if (options?.return503OnClosing) {
       this.instance.use((req: any, res: any, next: any) => {
@@ -578,6 +704,14 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         const extractedVersion = versioningOptions.extractor(req);
 
         if (Array.isArray(version)) {
+          // No version was supplied
+          if (
+            version.includes(VERSION_NEUTRAL) &&
+            (isUndefined(extractedVersion) ||
+              (Array.isArray(extractedVersion) && !extractedVersion.length))
+          ) {
+            return handler(req, res, next);
+          }
           if (
             Array.isArray(extractedVersion) &&
             version.filter(v => extractedVersion.includes(v as string)).length
@@ -728,6 +862,32 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     return stripEndSlash(addLeadingSlash(prefix));
   }
 
+  // From now on, responses close their connection (see
+  // closeConnectionsOnShutdown()), unless return503OnClosing is to answer the
+  // requests that reuse it
+  private markShuttingDown() {
+    this.isShuttingDown = true;
+    if (this.httpServer && !this.return503OnClosing) {
+      (this.httpServer as any)[SHUTTING_DOWN] = true;
+    }
+  }
+
+  // Once the application shuts down, responses go out with `Connection: close`:
+  // a kept-alive connection would otherwise idle until `keepAliveTimeout`,
+  // which closing the server waits for, and the client would reuse a
+  // connection about to be closed. Every response passes through writeHead()
+  // (end() and write() call it), so the requests in flight are covered too.
+  private closeConnectionsOnShutdown() {
+    const response = this.instance.response;
+    const writeHead = response.writeHead;
+    response.writeHead = function (this: http.ServerResponse, ...args: any[]) {
+      if ((this.socket as any)?.server?.[SHUTTING_DOWN]) {
+        this.shouldKeepAlive = false;
+      }
+      return writeHead.apply(this, args);
+    };
+  }
+
   private trackOpenConnections() {
     this.httpServer.on('connection', (socket: Duplex) => {
       this.openConnections.add(socket);
@@ -780,14 +940,22 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     // finds to add a charset, and throws on a malformed one (e.g. "image/").
     if (!response.headersSent) {
       response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      this.removeTrailerHeader(response);
     }
-    try {
-      streamable.errorHandler(err, response);
-    } catch (handlerError) {
+    const onHandlerError = (handlerError: unknown) => {
       this.logger.error(handlerError);
       if (!response.writableEnded) {
         response.destroy();
       }
+    };
+    try {
+      // Typed as returning nothing, but an async handler returns a promise
+      const result: unknown = streamable.errorHandler(err, response);
+      if (result && typeof (result as Promise<void>).then === 'function') {
+        (result as Promise<void>).then(undefined, onHandlerError);
+      }
+    } catch (handlerError) {
+      onHandlerError(handlerError);
     }
   }
 
@@ -827,6 +995,22 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     return stream.pipe(checked);
   }
 
+  /**
+   * Node sends a "Trailer" header only with a chunked body, and throws when it
+   * commits the headers of any other response (e.g. an error reply on a route
+   * that declares trailers, or a HEAD response). Of the responses sent here,
+   * only a stream piped without a length is chunked.
+   */
+  private removeTrailerHeader(response: any) {
+    if (
+      !response.headersSent &&
+      isFunction(response.removeHeader) &&
+      response.getHeader('Trailer') !== undefined
+    ) {
+      response.removeHeader('Trailer');
+    }
+  }
+
   private applyStreamHeaders(response: any, streamable: StreamableFile) {
     const headers = streamable.getHeaders();
 
@@ -848,6 +1032,24 @@ function isWritableChunk(chunk: unknown): chunk is string | Uint8Array {
 }
 
 /**
+ * Returns the error a StreamableFile source can no longer be piped for. That
+ * is the error it failed with, or for a source destroyed before it ended
+ * without one (e.g. "fs.ReadStream#close()"), a premature close error like
+ * the one `stream.finished()` reports.
+ */
+function getEarlyStreamError(stream: Readable): Error | undefined {
+  if (stream.errored) {
+    return stream.errored;
+  }
+  if (stream.destroyed && !stream.readableEnded) {
+    return Object.assign(new Error('Premature close'), {
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+    });
+  }
+  return undefined;
+}
+
+/**
  * Returns true when `err` is an "http-errors"-shaped error (body-parser, Express, etc.).
  * Mirrors the same check in BaseExceptionFilter.isHttpError().
  */
@@ -860,5 +1062,77 @@ function isHttpError(
     typeof (err as any).expose === 'boolean' &&
     typeof (err as any).statusCode === 'number' &&
     (err as any).status === (err as any).statusCode
+  );
+}
+
+/**
+ * Serves files only for a path that names them the way the router matched it
+ * against `app.use()` mounts: as sent, without decoding it. A path that names
+ * a file only once serve-static has decoded and normalized it (an empty or
+ * dot segment, an encoded "/" or "\", a backslash, or an encoded letter,
+ * digit or "-._~", which no client needs to encode) is passed on, so that it
+ * is not served past the middleware of the directory it is in.
+ */
+function serveFiles(serve: express.RequestHandler): express.RequestHandler {
+  return (req, res, next) => {
+    if (!isCanonicalFilePath(getPathname(req.url))) {
+      return next();
+    }
+    return serve(req, res, next);
+  };
+}
+
+function getPathname(url: string): string {
+  let start = 0;
+  if (url.charCodeAt(0) !== 47 /* / */) {
+    // Absolute-form target, "scheme://authority/path"
+    const schemeEnd = url.indexOf('://');
+    start = schemeEnd === -1 ? 0 : url.indexOf('/', schemeEnd + 3);
+    if (start === -1) {
+      return '/';
+    }
+  }
+  const query = url.indexOf('?', start);
+  return url.slice(start, query === -1 ? undefined : query);
+}
+
+function isCanonicalFilePath(path: string): boolean {
+  if (path.indexOf('\\') !== -1) {
+    return false;
+  }
+  for (let i = path.indexOf('%'); i !== -1; i = path.indexOf('%', i + 1)) {
+    const hex = path.slice(i + 1, i + 3);
+    if (!/^[0-9a-f]{2}$/i.test(hex)) {
+      continue;
+    }
+    const code = parseInt(hex, 16);
+    if (code === 0x2f || code === 0x5c || isUnreservedCharCode(code)) {
+      return false;
+    }
+  }
+  const segments = path.split('/');
+  // The first is before the leading "/", the last may be empty (a directory)
+  for (let i = 1; i < segments.length; i++) {
+    const segment = segments[i];
+    if (
+      (segment === '' && i < segments.length - 1) ||
+      segment === '.' ||
+      segment === '..'
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isUnreservedCharCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5a) || // A-Z
+    (code >= 0x61 && code <= 0x7a) || // a-z
+    code === 0x2d || // -
+    code === 0x2e || // .
+    code === 0x5f || // _
+    code === 0x7e // ~
   );
 }

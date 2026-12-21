@@ -1,6 +1,7 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { firstValueFrom, Observable } from 'rxjs';
 import { ClientProxy } from '../../client/client-proxy.js';
-import { ReadPacket } from '../../interfaces/index.js';
+import { ReadPacket, WritePacket } from '../../interfaces/index.js';
 
 class TestClientProxy extends ClientProxy {
   protected async dispatchEvent<T = any>(
@@ -125,6 +126,44 @@ describe('ClientProxy', function () {
     it('should return Observable with error', () => {
       const err$ = client.send(null, null);
       expect(err$).toBeInstanceOf(Observable);
+    });
+    describe('when the reply arrives in another async context', () => {
+      const storage = new AsyncLocalStorage<string>();
+      let reply: (packet: WritePacket) => void;
+      let stores: (string | undefined)[];
+
+      const sendAs = async (store: string) => {
+        const record = () => stores.push(storage.getStore());
+        storage.run(store, () =>
+          client
+            .send('pattern', 'data')
+            .subscribe({ next: record, error: record, complete: record }),
+        );
+        // "publish" runs once the client has connected
+        await new Promise(resolve => setImmediate(resolve));
+      };
+
+      beforeEach(() => {
+        stores = [];
+        client.publish = (_packet, callback) => {
+          reply = callback;
+          return () => {};
+        };
+      });
+
+      it('should pass the response to the subscriber in its own context', async () => {
+        await sendAs('subscriber');
+        storage.run('connection', () =>
+          reply({ response: 'response', isDisposed: true }),
+        );
+        expect(stores).toEqual(['subscriber', 'subscriber']);
+      });
+
+      it('should pass the error to the subscriber in its own context', async () => {
+        await sendAs('subscriber');
+        storage.run('connection', () => reply({ err: 'error' }));
+        expect(stores).toEqual(['subscriber']);
+      });
     });
   });
 
@@ -358,6 +397,22 @@ describe('ClientProxy', function () {
       expect(
         client['getOptionsProp'](undefined as any, 'host' as any, 'fallback'),
       ).toBe('fallback');
+    });
+
+    it('should return defaultValue when prop is set to undefined', () => {
+      const options = { host: undefined } as any;
+      expect(
+        client['getOptionsProp'](options, 'host' as any, 'default-host'),
+      ).toBe('default-host');
+    });
+
+    it('should return a falsy value other than undefined', () => {
+      for (const value of [null, 0, '', false]) {
+        const options = { host: value } as any;
+        expect(
+          client['getOptionsProp'](options, 'host' as any, 'default-host'),
+        ).toBe(value);
+      }
     });
   });
 

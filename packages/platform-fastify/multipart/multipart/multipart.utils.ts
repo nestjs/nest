@@ -21,7 +21,9 @@ import { MultipartError } from './multipart.error.js';
  * options, with the same rule as platform-express's `mergeMulterOptions`:
  * `limits` is merged key-by-key when both sides define it as an object, and
  * the local value wins outright otherwise. A local option or limit set to
- * `null` or `undefined` keeps the global value, as if it were not set.
+ * `null` or `undefined` keeps the global value, as if it were not set, as
+ * does a local limit set to `NaN` that `isDefaultedLimit()` would give its
+ * default (e.g. `Number()` of a configuration value that is not set).
  */
 export function mergeMultipartOptions(
   options: MultipartModuleOptions = {},
@@ -32,7 +34,14 @@ export function mergeMultipartOptions(
     ...withoutNil(localOptions),
   };
   if (isPlainObject(options.limits) && isPlainObject(localOptions.limits)) {
-    merged.limits = { ...options.limits, ...withoutNil(localOptions.limits) };
+    merged.limits = {
+      ...options.limits,
+      ...Object.fromEntries(
+        Object.entries(localOptions.limits).filter(
+          ([key, value]) => !isDefaultedLimit(key, value),
+        ),
+      ),
+    };
   }
   // `dest` and `storage` both say where files go, and `resolveStorage()`
   // prefers `storage`, so a global storage engine would shadow a local `dest`.
@@ -40,6 +49,24 @@ export function mergeMultipartOptions(
     delete merged.storage;
   }
   return merged;
+}
+
+/**
+ * The limits that get their default when given as `NaN`, as platform-express
+ * and platform-node do for the first three (`jsonFieldsSize` only exists
+ * here). Any other limit given as `NaN` is rejected, as multer does.
+ */
+const LIMITS_DEFAULTED_WHEN_NAN = new Set([
+  'parts',
+  'fieldNestingDepth',
+  'fieldArrayIndexLimit',
+  'jsonFieldsSize',
+]);
+
+export function isDefaultedLimit(key: string, value: number | undefined) {
+  return (
+    value == null || (LIMITS_DEFAULTED_WHEN_NAN.has(key) && Number.isNaN(value))
+  );
 }
 
 function withoutNil<T extends object>(options: T): Partial<T> {
@@ -66,23 +93,31 @@ export function transformException(
     error = new MultipartError(
       fastifyMultipartErrorCodes[error.code],
       error.part?.fieldname,
+      { cause: error },
     );
   }
+  // Keep the error as the cause, as platform-express does, so that an
+  // exception filter can read its code and field. A `@fastify/multipart`
+  // limit error is reported as the `MultipartError` above, with the multer
+  // code, which keeps the plugin's error as its own cause.
+  const options = { cause: error };
   if (error instanceof MultipartError) {
     if (error.code === 'LIMIT_FILE_SIZE') {
-      return new PayloadTooLargeException(error.message);
+      return new PayloadTooLargeException(error.message, options);
     }
     return new BadRequestException(
       error.field ? `${error.message} - ${error.field}` : error.message,
+      options,
     );
   }
   if (error.code && fastifyMultipartBadRequestCodes.includes(error.code)) {
-    return new BadRequestException(error.message);
+    return new BadRequestException(error.message, options);
   }
   const message = error.message ?? '';
   if (message === fastifyBusboyMessages.BOUNDARY_NOT_FOUND) {
     return new BadRequestException(
       busboyExceptions.MULTIPART_BOUNDARY_NOT_FOUND,
+      options,
     );
   }
   if (
@@ -91,6 +126,7 @@ export function transformException(
   ) {
     return new BadRequestException(
       busboyExceptions.MULTIPART_UNEXPECTED_END_OF_FORM,
+      options,
     );
   }
   return error;

@@ -181,6 +181,21 @@ describe('Middleware - routes on both sides of the global prefix', () => {
           .get('/users/me')
           .expect(200, MIDDLEWARE_VALUE);
       });
+
+      it.each(['users/', '/'])(
+        `forRoutes('%s') should run on the excluded routes below it`,
+        async route => {
+          await createApp(createAdapter(), [UsersController], route, {
+            exclude: ['users/me'],
+          });
+          await request(app.getHttpServer())
+            .get('/api/users/42')
+            .expect(200, MIDDLEWARE_VALUE);
+          await request(app.getHttpServer())
+            .get('/users/me')
+            .expect(200, MIDDLEWARE_VALUE);
+        },
+      );
     },
   );
 });

@@ -8,6 +8,7 @@ import {
   type RouteMatch,
   type RouteTableOptions,
   RouteTable,
+  type ShadowedRoute,
 } from './route-table.js';
 import {
   getCommonPrefix,
@@ -217,6 +218,7 @@ export interface NodeRouter {
  *
  * @publicApi
  */
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class NodeRouter {
   declare private stack: Layer[];
   /** See `getPrefixSkips()`; computed on first use after a layer is added. */
@@ -238,6 +240,14 @@ export class NodeRouter {
    * @internal
    */
   declare public requestPrototype: NodeRequest | undefined;
+  /**
+   * Called when a route cannot be reached for some paths another route also
+   * matches (see `RouteTableOptions.onShadowedRoute`): the `NodeAdapter`
+   * logs a warning.
+   *
+   * @internal
+   */
+  declare public onShadowedRoute: ((route: ShadowedRoute) => void) | undefined;
 
   constructor(finalHandler: FinalHandler, options: NodeRouterOptions = {}) {
     const { maxParamLength } = options;
@@ -258,7 +268,10 @@ export class NodeRouter {
     router.stack = [];
     router.skips = undefined;
     router.finalHandler = finalHandler;
-    router.routeTableOptions = { maxParamLength };
+    router.routeTableOptions = {
+      maxParamLength,
+      onShadowedRoute: route => router.onShadowedRoute?.(route),
+    };
     return router;
   }
 
@@ -664,7 +677,7 @@ export class NodeRouter {
               req.url = '/' + req.url;
               slashAdded = true;
             }
-            req.baseUrl = parentBaseUrl + mountPath;
+            req.baseUrl = parentBaseUrl + encodeUnsafeUrlCharacters(mountPath);
           }
         }
         if (err !== undefined) {
@@ -692,3 +705,26 @@ export class NodeRouter {
 // Routers are functions (see the constructor), so they keep `call()`, `apply()`
 // and `bind()`
 Object.setPrototypeOf(NodeRouter.prototype, Function.prototype);
+
+/**
+ * Encodes back the characters of a decoded path that a URL parser does not
+ * keep as they are (a backslash reads as "/", tabs and line breaks are
+ * dropped), so that `req.baseUrl`, which comes from the decoded routing path,
+ * names the same path when used in a URL, such as a redirect.
+ */
+function encodeUnsafeUrlCharacters(path: string): string {
+  let encoded: string | undefined;
+  let start = 0;
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code === 0x5c || code < 0x20 || code === 0x7f) {
+      encoded =
+        (encoded ?? '') +
+        path.slice(start, i) +
+        '%' +
+        code.toString(16).toUpperCase().padStart(2, '0');
+      start = i + 1;
+    }
+  }
+  return encoded === undefined ? path : encoded + path.slice(start);
+}

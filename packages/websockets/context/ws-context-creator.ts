@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import type {
   ArgumentMetadata,
   ContextType,
@@ -25,6 +26,7 @@ import {
   type PipesContextCreator,
   STATIC_CONTEXT,
 } from '@nestjs/core/internal';
+import { isObservable, type Observable } from 'rxjs';
 import { MESSAGE_METADATA, PARAM_ARGS_METADATA } from '../constants.js';
 import { WsException } from '../errors/ws-exception.js';
 import { WsParamsFactory } from '../factories/ws-params-factory.js';
@@ -42,6 +44,11 @@ export interface WsHandlerMetadata {
     inquirerId?: string,
   ) => WsParamProperties[];
 }
+
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  value !== null &&
+  (typeof value === 'object' || typeof value === 'function') &&
+  typeof (value as PromiseLike<unknown>).then === 'function';
 
 export class WsContextCreator {
   private readonly contextUtils = new ContextUtils();
@@ -126,30 +133,47 @@ export class WsContextCreator {
 
     const handler = (initialArgs: unknown[], args: unknown[]) => async () => {
       if (fnApplyPipes) {
-        await fnApplyPipes(initialArgs, ...args);
+        const pendingPipes = fnApplyPipes(initialArgs, ...args);
+        pendingPipes && (await pendingPipes);
         return callback.apply(instance, initialArgs);
       }
       return callback.apply(instance, args);
     };
     const targetPattern = this.reflectCallbackPattern(callback);
-    return this.wsProxy.create(
-      async (...args: unknown[]) => {
-        // The pattern is already appended by `WsProxy` before this callback runs,
-        // so it is the last element of `args` at this point.
-        const initialArgs = this.contextUtils.createNullArray(argsLength);
-        fnCanActivate && (await fnCanActivate(args));
+    // The guards, interceptors, the handler and the exception filters of a
+    // message run in an async scope of its own (see runInMessageScope)
+    return runInMessageScope(
+      this.wsProxy.create(
+        async (...args: unknown[]) => {
+          // The pattern is already appended by `WsProxy` before this callback runs,
+          // so it is the last element of `args` at this point.
+          const initialArgs = this.contextUtils.createNullArray(argsLength);
+          fnCanActivate && (await fnCanActivate(args));
 
-        return this.interceptorsConsumer.intercept(
-          interceptors,
-          args,
-          instance,
-          callback,
-          handler(initialArgs, args),
-          contextType,
-        );
-      },
-      exceptionHandler,
-      targetPattern,
+          const next = handler(initialArgs, args);
+          if (isEmptyArray(interceptors)) {
+            return next();
+          }
+          const result$ = (await this.interceptorsConsumer.intercept(
+            interceptors,
+            args,
+            instance,
+            callback,
+            async () => {
+              const result = await next();
+              if (isObservable(result)) {
+                this.wsProxy.releaseArgs(result$);
+              }
+              return result;
+            },
+            contextType,
+          )) as Observable<unknown>;
+          this.wsProxy.keepArgs(result$, args);
+          return result$;
+        },
+        exceptionHandler,
+        targetPattern,
+      ),
     );
   }
 
@@ -282,29 +306,44 @@ export class WsContextCreator {
   public createPipesFn(
     pipes: PipeTransform[],
     paramsOptions: (ParamProperties & { metatype?: unknown })[],
-  ) {
-    const pipesFn = async (args: unknown[], ...params: unknown[]) => {
-      const resolveParamValue = async (
-        param: ParamProperties & { metatype?: unknown },
-      ) => {
-        const {
-          index,
-          extractValue,
-          type,
-          data,
-          metatype,
-          pipes: paramPipes,
-          schema,
-        } = param;
-        const value = extractValue(...params);
+  ):
+    | ((args: unknown[], ...params: unknown[]) => Promise<unknown> | undefined)
+    | null {
+    if (!paramsOptions.length) {
+      return null;
+    }
+    // Which pipes a param runs through is fixed for the handler, so it is
+    // worked out once here rather than on every call.
+    const params = paramsOptions.map(
+      ({
+        index,
+        extractValue,
+        type,
+        data,
+        metatype,
+        pipes: paramPipes,
+        schema,
+      }) => ({
+        index,
+        extractValue,
+        metadata: { metatype, type, data, schema } as ArgumentMetadata,
+        pipes: pipes.concat(paramPipes),
+      }),
+    );
 
-        args[index] = await this.getParamValue(
-          value,
-          { metatype, type, data, schema } as ArgumentMetadata,
-          pipes.concat(paramPipes),
-        );
-      };
-      const pending = paramsOptions.map(resolveParamValue);
+    const applyPipes = async (
+      args: unknown[],
+      param: (typeof params)[number],
+      value: unknown,
+    ) => {
+      args[param.index] = await this.getParamValue(
+        value,
+        param.metadata,
+        param.pipes,
+      );
+    };
+
+    const settle = async (pending: Promise<void>[]) => {
       try {
         await Promise.all(pending);
       } catch (err) {
@@ -316,7 +355,28 @@ export class WsContextCreator {
         throw err;
       }
     };
-    return paramsOptions.length ? pipesFn : null;
+
+    return (args: unknown[], ...extractArgs: unknown[]) => {
+      // A value no pipe runs on is final once extracted and needs no promise,
+      // unless it is a thenable, which getParamValue() has always settled.
+      // The rest, and any extractor that throws, go through one
+      // Promise.all() in param order, as before.
+      let pending: Promise<void>[] | undefined;
+      for (let i = 0; i < params.length; i++) {
+        const param = params[i];
+        try {
+          const value = param.extractValue(...extractArgs);
+          if (param.pipes.length > 0 || isThenable(value)) {
+            (pending ??= []).push(applyPipes(args, param, value));
+          } else {
+            args[param.index] = value;
+          }
+        } catch (err) {
+          (pending ??= []).push(Promise.reject(err));
+        }
+      }
+      return pending && settle(pending);
+    };
   }
 
   public async getParamValue<T>(
@@ -328,4 +388,22 @@ export class WsContextCreator {
       ? value
       : this.pipesConsumer.apply(value, metadata, pipes);
   }
+}
+
+/**
+ * Runs a gateway message (guards, interceptors, the handler and the exception
+ * filters) in an async scope of its own. Node.js emits the messages of one
+ * connection in one async resource, and with the async_hooks-based
+ * AsyncLocalStorage (the default before Node.js 24) a store that a guard
+ * enters with `enterWith()` before its first await would otherwise stay
+ * current for the next message of that connection. Stores entered before the
+ * message (e.g. by a connection hook) are still seen in it.
+ */
+function runInMessageScope<T extends (...args: any[]) => any>(fn: T): T {
+  return ((...args: Parameters<T>) =>
+    new AsyncResource('nest-ws-message').runInAsyncScope(
+      fn,
+      undefined,
+      ...args,
+    )) as T;
 }

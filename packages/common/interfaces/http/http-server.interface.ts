@@ -111,7 +111,10 @@ export interface RouteMatchingOptions {
    * Whether the text that follows a parameter in its path segment (`.png` in
    * `/reports/:id.png`) is matched as written even when `caseSensitive` is
    * `false`, as find-my-way does: `/reports/7.PNG` is then served by another
-   * route. Defaults to `false`.
+   * route. Such a router takes the parameters from the path as written and
+   * matches everything else in the lower-cased path, so no exclusion applies
+   * to a path that lower-casing makes longer (one with U+0130): the router
+   * may serve it with another route. Defaults to `false`.
    */
   caseSensitiveParamSuffix?: boolean;
 }
@@ -734,6 +737,17 @@ export interface HttpServer<
    * `(method, path)` registrations itself.
    */
   isRouteOrderSensitive?(): boolean;
+  /**
+   * Tells the core whether a route handler carries constraints of the
+   * underlying router (e.g., Fastify's `@RouteConstraints()`), which let two
+   * routes share a method and path. The core does not compare such
+   * constraints: when the route conflict policy finds duplicate routes and
+   * either of them has constraints, the core registers both and leaves the
+   * pair to the router. Defaults to `false` when not implemented.
+   *
+   * @param handler The controller method the route was declared on.
+   */
+  hasRouteConstraints?(handler: Function): boolean;
   /**
    * Tells the core how the underlying router matches request paths, so that
    * the routes excluded with `MiddlewareConsumer.exclude()` are matched the

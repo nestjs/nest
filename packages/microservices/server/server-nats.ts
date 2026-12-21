@@ -1,4 +1,9 @@
-import { isObject, isUndefined } from '@nestjs/common/internal';
+import {
+  isFunction,
+  isObject,
+  isPlainObject,
+  isUndefined,
+} from '@nestjs/common/internal';
 import { EventEmitter } from 'events';
 import { NATS_DEFAULT_URL, NO_MESSAGE_HANDLER } from '../constants.js';
 import { NatsContext } from '../ctx-host/nats.context.js';
@@ -30,6 +35,13 @@ import { Server } from './server.js';
 type Client = any;
 type NatsMsg = any;
 type Subscription = any;
+type EncodableHeaders = { encode(): Uint8Array };
+
+let natsPackage = {} as any;
+
+const isEncodable = (headers: unknown): headers is EncodableHeaders =>
+  isObject(headers) &&
+  typeof (headers as EncodableHeaders).encode === 'function';
 
 /**
  * @publicApi
@@ -41,10 +53,11 @@ export class ServerNats<
   public transportId: TransportId = Transport.NATS;
 
   private natsClient: Client;
+  private closeCount = 0;
   protected statusEventEmitter = new EventEmitter<{
     [key in keyof NatsEvents]: Parameters<NatsEvents[key]>;
   }>();
-  private readonly subscriptions: Subscription[] = [];
+  private subscriptions: Subscription[] = [];
 
   constructor(private readonly options: Required<NatsOptions>['options']) {
     super();
@@ -56,8 +69,15 @@ export class ServerNats<
   public async listen(
     callback: (err?: unknown, ...optionalParams: unknown[]) => void,
   ) {
+    const closeCount = this.closeCount;
     try {
-      this.natsClient = await this.createNatsClient();
+      const natsClient = await this.createNatsClient();
+      if (this.closeCount !== closeCount) {
+        await natsClient.close().catch(() => {});
+        callback(new Error('Connection closed'));
+        return;
+      }
+      this.natsClient = natsClient;
 
       this._status$.next(NatsStatus.CONNECTED as S);
       this.handleStatusUpdates(this.natsClient).catch(err =>
@@ -94,26 +114,66 @@ export class ServerNats<
   }
 
   public async close() {
+    this.closeCount++;
     if (!this.natsClient) {
+      this.statusEventEmitter.removeAllListeners();
       return;
     }
     const graceful = this.getOptionsProp(this.options, 'gracefulShutdown');
     if (graceful) {
-      this.subscriptions.forEach(sub => sub.unsubscribe());
-      await this.waitForHandlersInFlight(
+      // Both waits share one deadline, so that "close()" ends within the
+      // grace period (e.g. sized to fit a termination window)
+      const gracePeriod = this.normalizeGracePeriod(
         this.getOptionsProp(this.options, 'gracePeriod'),
       );
+      const deadline = Date.now() + gracePeriod;
+      await this.stopReceivingMessages(gracePeriod);
+      const remaining = deadline - Date.now();
+      if (remaining > 0) {
+        await this.waitForHandlersInFlight(remaining);
+      }
     }
     // Reset first, so that the status updates do not take this close for a
     // connection that gave up
     const natsClient = this.natsClient;
     this.natsClient = null;
-    await natsClient?.close();
-    this.statusEventEmitter.removeAllListeners();
+    this.subscriptions = [];
+    try {
+      await natsClient?.close();
+    } finally {
+      this.statusEventEmitter.removeAllListeners();
+    }
+  }
+
+  // Draining, unlike unsubscribing, still delivers the messages the server
+  // routed to a subscription before it processed the unsubscription. It ends
+  // with a round trip to the server, which a client that is reconnecting may
+  // not complete, so it is not waited for longer than "timeout".
+  private async stopReceivingMessages(timeout: number) {
+    const subscriptions = this.subscriptions;
+    this.subscriptions = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeout);
+    });
+    await Promise.race([
+      Promise.all(
+        subscriptions.map(async sub => {
+          try {
+            await sub.drain();
+          } catch {
+            // A subscription of a closed connection cannot be drained, and
+            // receives nothing either way.
+          }
+        }),
+      ),
+      timedOut,
+    ]);
+    clearTimeout(timer);
   }
 
   public async createNatsClient(): Promise<Client> {
-    const natsPackage = await this.loadPackage(
+    natsPackage = await this.loadPackage(
       '@nats-io/transport-node',
       ServerNats.name,
       () => import('@nats-io/transport-node'),
@@ -160,6 +220,15 @@ export class ServerNats<
       return this.handleEvent(channel, message, natsCtx);
     }
     this.assertValidPacketId((message as IncomingRequest).id);
+    if (replyTo?.includes('\uFFFD')) {
+      // nats.js decodes the reply subject leniently, so invalid UTF-8 arrives
+      // as replacement characters. Encoded again, the subject is not the one
+      // the requester waits on, and three times longer, which can exceed what
+      // the NATS server accepts and make it close the connection.
+      return this.logger.error(
+        `The reply subject of the request is not valid UTF-8, so it cannot be answered and has been dropped. Subscription: ${channel}`,
+      );
+    }
     const publish = this.getPublisher(
       natsMsg,
       (message as IncomingRequest).id,
@@ -196,6 +265,20 @@ export class ServerNats<
       async () =>
         this.transformToObservable(await handler(message.data, natsCtx)),
       publish,
+    );
+  }
+
+  private isSentAsIdAlone(response: Record<string, any>) {
+    const value =
+      response.response instanceof NatsRecord
+        ? response.response.data
+        : response.response;
+    const isDroppedByJson = (val: unknown) =>
+      isUndefined(val) || isFunction(val) || typeof val === 'symbol';
+    return (
+      isDroppedByJson(value) &&
+      isDroppedByJson(response.err) &&
+      isUndefined(response.isDisposed)
     );
   }
 
@@ -278,11 +361,17 @@ export class ServerNats<
     if (natsMsg.reply) {
       return (response: any) => {
         Object.assign(response, { id });
+        if (this.isSentAsIdAlone(response)) {
+          // A reply that JSON reduces to its id ("undefined" among the values
+          // of a stream) would not read as a reply, but as an event for the
+          // handler of the subject the requester named
+          response.isDisposed = false;
+        }
         const outgoingResponse: NatsRecord =
           this.serializer.serialize(response);
 
         return natsMsg.respond(outgoingResponse.data, {
-          headers: outgoingResponse.headers,
+          headers: this.toMsgHdrs(outgoingResponse.headers),
         });
       };
     }
@@ -291,6 +380,24 @@ export class ServerNats<
     // Method returns a noop function instead
 
     return () => {};
+  }
+
+  /**
+   * nats.js encodes the headers of a publish with "MsgHdrs.encode()", and a
+   * record's headers are whatever "setHeaders()" was given. A plain object
+   * without "encode()" is copied into a "MsgHdrs", as "ClientNats" does before
+   * a request. Anything else is sent as it is, so a "MsgHdrs" keeps its
+   * repeated values and a custom encoder its bytes.
+   */
+  private toMsgHdrs(recordHeaders: unknown) {
+    if (isEncodable(recordHeaders) || !isPlainObject(recordHeaders)) {
+      return recordHeaders;
+    }
+    const headers = natsPackage.headers();
+    for (const [key, value] of Object.entries(recordHeaders)) {
+      headers.set(key, value as string);
+    }
+    return headers;
   }
 
   public async handleStatusUpdates(client: Client) {

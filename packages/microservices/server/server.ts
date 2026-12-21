@@ -20,6 +20,7 @@ import {
 import {
   DEFAULT_GRACE_PERIOD,
   EVENT_HANDLER_REPLY_DEPRECATED,
+  MAX_TIMEOUT,
   NO_EVENT_HANDLER,
   UNSERIALIZABLE_PATTERN,
 } from '../constants.js';
@@ -50,6 +51,7 @@ import {
 } from '../utils/index.js';
 import { ITransportServer, Logger, type LoggerService } from '@nestjs/common';
 import {
+  isFunction,
   isNil,
   isNumber,
   isString,
@@ -66,9 +68,6 @@ const JSON_TEXT = /^\s*(?:[{["\-\d]|(?:true|false|null)\s*$)/;
 // Far longer than the route of any pattern within the limits of a route, and
 // short enough for parsing it to stay cheap
 const MAX_JSON_PATTERN_LENGTH = 1024 * 1024;
-// The longest delay setTimeout() supports: it fires a longer one (e.g.
-// Infinity) after 1 ms instead
-const MAX_TIMEOUT = 2 ** 31 - 1;
 
 /**
  * @publicApi
@@ -102,7 +101,7 @@ export abstract class Server<
     transportId: Transport | symbol,
     context: BaseRpcContext,
     done: () => Promise<any>,
-  ) => void = (
+  ) => Promise<any> | void = (
     transportId: Transport | symbol,
     context: BaseRpcContext,
     done: () => Promise<any>,
@@ -162,14 +161,17 @@ export abstract class Server<
   }
 
   /**
-   * Sets a hook that will be called when processing starts.
+   * Sets a hook that will be called when processing starts. The hook calls
+   * `done` to handle the message, and should return the promise `done`
+   * returns, which the transport waits for and which rejects when handling
+   * fails, e.g. `(transportId, context, done) => als.run(store, done)`.
    */
   public setOnProcessingStartHook(
     hook: (
       transportId: Transport | symbol,
       context: unknown,
       done: () => Promise<any>,
-    ) => void,
+    ) => Promise<any> | void,
   ): void {
     this.onProcessingStartHook = hook;
   }
@@ -394,20 +396,43 @@ export abstract class Server<
     fn: (runEndHook: () => void) => Promise<void>,
     endHookContext: BaseRpcContext = context,
   ) {
-    return this.onProcessingStartHook(this.transportId!, context, async () => {
-      const settleHandlerInFlight = this.trackHandlerInFlight();
-      const runEndHook = this.createProcessingEndHookRunner(endHookContext);
-      const end = () => {
-        runEndHook();
-        settleHandlerInFlight();
-      };
-      try {
-        await fn(end);
-      } catch (err) {
-        end();
-        throw err;
-      }
-    });
+    let handling: Promise<void> | undefined;
+    let isHandlingDropped = false;
+    const result = this.onProcessingStartHook(
+      this.transportId!,
+      context,
+      () => {
+        handling = (async () => {
+          const settleHandlerInFlight = this.trackHandlerInFlight();
+          const runEndHook = this.createProcessingEndHookRunner(endHookContext);
+          const end = () => {
+            runEndHook();
+            settleHandlerInFlight();
+          };
+          try {
+            await fn(end);
+          } catch (err) {
+            end();
+            throw err;
+          }
+        })();
+        if (isHandlingDropped) {
+          // Nothing waits for it, so a failure would be an unhandled rejection
+          handling.catch(err => this.logger.error(err));
+        }
+        return handling;
+      },
+    );
+    if (isFunction((result as any)?.then)) {
+      return result;
+    }
+    // A hook that does not return the promise of "done" (its type used to
+    // say it returns nothing) leaves the transport nothing to wait for
+    if (handling) {
+      return handling;
+    }
+    isHandlingDropped = true;
+    return result;
   }
 
   /**
@@ -429,15 +454,7 @@ export abstract class Server<
     if (this.handlersInFlight === 0) {
       return Promise.resolve();
     }
-    // A value that is not a number (NaN, "10s") gets the default period
-    // rather than none, and a longer one than setTimeout() supports (e.g.
-    // Infinity, to wait until the handlers are done) is capped
-    const timeout = Math.min(
-      isNil(gracePeriod) || isNaN(gracePeriod)
-        ? DEFAULT_GRACE_PERIOD
-        : gracePeriod,
-      MAX_TIMEOUT,
-    );
+    const timeout = this.normalizeGracePeriod(gracePeriod);
     return new Promise<void>(resolve => {
       const stopWaiting = () => {
         clearTimeout(timer);
@@ -447,6 +464,22 @@ export abstract class Server<
       const timer = setTimeout(stopWaiting, timeout);
       this.handlersInFlightListeners.add(stopWaiting);
     });
+  }
+
+  /**
+   * Reads `gracePeriod` the same way for every transport: a value that is not
+   * a number (NaN, "10s") gets the default period rather than none, a string
+   * such as "5000" (e.g. from an environment variable) is a number, and a
+   * longer one than a timer supports (e.g. Infinity, to wait until the
+   * handlers are done) is capped.
+   */
+  protected normalizeGracePeriod(gracePeriod: unknown): number {
+    return Math.min(
+      isNil(gracePeriod) || isNaN(gracePeriod as number)
+        ? DEFAULT_GRACE_PERIOD
+        : Number(gracePeriod),
+      MAX_TIMEOUT,
+    );
   }
 
   /**
@@ -531,7 +564,10 @@ export abstract class Server<
     prop: Attribute,
     defaultValue: DefaultValue = undefined as DefaultValue,
   ) {
-    return obj && prop in obj ? (obj as any)[prop] : defaultValue;
+    // An option set to undefined (e.g. from an unset environment variable)
+    // takes the default, as an option that is left out does
+    const value = obj ? (obj as any)[prop] : undefined;
+    return value === undefined ? defaultValue : value;
   }
 
   protected handleError(error: string) {
@@ -593,7 +629,9 @@ export abstract class Server<
       // Parsing a longer one would cost many times its size, only for its
       // route to say that it exceeds the limits of a route
       validPattern =
-        pattern.length <= MAX_JSON_PATTERN_LENGTH && JSON_TEXT.test(pattern)
+        typeof pattern === 'string' &&
+        pattern.length <= MAX_JSON_PATTERN_LENGTH &&
+        JSON_TEXT.test(pattern)
           ? JSON.parse(pattern)
           : pattern;
     } catch (error) {

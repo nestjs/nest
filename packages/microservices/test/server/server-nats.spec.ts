@@ -62,6 +62,32 @@ describe('ServerNats', () => {
       await server.listen(callbackSpy as any);
       await vi.waitFor(() => expect(logErrorSpy).toHaveBeenCalledWith(error));
     });
+    it('should close the created client and skip startup when closed before createNatsClient resolves', async () => {
+      let resolveClient!: (value: any) => void;
+      const pendingClient = {
+        close: vi.fn().mockResolvedValue(undefined),
+        status: vi.fn().mockReturnValue({
+          async *[Symbol.asyncIterator]() {},
+        }),
+      };
+      vi.spyOn(server, 'createNatsClient').mockImplementation(
+        () =>
+          new Promise(resolve => {
+            resolveClient = resolve;
+          }),
+      );
+      const startSpy = vi.spyOn(server, 'start').mockImplementation(() => {});
+
+      const listenPromise = server.listen(callbackSpy as any);
+      await server.close();
+      resolveClient(pendingClient);
+      await listenPromise;
+
+      expect(pendingClient.close).toHaveBeenCalledOnce();
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(untypedServer.natsClient).toBeUndefined();
+      expect(callbackSpy).toHaveBeenCalledWith(expect.any(Error));
+    });
   });
   describe('close', () => {
     const natsClient = { close: vi.fn() };
@@ -74,10 +100,13 @@ describe('ServerNats', () => {
     });
 
     describe('when "gracefulShutdown" is true', () => {
-      let subscriptions: Array<{ unsubscribe: ReturnType<typeof vi.fn> }>;
+      let subscriptions: Array<{ drain: ReturnType<typeof vi.fn> }>;
       beforeEach(() => {
         natsClient.close.mockClear();
-        subscriptions = [{ unsubscribe: vi.fn() }, { unsubscribe: vi.fn() }];
+        subscriptions = [
+          { drain: vi.fn().mockResolvedValue(undefined) },
+          { drain: vi.fn().mockResolvedValue(undefined) },
+        ];
         untypedServer.subscriptions = subscriptions;
         untypedServer.options.gracefulShutdown = true;
       });
@@ -85,29 +114,61 @@ describe('ServerNats', () => {
         vi.useRealTimers();
       });
 
-      it('should unsubscribe all subscriptions', async () => {
+      it('should drain all subscriptions', async () => {
         await server.close();
         for (const subscription of subscriptions) {
-          expect(subscription.unsubscribe).toHaveBeenCalledOnce();
+          expect(subscription.drain).toHaveBeenCalledOnce();
         }
+        expect(untypedServer.subscriptions).toEqual([]);
       });
 
-      it('should unsubscribe, wait for the handlers in flight, then close the connection', async () => {
+      it('should drain, wait for the handlers in flight, then close the connection', async () => {
+        let drained = false;
+        subscriptions[1].drain.mockImplementation(async () => {
+          await Promise.resolve();
+          drained = true;
+        });
         const waitSpy = vi
           .spyOn(untypedServer, 'waitForHandlersInFlight')
-          .mockResolvedValue(undefined);
+          .mockImplementation(async () => {
+            expect(drained).toBe(true);
+          });
 
         await server.close();
 
-        const [unsubscribed] =
-          subscriptions[1].unsubscribe.mock.invocationCallOrder;
         const [waited] = waitSpy.mock.invocationCallOrder;
         const [closed] = natsClient.close.mock.invocationCallOrder;
-        expect(unsubscribed).toBeLessThan(waited);
+        expect(waitSpy).toHaveBeenCalledOnce();
         expect(waited).toBeLessThan(closed);
       });
 
+      it('should close the connection when a subscription cannot be drained', async () => {
+        subscriptions[0].drain.mockRejectedValue(
+          new Error('subscription is already closed'),
+        );
+
+        await server.close();
+
+        expect(subscriptions[1].drain).toHaveBeenCalledOnce();
+        expect(natsClient.close).toHaveBeenCalledOnce();
+      });
+
+      it('should not wait for a drain longer than "gracePeriod"', async () => {
+        vi.useFakeTimers();
+        untypedServer.options.gracePeriod = 500;
+        subscriptions[0].drain.mockReturnValue(new Promise(() => {}));
+
+        const closing = server.close();
+        await vi.advanceTimersByTimeAsync(499);
+        expect(natsClient.close).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await closing;
+        expect(natsClient.close).toHaveBeenCalledOnce();
+      });
+
       it('should wait for "gracePeriod" at most', async () => {
+        vi.useFakeTimers();
         const waitSpy = vi
           .spyOn(untypedServer, 'waitForHandlersInFlight')
           .mockResolvedValue(undefined);
@@ -155,6 +216,53 @@ describe('ServerNats', () => {
         expect(natsClient.close).toHaveBeenCalledOnce();
       });
 
+      describe('when both the drain and a handler are slow', () => {
+        const startStuckHandler = () => {
+          untypedServer.messageHandlers = new Map([
+            [
+              'stuck',
+              Object.assign(() => new Promise<void>(() => {}), {
+                isEventHandler: true,
+              }),
+            ],
+          ]);
+          void server.handleEvent(
+            'stuck',
+            { pattern: 'stuck', data: null },
+            new BaseRpcContext([]),
+          );
+        };
+
+        it('should close within one "gracePeriod"', async () => {
+          vi.useFakeTimers();
+          untypedServer.options.gracePeriod = 1000;
+          subscriptions[0].drain.mockReturnValue(
+            new Promise(resolve => setTimeout(resolve, 600)),
+          );
+          startStuckHandler();
+
+          const closing = server.close();
+          await vi.advanceTimersByTimeAsync(999);
+          expect(natsClient.close).not.toHaveBeenCalled();
+
+          await vi.advanceTimersByTimeAsync(1);
+          await closing;
+          expect(natsClient.close).toHaveBeenCalledOnce();
+        });
+
+        it('should not wait for the handlers once the drain took the whole "gracePeriod"', async () => {
+          vi.useFakeTimers();
+          untypedServer.options.gracePeriod = 1000;
+          subscriptions[0].drain.mockReturnValue(new Promise(() => {}));
+          startStuckHandler();
+
+          const closing = server.close();
+          await vi.advanceTimersByTimeAsync(1000);
+          await closing;
+          expect(natsClient.close).toHaveBeenCalledOnce();
+        });
+      });
+
       it('should close after "gracePeriod" when a handler is still running', async () => {
         vi.useFakeTimers();
         untypedServer.options.gracePeriod = 5000;
@@ -184,16 +292,17 @@ describe('ServerNats', () => {
 
     describe('when "gracefulShutdown" is false', () => {
       const subscriptions = [
-        { unsubscribe: vi.fn() },
-        { unsubscribe: vi.fn() },
+        { unsubscribe: vi.fn(), drain: vi.fn() },
+        { unsubscribe: vi.fn(), drain: vi.fn() },
       ];
       beforeEach(() => {
         untypedServer.subscriptions = subscriptions;
         untypedServer.options.gracefulShutdown = false;
       });
-      it('should not unsubscribe all subscriptions', async () => {
+      it('should neither drain nor unsubscribe the subscriptions', async () => {
         await server.close();
         for (const subscription of subscriptions) {
+          expect(subscription.drain).not.toHaveBeenCalled();
           expect(subscription.unsubscribe).not.toHaveBeenCalled();
         }
       });
@@ -303,6 +412,24 @@ describe('ServerNats', () => {
       vi.spyOn(server, 'getPublisher').mockImplementation(
         () => getPublisherSpy as any,
       );
+    });
+    describe('when the reply subject is not valid UTF-8', () => {
+      it('should log an error and not run the handler', async () => {
+        const handler = vi.fn();
+        untypedServer.messageHandlers = objectToMap({ [channel]: handler });
+        const loggerErrorSpy = vi
+          .spyOn(untypedServer.logger, 'error')
+          .mockImplementation(() => {});
+        // What nats.js decodes from bytes that are not UTF-8
+        const request = { ...createRequest(channel), reply: '_INBOX.\uFFFD' };
+
+        await server.handleMessage(channel, request);
+        await flush();
+
+        expect(loggerErrorSpy).toHaveBeenCalledOnce();
+        expect(handler).not.toHaveBeenCalled();
+        expect(getPublisherSpy).not.toHaveBeenCalled();
+      });
     });
     describe('when the message is a reply of a Nest server', () => {
       // The requester names the subject a reply is published on, which can
@@ -774,7 +901,62 @@ describe('ServerNats', () => {
         { headers: undefined },
       );
     });
+    describe('when JSON would reduce the reply to its id', () => {
+      const respondTo = () =>
+        ({
+          data: new Uint8Array(),
+          subject: '',
+          sid: +id,
+          respond: vi.fn(),
+          reply: 'test',
+        }) as NatsMsg;
+
+      // Otherwise it would not read as a reply where it arrives
+      it.each([
+        ['undefined', undefined],
+        ['a function', () => {}],
+        ['a record without data', new NatsRecordBuilder().build()],
+      ])('should mark a value that is %s as a reply', (_, response) => {
+        const natsMsg = respondTo();
+        server.getPublisher(natsMsg, id, context)({ response });
+
+        const [body] = (natsMsg.respond as ReturnType<typeof vi.fn>).mock
+          .calls[0];
+        expect(JSON.parse(body)).toEqual({ id, isDisposed: false });
+      });
+
+      it('should send other values as before', () => {
+        const natsMsg = respondTo();
+        server.getPublisher(natsMsg, id, context)({ response: null });
+
+        expect(natsMsg.respond).toHaveBeenCalledWith(
+          JSON.stringify({ response: null, id }),
+          { headers: undefined },
+        );
+      });
+    });
     describe('when the response is a record', () => {
+      const payload = JSON.stringify({
+        response: { value: 'test' },
+        isDisposed: true,
+        id,
+      });
+
+      beforeEach(async () => {
+        vi.spyOn(server as any, 'loadPackage').mockResolvedValue({
+          headers: createHeaders,
+          connect: vi.fn().mockResolvedValue({}),
+        });
+        await server.createNatsClient();
+      });
+
+      function replyHeaders(respond: ReturnType<typeof vi.fn>) {
+        expect(respond).toHaveBeenCalledOnce();
+        const [body, options] = respond.mock.calls[0];
+        expect(body).toBe(payload);
+        return options.headers;
+      }
+
       it(`should respond with the record data as "response" and the record headers`, () => {
         const natsMsg = {
           data: new Uint8Array(),
@@ -784,21 +966,18 @@ describe('ServerNats', () => {
           reply: 'test',
         } as NatsMsg;
         const publisher = server.getPublisher(natsMsg, id, context);
-        const headers = { key: 'value' };
+        const headers = { key: 'value', 'x-version': '1.0.0' };
         const record = new NatsRecordBuilder({ value: 'test' })
           .setHeaders(headers)
           .build();
 
         publisher({ response: record, isDisposed: true });
 
-        expect(natsMsg.respond).toHaveBeenCalledWith(
-          JSON.stringify({
-            response: { value: 'test' },
-            isDisposed: true,
-            id,
-          }),
-          { headers },
-        );
+        const sent = replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>);
+        expect(() => sent.encode()).not.toThrow();
+        expect(sent.get('key')).toBe('value');
+        expect(sent.get('x-version')).toBe('1.0.0');
+        // The caller's record keeps the object it was given.
         expect(record.headers).toBe(headers);
       });
       it(`should respond with the record sent through "send" unwrapped, with its headers, once disposed`, async () => {
@@ -819,14 +998,88 @@ describe('ServerNats', () => {
         server.send(of(record), publisher);
         await flush();
 
-        expect(natsMsg.respond).toHaveBeenCalledExactlyOnceWith(
-          JSON.stringify({
-            response: { value: 'test' },
-            isDisposed: true,
-            id,
-          }),
-          { headers },
+        const sent = replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>);
+        expect(sent.get('key')).toBe('value');
+        expect(() => sent.encode()).not.toThrow();
+      });
+      it('should encode an empty plain header object', () => {
+        const natsMsg = {
+          data: new Uint8Array(),
+          subject: '',
+          sid: +id,
+          respond: vi.fn(),
+          reply: 'test',
+        } as NatsMsg;
+        const publisher = server.getPublisher(natsMsg, id, context);
+        const record = new NatsRecordBuilder({ value: 'test' })
+          .setHeaders({})
+          .build();
+
+        publisher({ response: record, isDisposed: true });
+
+        const sent = replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>);
+        expect(sent.keys()).toEqual([]);
+        expect(() => sent.encode()).not.toThrow();
+      });
+      it('should pass a MsgHdrs through, repeated values included', () => {
+        const natsMsg = {
+          data: new Uint8Array(),
+          subject: '',
+          sid: +id,
+          respond: vi.fn(),
+          reply: 'test',
+        } as NatsMsg;
+        const publisher = server.getPublisher(natsMsg, id, context);
+        const headers = createHeaders();
+        headers.append('x-tag', 'a');
+        headers.append('x-tag', 'b');
+        const record = new NatsRecordBuilder({ value: 'test' })
+          .setHeaders(headers)
+          .build();
+
+        publisher({ response: record, isDisposed: true });
+
+        const sent = replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>);
+        expect(sent).toBe(headers);
+        expect(sent.values('x-tag')).toEqual(['a', 'b']);
+      });
+      it('should pass an object that already has encode() through', () => {
+        const natsMsg = {
+          data: new Uint8Array(),
+          subject: '',
+          sid: +id,
+          respond: vi.fn(),
+          reply: 'test',
+        } as NatsMsg;
+        const publisher = server.getPublisher(natsMsg, id, context);
+        const headers = { encode: () => new Uint8Array([1]) };
+        const record = new NatsRecordBuilder({ value: 'test' })
+          .setHeaders(headers)
+          .build();
+
+        publisher({ response: record, isDisposed: true });
+
+        expect(replyHeaders(natsMsg.respond as ReturnType<typeof vi.fn>)).toBe(
+          headers,
         );
+      });
+      it('should not publish a plain header whose value is not a string', () => {
+        const natsMsg = {
+          data: new Uint8Array(),
+          subject: '',
+          sid: +id,
+          respond: vi.fn(),
+          reply: 'test',
+        } as NatsMsg;
+        const publisher = server.getPublisher(natsMsg, id, context);
+        const record = new NatsRecordBuilder({ value: 'test' })
+          .setHeaders({ 'x-n': 1 })
+          .build();
+
+        expect(() =>
+          publisher({ response: record, isDisposed: true }),
+        ).toThrow();
+        expect(natsMsg.respond).not.toHaveBeenCalled();
       });
     });
     it(`should not call "publish" when replyTo NOT provided`, () => {

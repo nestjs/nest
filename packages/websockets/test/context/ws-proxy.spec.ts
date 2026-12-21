@@ -43,6 +43,28 @@ describe('WsProxy', () => {
       });
     });
 
+    it('should not hand the message data to the filters of a stream that errors later', async () => {
+      const handleSpy = vi
+        .spyOn(handler, 'handle')
+        .mockImplementation(() => {});
+      const client = {};
+      const proxy = routerProxy.create(
+        async () => throwError(() => new WsException('test')),
+        handler,
+        'events',
+      );
+
+      await lastValueFrom(await proxy(client, { large: 'message' }), {
+        defaultValue: undefined,
+      });
+
+      const [, host] = handleSpy.mock.calls[0];
+      const ws = host.switchToWs();
+      expect(ws.getClient()).toBe(client);
+      expect(ws.getData()).toBeUndefined();
+      expect(ws.getPattern()).toBe('events');
+    });
+
     describe('when an asynchronous exception filter handles the error', () => {
       let finishFilter: () => void;
       beforeEach(() => {

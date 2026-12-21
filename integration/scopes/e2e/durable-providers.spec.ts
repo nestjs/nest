@@ -1,6 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { ContextIdFactory } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
+import { Agent } from 'node:http';
 import request from 'supertest';
 import { DurableContextIdStrategy } from '../src/durable/durable-context-id.strategy.js';
 import { DurableModule } from '../src/durable/durable.module.js';
@@ -8,6 +9,7 @@ import { listenOnLoopback } from '../../_support/listen-on-loopback.js';
 
 describe('Durable providers', () => {
   const OVERLAP_REQUEST_COUNT = 1000;
+  const OVERLAP_SOCKET_COUNT = 100;
   let server: any;
   let app: INestApplication;
   let baseUrl: string;
@@ -26,6 +28,16 @@ describe('Durable providers', () => {
   });
 
   describe('when service is durable', () => {
+    let agent: Agent;
+
+    beforeAll(() => {
+      agent = new Agent({ keepAlive: true, maxSockets: OVERLAP_SOCKET_COUNT });
+    });
+
+    afterAll(() => {
+      agent.destroy();
+    });
+
     const performHttpCall = (
       tenantId: number,
       end: (err?: any) => void,
@@ -52,6 +64,7 @@ describe('Durable providers', () => {
     ) =>
       request(baseUrl)
         .get(endpoint)
+        .agent(agent)
         .set({ ['x-tenant-id']: String(tenantId) })
         .set({ ['x-force-error']: opts.forceError ? 'true' : 'false' });
 

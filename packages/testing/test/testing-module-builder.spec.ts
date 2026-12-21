@@ -144,6 +144,145 @@ describe('TestingModuleBuilder', () => {
     });
   });
 
+  describe('instrument', () => {
+    function createInstrument() {
+      const decorated = new WeakSet<object>();
+      return {
+        decorated,
+        instrument: {
+          instanceDecorator: (instance: unknown) => {
+            if (typeof instance === 'object' && instance !== null) {
+              decorated.add(instance);
+            }
+            return instance;
+          },
+        },
+      };
+    }
+
+    it('should decorate providers with the instanceDecorator', async () => {
+      @Injectable()
+      class Service {}
+
+      const { decorated, instrument } = createInstrument();
+      const module = await Test.createTestingModule(
+        { providers: [Service] },
+        { instrument },
+      ).compile();
+
+      expect(decorated.has(module.get(Service))).toBe(true);
+    });
+
+    it('should decorate overridden providers', async () => {
+      @Injectable()
+      class Service {}
+      @Injectable()
+      class FakeService {}
+
+      const { decorated, instrument } = createInstrument();
+      const module = await Test.createTestingModule(
+        { providers: [Service] },
+        { instrument },
+      )
+        .overrideProvider(Service)
+        .useClass(FakeService)
+        .compile();
+
+      const service = module.get(Service);
+      expect(service).toBeInstanceOf(FakeService);
+      expect(decorated.has(service)).toBe(true);
+    });
+
+    it('should decorate a provider overridden with a value', async () => {
+      @Injectable()
+      class Service {}
+      @Injectable()
+      class Dependent {
+        constructor(readonly service: Service) {}
+      }
+      const fakeService = {};
+      const decoratedFakeService = {};
+
+      const module = await Test.createTestingModule(
+        { providers: [Service, Dependent] },
+        {
+          instrument: {
+            instanceDecorator: instance =>
+              instance === fakeService ? decoratedFakeService : instance,
+          },
+        },
+      )
+        .overrideProvider(Service)
+        .useValue(fakeService)
+        .compile();
+
+      expect(module.get(Service)).toBe(decoratedFakeService);
+      expect(module.get(Dependent).service).toBe(decoratedFakeService);
+    });
+
+    it('should decorate a guard overridden with a value', async () => {
+      @Injectable()
+      class Guard {
+        canActivate() {
+          return true;
+        }
+      }
+      @Controller()
+      @UseGuards(Guard)
+      class TestController {}
+      const fakeGuard = { canActivate: () => true };
+
+      const { decorated, instrument } = createInstrument();
+      await Test.createTestingModule(
+        { controllers: [TestController] },
+        { instrument },
+      )
+        .overrideGuard(Guard)
+        .useValue(fakeGuard)
+        .compile();
+
+      expect(decorated.has(fakeGuard)).toBe(true);
+    });
+
+    it('should keep the value of an override without the option', async () => {
+      @Injectable()
+      class Service {}
+      const fakeService = {};
+
+      const module = await Test.createTestingModule({ providers: [Service] })
+        .overrideProvider(Service)
+        .useValue(fakeService)
+        .compile();
+
+      expect(module.get(Service)).toBe(fakeService);
+    });
+
+    it('should decorate request-scoped providers when they are resolved', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class RequestService {}
+
+      const { decorated, instrument } = createInstrument();
+      const module = await Test.createTestingModule(
+        { providers: [RequestService] },
+        { instrument },
+      ).compile();
+
+      expect(decorated.has(await module.resolve(RequestService))).toBe(true);
+    });
+
+    it('should not decorate anything without the option', async () => {
+      @Injectable()
+      class Service {}
+
+      const { decorated } = createInstrument();
+      const module = await Test.createTestingModule({
+        providers: [Service],
+      }).compile();
+
+      expect(decorated.has(module.get(Service))).toBe(false);
+    });
+  });
+
   describe('compile', () => {
     it('should return a TestingModule instance', async () => {
       @ModuleDecorator({})
@@ -296,6 +435,35 @@ describe('TestingModuleBuilder', () => {
       ]);
       expect(first).toBeInstanceOf(MockService);
       expect(first).not.toBe(second);
+    });
+
+    it('should support overriding a request-scoped provider with useFactory', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class OriginalService {}
+
+      @Injectable()
+      class Consumer {
+        constructor(@Inject('SERVICE') readonly service: unknown) {}
+      }
+
+      @ModuleDecorator({
+        providers: [
+          { provide: 'SERVICE', useClass: OriginalService },
+          Consumer,
+        ],
+      })
+      class TestModule {}
+
+      const mock = { mocked: true };
+      const module = await Test.createTestingModule({
+        imports: [TestModule],
+      })
+        .overrideProvider('SERVICE')
+        .useFactory({ factory: () => mock })
+        .compile();
+
+      expect(module.get('SERVICE')).toBe(mock);
+      expect(module.get(Consumer).service).toBe(mock);
     });
 
     it('should support overriding a value provider with useClass', async () => {

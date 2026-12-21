@@ -1,6 +1,7 @@
 import type {
   CookieSerializeOptions,
   HttpServer,
+  INestApplication,
   RequestMethod,
   VersioningOptions,
 } from '@nestjs/common';
@@ -36,8 +37,9 @@ import { serializeCookie } from '../helpers/cookies/serialize-cookie.js';
  *
  * Every remaining {@link HttpServer} member is declared abstract here, even
  * the ones the interface marks optional, so subclasses cannot forget them.
- * `setBaseViewsDir()`, `useBodyParser()`, `isRouteOrderSensitive()` and
- * `getRouteMatchingOptions()` are not declared on this class; implement them
+ * `setBaseViewsDir()`, `useBodyParser()`, `isRouteOrderSensitive()`,
+ * `hasRouteConstraints()` and `getRouteMatchingOptions()` are not declared on
+ * this class; implement them
  * when the platform supports them (see {@link HttpServer} for what the core
  * does when they are absent).
  *
@@ -52,6 +54,8 @@ import { serializeCookie } from '../helpers/cookies/serialize-cookie.js';
  * (e.g. `http.Server | https.Server`).
  * @typeParam TRequest - Type of the framework request object.
  * @typeParam TResponse - Type of the framework response object.
+ * @typeParam TApplication - Application type inferred by `NestFactory.create()`
+ * and `TestingModule.createNestApplication()`.
  *
  * @see [HTTP adapter](https://docs.nestjs.com/faq/http-adapter)
  *
@@ -61,7 +65,14 @@ export abstract class AbstractHttpAdapter<
   TServer = any,
   TRequest = any,
   TResponse = any,
+  TApplication extends INestApplication = INestApplication,
 > implements HttpServer<TRequest, TResponse> {
+  /**
+   * Type-only declaration of the application returned by `NestFactory.create()`
+   * and `TestingModule.createNestApplication()`.
+   */
+  declare protected readonly __nestApplicationType: TApplication;
+
   /**
    * Native HTTP server created by {@link AbstractHttpAdapter.initHttpServer}
    * and returned by {@link AbstractHttpAdapter.getHttpServer}.

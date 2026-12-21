@@ -77,7 +77,22 @@ export interface GrpcOptions {
     package: string | string[];
     protoLoader?: string;
     packageDefinition?: any;
+    /**
+     * When enabled, closing the server stops accepting calls and waits for
+     * the calls in progress to finish ("tryShutdown()"), for "gracePeriod" at
+     * most, before it cancels those still running ("forceShutdown()").
+     * Applies only to the server.
+     * @default false
+     */
     gracefulShutdown?: boolean;
+    /**
+     * With "gracefulShutdown", the longest time in milliseconds to wait for
+     * the calls in progress before cancelling those still running. Set it to
+     * 0 to cancel them at once, or to a larger value to wait longer (e.g.,
+     * for long-running streams). Applies only to the server.
+     * @default 10000
+     */
+    gracePeriod?: number;
     /**
      * Maximum number of responses of a streaming call that may wait for a
      * client that is not reading them (default: 1000). A handler's Observable
@@ -135,6 +150,9 @@ export interface TcpOptions {
      * in one go, which blocks the event loop meanwhile, and the parsed value
      * can take many times the memory of its text (about 40 bytes per
      * character for an array of small objects), so raise it with care.
+     * A packet longer than this limit is also refused before it is sent, and
+     * only the request, reply or event it carries fails, so raise it on both
+     * ends of the connection.
      */
     maxBufferSize?: number;
     /**
@@ -172,7 +190,7 @@ export interface TcpOptions {
      * reading can no longer hold its responses, up to "maxSendBufferSize",
      * in memory indefinitely. Set to 0 to disable.
      *
-     * It also bounds how long reading may stay suspended because of
+     * It also bounds how long messages may wait because of
      * "maxConcurrentMessages" with no pending message settling.
      */
     drainTimeout?: number;
@@ -181,11 +199,31 @@ export interface TcpOptions {
      * (default: 1000). A message counts from the moment it is read until its
      * handler, and the stream the handler returned, have settled. Later
      * messages wait, and once more than "maxBufferSize" characters are
-     * waiting, reading from the peer is suspended. If none of its pending
-     * messages settles for "drainTimeout" after that, the connection is
-     * dropped. Set to 0 to disable.
+     * waiting, reading from the peer is suspended. If messages wait and none
+     * of its pending messages settles for "drainTimeout", the connection is
+     * dropped, which also ends the streams still pending on it. Set to 0 to
+     * disable.
+     *
+     * A client that unsubscribes does not end the stream on the server, so a
+     * stream that never completes on its own (e.g. "interval()") keeps its
+     * slot until the connection closes. A client shared by many callers of
+     * such a pattern needs a higher limit or a connection of its own. Each
+     * pending message also keeps its parsed request in memory until it
+     * settles, so a long-lived stream should limit what its request may hold.
      */
     maxConcurrentMessages?: number;
+    /**
+     * When enabled, closing the server keeps the connections that have
+     * requests or events being handled open until those are done, for
+     * "gracePeriod" at most, and takes no further message from them. The
+     * other connections are closed right away. (default: false)
+     */
+    gracefulShutdown?: boolean;
+    /**
+     * With "gracefulShutdown", the longest time in milliseconds before every
+     * connection is closed. (default: 10000)
+     */
+    gracePeriod?: number;
   };
 }
 
@@ -212,6 +250,16 @@ export interface RedisOptions {
      */
     maxWildcardChannelLength?: number;
     /**
+     * Maximum length of a message, in characters (in bytes for a client with
+     * "returnBuffers"). The server logs and skips a larger message instead of
+     * decoding it, and the client drops a larger reply, whose request then
+     * fails only when it times out, since its id is inside the reply.
+     * Decoding JSON can take dozens of times the size of the message in
+     * memory, so a process with a small heap may need a lower limit.
+     * @default 16777216 (16 MiB)
+     */
+    maxMessageSize?: number;
+    /**
      * When enabled, closing the server first stops receiving messages, then
      * waits for the requests and events being handled, for "gracePeriod" at
      * most, before it closes its connections. (default: false)
@@ -222,6 +270,13 @@ export interface RedisOptions {
      * the requests and events being handled. (default: 10000)
      */
     gracePeriod?: number;
+    /**
+     * Applies only to the client configuration. When enabled, the client
+     * listens to ioredis's `messageBuffer` event instead of `message` so
+     * non-JSON reply payloads reach the deserializer as raw `Buffer`
+     * instances rather than UTF-8 strings. (default: false)
+     */
+    returnBuffers?: boolean;
     serializer?: Serializer;
     deserializer?: Deserializer;
   } & IORedisOptions;
@@ -256,6 +311,16 @@ export interface MqttOptions {
     };
     userProperties?: Record<string, string | string[]>;
     /**
+     * Maximum size of a message payload in bytes. The server logs and skips
+     * a larger message instead of decoding it, and the client drops a larger
+     * reply, whose request then fails only when it times out, since its id is
+     * inside the reply. Decoding JSON can take dozens of times the size of the
+     * payload in memory, so a process with a small heap may need a lower
+     * limit.
+     * @default 16777216 (16 MiB)
+     */
+    maxMessageSize?: number;
+    /**
      * Maximum number of connection attempts before the server gives up and
      * reports the failure to the bootstrap callback.
      * Applies only to the server configuration, and only to the initial
@@ -264,6 +329,22 @@ export interface MqttOptions {
      * @default -1
      */
     maxConnectionAttempts?: number;
+    /**
+     * When enabled, closing the server first stops receiving messages, then
+     * waits for the requests and events being handled, for "gracePeriod" at
+     * most, before it closes its connection. Applies only to the server
+     * configuration. With a persistent session ("clean: false", plus a
+     * "sessionExpiryInterval" on MQTT 5), unsubscribing removes the
+     * subscriptions from the session, so QoS 1 and 2 messages published to a
+     * non-shared subscription while the instance restarts are not queued for
+     * it. (default: false)
+     */
+    gracefulShutdown?: boolean;
+    /**
+     * With "gracefulShutdown", the longest time in milliseconds to wait for
+     * the requests and events being handled. (default: 10000)
+     */
+    gracePeriod?: number;
   };
 }
 
@@ -363,6 +444,28 @@ export interface RmqOptions {
      */
     noAck?: boolean;
     /**
+     * With "noAck" set to false, negatively acknowledges, without requeue, the
+     * message of an event or request handler that fails with an internal
+     * error: an exception other than an `RpcException`, which the exception
+     * filters answer with "Internal server error" (e.g. a payload that a
+     * validation pipe rejects). Such a message otherwise stays unacknowledged,
+     * holding a "prefetchCount" slot, until the channel closes, and the broker
+     * then delivers it again. The dead letter exchange of the queue receives
+     * it; without one, the broker discards it. A request is still answered
+     * with the error.
+     *
+     * An `RpcException` (e.g. a guard refusing the message) leaves the message
+     * as it is, as does a handler that succeeds: acknowledge those yourself.
+     * So does a message that has been passed to `ack`, `nack` or `reject` of
+     * its channel already, e.g. by an interceptor. A message settled in bulk
+     * ("allUpTo", "ackAll", "nackAll"), or after its handler has ended, is
+     * not seen as such: settled twice, it makes the broker close the channel,
+     * and the server stops consuming until it reconnects.
+     * Applies only to the consumer configuration.
+     * @default false
+     */
+    nackOnInternalError?: boolean;
+    /**
      * A name which the server will use to distinguish message deliveries for the consumer; mustn’t be already in use on the channel. It’s usually easier to omit this, in which case the server will create a random name and supply it in the reply.
      */
     consumerTag?: string;
@@ -394,7 +497,7 @@ export interface RmqOptions {
      */
     noAssert?: boolean;
     /**
-     * Name for the exchange. Defaults to the queue name when "wildcards" is set to true.
+     * Name for the exchange. Defaults to the queue name when "wildcards" is set to true or "exchangeType" is 'fanout'.
      * @default ''
      */
     exchange?: string;
@@ -424,8 +527,12 @@ export interface RmqOptions {
      * larger message instead of decoding it (it is negatively acknowledged,
      * without requeue, when "noAck" is false, and a request is answered with an
      * error), and the client fails the request that a larger reply answers.
-     * Decoding JSON can take dozens of times the size of the body in memory,
-     * so a process with a small heap may need a lower limit.
+     * The server also applies it to its own replies: a larger reply fails
+     * before it is published (RabbitMQ closes the channel on a message above
+     * its "max_message_size", 16 MiB by default since 4.0), and the requester
+     * gets an error instead. Decoding JSON can take dozens of times the size
+     * of the body in memory, so a process with a small heap may need a lower
+     * limit.
      * @default 16777216 (16 MiB)
      */
     maxMessageSize?: number;
@@ -436,6 +543,20 @@ export interface RmqOptions {
      * @default -1
      */
     maxConnectionAttempts?: number;
+    /**
+     * When enabled, closing the server first cancels its consumer, then waits
+     * for the requests and events being handled, for "gracePeriod" at most,
+     * before it closes its channel and its connection.
+     * Applies only to the consumer configuration.
+     * @default false
+     */
+    gracefulShutdown?: boolean;
+    /**
+     * With "gracefulShutdown", the longest time in milliseconds to wait for
+     * the requests and events being handled.
+     * @default 10000
+     */
+    gracePeriod?: number;
   };
 }
 
@@ -478,5 +599,15 @@ export interface KafkaOptions {
     deserializer?: Deserializer;
     parser?: KafkaParserConfig;
     producerOnlyMode?: boolean;
+    /**
+     * The longest time in milliseconds that closing the server waits, once
+     * its consumer has disconnected, for the requests and events still being
+     * handled (e.g., the rest of a stream that a handler returned, or a reply
+     * still being serialized or published) before it disconnects its
+     * producer. Set it to `0` to disconnect the producer without waiting.
+     * Applies only to the server.
+     * @default 10000
+     */
+    gracePeriod?: number;
   };
 }

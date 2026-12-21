@@ -8,6 +8,7 @@ import { InvalidProtoDefinitionException } from '../errors/invalid-proto-definit
 import { ChannelOptions } from '../external/grpc-options.interface.js';
 import { getGrpcPackageDefinition } from '../helpers/index.js';
 import { ClientGrpc, GrpcOptions } from '../interfaces/index.js';
+import { observeInSubscriberContext } from '../utils/observe-in-subscriber-context.utils.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
@@ -28,6 +29,33 @@ const GRPC_CANCELLED = 'Cancelled';
  */
 function getArgumentsAfterRequest(hookedArgs: any[]): any[] {
   return hookedArgs.slice(1).filter(value => !isNil(value));
+}
+
+// Header names that apply to one HTTP/2 connection, not to a request
+const CONNECTION_HEADERS = new Set([
+  'connection',
+  'http2-settings',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+/**
+ * Throws for a metadata entry that `Metadata#set` accepts but Node.js refuses
+ * when the call opens its HTTP/2 stream: a connection-specific header name, a
+ * colon after the first character of the name, or a list of values.
+ * `@grpc/grpc-js` takes that refusal for a broken connection: it drops the
+ * connection every call of the client shares and tries the call again.
+ */
+function assertSendableMetadataEntry(key: string, value: unknown) {
+  const name = key.toLowerCase();
+  if (CONNECTION_HEADERS.has(name) || name.indexOf(':') > 0) {
+    throw new Error(`Metadata key "${key}" cannot be sent over HTTP/2`);
+  }
+  if (Array.isArray(value)) {
+    throw new Error(`Metadata value for key "${key}" must not be a list`);
+  }
 }
 
 // To enable type safety for gRPC. This cant be uncommented by default
@@ -242,7 +270,7 @@ export class ClientGrpcProxy
           call.cancel();
         };
       });
-      return stream;
+      return observeInSubscriberContext(stream);
     };
   }
 
@@ -294,7 +322,7 @@ export class ClientGrpcProxy
               call.cancel();
             }
           };
-        });
+        }).pipe(observeInSubscriberContext);
       }
       return new Observable(observer => {
         const callArgs = this.applyDispatchHook(client, methodName, args);
@@ -315,7 +343,7 @@ export class ClientGrpcProxy
             call.cancel();
           }
         };
-      });
+      }).pipe(observeInSubscriberContext);
     };
   }
 
@@ -390,6 +418,7 @@ export class ClientGrpcProxy
       ? maybeMetadata.clone()
       : new grpcPackage.Metadata();
     for (const [key, value] of Object.entries(packet.metadata)) {
+      assertSendableMetadataEntry(key, value);
       if (metadata.get(key).length === 0) {
         metadata.set(key, value);
       }

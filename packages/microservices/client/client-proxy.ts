@@ -30,6 +30,7 @@ import { ProducerDeserializer } from '../interfaces/deserializer.interface.js';
 import { ProducerSerializer } from '../interfaces/serializer.interface.js';
 import { IdentitySerializer } from '../serializers/identity.serializer.js';
 import { transformPatternToRoute } from '../utils/index.js';
+import { observeInSubscriberContext } from '../utils/observe-in-subscriber-context.utils.js';
 import { isNil } from '@nestjs/common/internal';
 
 /**
@@ -99,6 +100,7 @@ export abstract class ClientProxy<
             return this.publish(this.createPacket(pattern, data), callback);
           }),
       ),
+      observeInSubscriberContext,
     );
   }
 
@@ -235,7 +237,10 @@ export abstract class ClientProxy<
     prop: Attribute,
     defaultValue: DefaultValue = undefined as DefaultValue,
   ) {
-    return obj && prop in obj ? (obj as any)[prop] : defaultValue;
+    // An option set to undefined (e.g. from an unset environment variable)
+    // takes the default, as an option that is left out does
+    const value = obj ? (obj as any)[prop] : undefined;
+    return value === undefined ? defaultValue : value;
   }
 
   protected normalizePattern(pattern: MsPattern): string {

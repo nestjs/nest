@@ -214,4 +214,15 @@ describe('stripProtoKeys', () => {
       });
     });
   });
+
+  it('should keep the visited objects in a Set rather than a WeakSet', () => {
+    // A WeakSet slows down sharply past a couple of million objects
+    const weakSetAdd = vi.spyOn(WeakSet.prototype, 'add');
+    try {
+      stripProtoKeys({ a: [{ b: {} }, [{}]] });
+      expect(weakSetAdd).not.toHaveBeenCalled();
+    } finally {
+      weakSetAdd.mockRestore();
+    }
+  });
 });

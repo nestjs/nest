@@ -41,5 +41,16 @@ describe('OnModuleInit', () => {
 
       expect(hookSpy).toHaveBeenCalled();
     });
+
+    it('should call "onModuleInit" once for an instance given to several providers', async () => {
+      moduleRef.addProvider({
+        provide: 'SAMPLE_PROVIDER_ALIAS',
+        useValue: sampleProvider,
+      });
+      const hookSpy = vi.spyOn(sampleProvider, 'onModuleInit');
+      await callModuleInitHook(moduleRef);
+
+      expect(hookSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

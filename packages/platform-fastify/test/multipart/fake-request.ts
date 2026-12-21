@@ -54,7 +54,7 @@ function createFileStream(part: FakePart, abortError: Error) {
  */
 export function createFakeRequest(
   parts: FakePart[],
-  { multipart = true, plugin = true } = {},
+  { multipart = true, plugin = true, parsesAhead = false } = {},
 ) {
   const raw = Object.assign(new PassThrough(), {
     unpipe: vi.fn(),
@@ -62,6 +62,12 @@ export function createFakeRequest(
   raw.end();
   const req: any = Object.create(plugin ? decoratedRequest : {});
   req.raw = raw;
+  // What the plugin keeps of all the parts it has parsed, keyed by field
+  // name, and lets every part refer to: `parseAhead()` fills it.
+  const parsedFields: Record<string, FakePart> | undefined = parsesAhead
+    ? {}
+    : undefined;
+  req.parsedFields = parsedFields;
   if (plugin) {
     req.isMultipart = () => multipart;
     req.parts = vi.fn(() =>
@@ -76,6 +82,7 @@ export function createFakeRequest(
               encoding: '7bit',
               fieldnameTruncated: !!part.fieldnameTruncated,
               valueTruncated: !!part.valueTruncated,
+              fields: parsedFields,
             };
             continue;
           }
@@ -95,6 +102,7 @@ export function createFakeRequest(
             encoding: '7bit',
             mimetype: 'text/plain',
             file,
+            fields: parsedFields,
           };
           // As @fastify/multipart does: the next part is produced only once
           // the current file stream has been consumed.
@@ -134,3 +142,15 @@ export const jsonField = (fieldname: string, value: unknown): FakePart => ({
   value,
   mimetype: 'application/json',
 });
+
+/**
+ * Plays @fastify/multipart parsing `parts` (fields) from `size` bytes of the
+ * body before the parts iterator gets to them. Needs a request created with
+ * `parsesAhead`.
+ */
+export function parseAhead(req: any, parts: FakePart[], size = 64 * 1024) {
+  for (const part of parts) {
+    req.parsedFields[part.fieldname] = part;
+  }
+  req.raw.emit('data', Buffer.alloc(size));
+}

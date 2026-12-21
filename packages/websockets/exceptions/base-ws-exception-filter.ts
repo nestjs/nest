@@ -67,6 +67,13 @@ interface BaseWsExceptionFilterOptions {
    * When true, the data that caused the exception will be included in the response.
    * This is useful when you want to provide additional context to the client, or
    * when you need to associate the error with a specific request.
+   * The data is the message object as it is when the error is handled, so
+   * whatever a guard, an interceptor, a pipe or the handler wrote onto it in
+   * place is sent back too. Keep what the client should not see on the client
+   * (e.g. `client.data`) or in a copy, or set this to `false`.
+   * An error of an Observable a handler returned has no data: such a stream
+   * can run long after its message was handled, and the message is not kept
+   * for it.
    * @default true
    */
   includeCause?: boolean;

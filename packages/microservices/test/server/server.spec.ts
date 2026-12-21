@@ -32,6 +32,34 @@ describe('Server', () => {
     vi.restoreAllMocks();
   });
 
+  describe('getOptionsProp', () => {
+    it('should return the value of the prop', () => {
+      expect(server.getOptionsProp({ host: 'localhost' } as any, 'host')).toBe(
+        'localhost',
+      );
+    });
+
+    it('should return defaultValue when prop does not exist', () => {
+      expect(server.getOptionsProp({} as any, 'host', 'default-host')).toBe(
+        'default-host',
+      );
+    });
+
+    it('should return defaultValue when prop is set to undefined', () => {
+      expect(
+        server.getOptionsProp({ host: undefined } as any, 'host', 'default'),
+      ).toBe('default');
+    });
+
+    it('should return a falsy value other than undefined', () => {
+      for (const value of [null, 0, '', false]) {
+        expect(
+          server.getOptionsProp({ host: value } as any, 'host', 'default'),
+        ).toBe(value);
+      }
+    });
+  });
+
   describe('addHandler', () => {
     it(`should add handler`, () => {
       const handlerRoute = 'hello';
@@ -1055,6 +1083,26 @@ describe('Server', () => {
     });
   });
 
+  describe('normalizeGracePeriod', () => {
+    it.each([
+      [undefined, 10000],
+      [null, 10000],
+      [NaN, 10000],
+      ['10s', 10000],
+      [{}, 10000],
+      [5000, 5000],
+      ['5000', 5000],
+      [0, 0],
+      ['', 0],
+      [[], 0],
+      [-1, -1],
+      [true, 1],
+      [Infinity, 2 ** 31 - 1],
+    ])('should read %o as %o', (gracePeriod, expected) => {
+      expect(untypedServer.normalizeGracePeriod(gracePeriod)).toBe(expected);
+    });
+  });
+
   describe('runWithProcessingHooks', () => {
     const context = new BaseRpcContext([]);
 
@@ -1073,6 +1121,54 @@ describe('Server', () => {
       ).rejects.toThrow('late failure');
 
       expect(endHook).toHaveBeenCalledOnce();
+    });
+
+    it('should hand the transport the promise of "done" when the start hook does not return it', async () => {
+      untypedServer.onProcessingStartHook = (
+        _transportId: unknown,
+        _ctx: unknown,
+        done: () => Promise<void>,
+      ) => {
+        void done();
+      };
+
+      await expect(
+        untypedServer.runWithProcessingHooks(context, async () => {
+          throw new Error('handler failed');
+        }),
+      ).rejects.toThrow('handler failed');
+    });
+
+    it('should log a failure of "done" that the start hook calls later without returning it', async () => {
+      const loggerErrorSpy = vi
+        .spyOn(untypedServer.logger, 'error')
+        .mockImplementation(() => {});
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        let callDone!: () => void;
+        untypedServer.onProcessingStartHook = (
+          _transportId: unknown,
+          _ctx: unknown,
+          done: () => Promise<void>,
+        ) => {
+          callDone = () => void done();
+        };
+        const error = new Error('handler failed');
+
+        expect(
+          untypedServer.runWithProcessingHooks(context, async () => {
+            throw error;
+          }),
+        ).toBeUndefined();
+        callDone();
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(loggerErrorSpy).toHaveBeenCalledWith(error);
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
     });
 
     it('should pass the start and end hook contexts separately', async () => {

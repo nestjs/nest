@@ -43,14 +43,35 @@ export class ExceptionsHandler extends BaseExceptionFilter {
     if (types.isPromise(result)) {
       // What an async filter returns is known once it settles. Only that is
       // handled here: a filter that rejects is left as it is.
-      void result.then(value => {
-        if (this.isLeftUnanswered(value, ctx)) {
-          this.answerLeftException(exception, ctx);
-        }
-      });
+      void result.then(value =>
+        this.answerIfLeftUnanswered(value, exception, ctx),
+      );
       return true;
     }
-    return !this.isLeftUnanswered(result, ctx);
+    this.answerIfLeftUnanswered(result, exception, ctx);
+    return true;
+  }
+
+  /**
+   * A filter that answers the request itself may also return the exception
+   * (one filter shared with GraphQL, say) and write its answer a little later:
+   * `res.render()` sends from the next tick, `res.json()` after an await. So
+   * whether the request is left unanswered is decided once those have run, and
+   * the built-in filter does not answer ahead of the filter.
+   */
+  private answerIfLeftUnanswered(
+    result: unknown,
+    exception: unknown,
+    ctx: ArgumentsHost,
+  ) {
+    if (!this.isLeftUnanswered(result, ctx)) {
+      return;
+    }
+    setImmediate(() => {
+      if (this.isLeftUnanswered(result, ctx)) {
+        this.answerLeftException(exception, ctx);
+      }
+    });
   }
 
   /**

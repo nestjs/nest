@@ -4,6 +4,7 @@ export const TCP_DEFAULT_PORT = 3000;
 export const TCP_DEFAULT_HOST = 'localhost';
 export const REDIS_DEFAULT_PORT = 6379;
 export const REDIS_DEFAULT_HOST = 'localhost';
+export const REDIS_DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024; // 16 MiB
 export const NATS_DEFAULT_URL = 'nats://localhost:4222';
 export const MQTT_DEFAULT_URL = 'mqtt://localhost:1883';
 export const GRPC_DEFAULT_URL = 'localhost:5000';
@@ -15,6 +16,7 @@ export const MQTT_SEPARATOR = '/';
 export const MQTT_WILDCARD_SINGLE = '+';
 export const MQTT_WILDCARD_ALL = '#';
 export const MQTT_MAX_TOPIC_LENGTH = 65535;
+export const MQTT_DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024; // 16 MiB
 export const RMQ_DEFAULT_QUEUE = '';
 export const RMQ_DEFAULT_PREFETCH_COUNT = 0;
 export const RMQ_DEFAULT_IS_GLOBAL_PREFETCH_COUNT = false;
@@ -75,4 +77,7 @@ export const CONSUMER_CANCELLED_RMQ_MESSAGE =
 
 export const DEFAULT_GRACE_PERIOD = 10000;
 export const NATS_DEFAULT_GRACE_PERIOD = DEFAULT_GRACE_PERIOD;
+// The longest delay setTimeout() supports: it fires a longer one (e.g.
+// Infinity) after 1 ms instead
+export const MAX_TIMEOUT = 2 ** 31 - 1;
 export const UNSERIALIZABLE_PATTERN = '[UNSERIALIZABLE_PATTERN]';

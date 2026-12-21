@@ -5,8 +5,4 @@ import { Type } from '../type.interface.js';
  * @publicApi
  */
 export type InjectionToken<T = any> =
-  | string
-  | symbol
-  | Type<T>
-  | Abstract<T>
-  | Function;
+  string | symbol | Type<T> | Abstract<T> | Function;
