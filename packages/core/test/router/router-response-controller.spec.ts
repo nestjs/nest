@@ -933,6 +933,25 @@ describe('RouterResponseController', () => {
       expect(request.socket.listenerCount('close')).toBe(0);
     });
 
+    it('should stop the producer when the response finishes but the socket stays open', async () => {
+      const request = attachSocket(new PassThrough());
+      const response = new PassThrough();
+      const teardown = vi.fn();
+      const lifecycle = routerResponseController.sse(
+        new Observable(() => teardown),
+        response,
+        request as unknown as IncomingMessage,
+      );
+      await new Promise(resolve => setImmediate(resolve));
+
+      await new Promise<void>(resolve => response.end(resolve));
+
+      expect(teardown).toHaveBeenCalledOnce();
+      expect((request as any)[SSE_ABORT_CONTROLLER].signal.aborted).toBe(true);
+      expect(request.socket.listenerCount('close')).toBe(0);
+      await lifecycle;
+    });
+
     it('should cancel a producer that disconnects synchronously during subscription', async () => {
       const request = attachSocket(new PassThrough());
       const teardown = vi.fn();
