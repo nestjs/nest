@@ -90,7 +90,7 @@
     "@fastify/formbody": "9.0.2",
     "@fastify/middie": "9.4.0",
     "@fastify/multipart": "10.1.10",
-    "@fastify/static": "10.1.12",
+    "@fastify/static": "11.0.0",
     "@fastify/view": "12.0.1",
     "@grpc/grpc-js": "1.14.7",
     "@grpc/proto-loader": "0.8.1",
