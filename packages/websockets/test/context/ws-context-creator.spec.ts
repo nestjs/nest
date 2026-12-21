@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { ExecutionContextHost } from '@nestjs/core/helpers/execution-context-host.js';
 import { lastValueFrom, of, throwError } from 'rxjs';
 import { CUSTOM_ROUTE_ARGS_METADATA } from '../../../common/constants.js';
@@ -132,6 +133,71 @@ describe('WsContextCreator', () => {
 
         expect(tryActivateSpy).toHaveBeenCalled();
       });
+
+      it('should keep a store a message enters from the code that called it', async () => {
+        const storage = new AsyncLocalStorage<string>();
+        const seen: Array<string | undefined> = [];
+        vi.spyOn(guardsContextCreator, 'create').mockImplementation(
+          () =>
+            [
+              {
+                canActivate: () => {
+                  storage.enterWith('alice');
+                  return true;
+                },
+              },
+            ] as any,
+        );
+        const handler = async () => {
+          await Promise.resolve();
+          seen.push(storage.getStore());
+        };
+        const proxy = contextCreator.create(
+          instance,
+          handler as any,
+          module,
+          'test',
+        );
+        await storage.run('outer', async () => {
+          const pending = proxy(null, 'data');
+          seen.push(storage.getStore());
+          await pending;
+        });
+
+        expect(seen).toEqual(['outer', 'alice']);
+      });
+
+      it('should run the exception filters in the scope of the message', async () => {
+        const storage = new AsyncLocalStorage<string>();
+        let seenByFilter: string | undefined;
+        (wsProxy.create as any).mockRestore();
+        vi.spyOn(guardsContextCreator, 'create').mockImplementation(
+          () =>
+            [
+              {
+                canActivate: () => {
+                  storage.enterWith('alice');
+                  return false;
+                },
+              },
+            ] as any,
+        );
+        vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue({
+          handle: () => {
+            seenByFilter = storage.getStore();
+          },
+        } as any);
+        const proxy = contextCreator.create(
+          instance,
+          instance.test,
+          module,
+          'test',
+        );
+        await proxy(null, 'data');
+
+        expect(seenByFilter).toBe('alice');
+      });
+
       describe('when can not activate', () => {
         it('should throw forbidden exception', () => {
           vi.spyOn(guardsConsumer, 'tryActivate').mockImplementation(
