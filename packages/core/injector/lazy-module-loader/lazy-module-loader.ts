@@ -119,6 +119,7 @@ export class LazyModuleLoader {
         lazyModulesContainer,
         this.moduleOverrides,
       );
+      this.dependenciesScanner.addScopedEnhancersMetadata(lazyModulesContainer);
       await this.instanceLoader.createInstancesOfDependencies(
         lazyModulesContainer,
       );
