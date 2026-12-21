@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  ParseFilePipe,
   ParseFilePipeBuilder,
   Post,
   UploadedFile,
@@ -24,7 +25,7 @@ export class AppController {
   @Post('file')
   uploadFile(
     @Body() body: SampleDto,
-    @UploadedFile() file: Express.Multer.File,
+    @UploadedFile(ParseFilePipe) file: Express.Multer.File,
   ) {
     return {
       body,

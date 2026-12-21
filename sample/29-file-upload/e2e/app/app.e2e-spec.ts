@@ -29,6 +29,16 @@ describe('E2E FileTest', () => {
       });
   });
 
+  it('should reject a multipart request without a file', () => {
+    return request(app.getHttpServer())
+      .post('/file')
+      .field('name', 'test')
+      .expect(400)
+      .expect(({ body }) => {
+        expect(body.message).toBe('File is required');
+      });
+  });
+
   it('should allow for file uploads that pass validation', async () => {
     return request(app.getHttpServer())
       .post('/file/pass-validation')

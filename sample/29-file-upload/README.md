@@ -17,7 +17,7 @@ npm run start # OR npm run start:dev
 Run the following commands in another terminal from `sample/29-file-upload`.
 The `--include` option displays the HTTP status and response headers.
 
-### Upload without validation
+### Upload a required file
 
 ```sh
 curl --include http://localhost:3000/file \
@@ -70,9 +70,10 @@ omitted when no file is uploaded.
 
 ### Omit a required file
 
-The `/file/fail-validation` endpoint requires a file by default:
+Both `/file` and `/file/fail-validation` require a file:
 
 ```sh
+curl --include http://localhost:3000/file -F 'name=test'
 curl --include http://localhost:3000/file/fail-validation -F 'name=test'
 ```
 
