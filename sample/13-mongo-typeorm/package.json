@@ -25,7 +25,7 @@
     "@nestjs/typeorm": "12.0.3",
     "mongodb": "7.9.0",
     "reflect-metadata": "0.2.2",
-    "rimraf": "6.1.4",
+    "rimraf": "6.1.6",
     "rxjs": "7.8.2",
     "typeorm": "1.1.3"
   },
