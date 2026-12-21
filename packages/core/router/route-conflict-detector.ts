@@ -157,42 +157,46 @@ export class RouteConflictDetector {
   private static segmentListsCanOverlap(
     leftSegments: ComparableSegment[],
     rightSegments: ComparableSegment[],
+    leftIndex = 0,
+    rightIndex = 0,
   ): boolean {
-    const leftEndsInWildcard =
-      leftSegments[leftSegments.length - 1]?.kind === 'wildcard';
-    const rightEndsInWildcard =
-      rightSegments[rightSegments.length - 1]?.kind === 'wildcard';
-
-    // A named wildcard like `*path` requires at least one matched segment,
-    // so only the *shorter* side's trailing wildcard can absorb the
-    // difference. If the longer side has the wildcard, the other side
-    // simply does not have enough segments to ever reach that position.
-    if (leftSegments.length !== rightSegments.length) {
-      const shorterEndsInWildcard =
-        leftSegments.length < rightSegments.length
-          ? leftEndsInWildcard
-          : rightEndsInWildcard;
-      if (!shorterEndsInWildcard) {
-        return false;
-      }
+    if (
+      leftIndex === leftSegments.length ||
+      rightIndex === rightSegments.length
+    ) {
+      return (
+        leftIndex === leftSegments.length && rightIndex === rightSegments.length
+      );
     }
-
-    const sharedLength = Math.min(leftSegments.length, rightSegments.length);
-    let canOverlap = true;
-
-    leftSegments.slice(0, sharedLength).forEach((leftSegment, segmentIndex) => {
-      if (!canOverlap) return;
-      if (
-        !RouteConflictDetector.segmentsCanOverlap(
-          leftSegment,
-          rightSegments[segmentIndex],
-        )
-      ) {
-        canOverlap = false;
-      }
-    });
-
-    return canOverlap;
+    const leftSegment = leftSegments[leftIndex];
+    const rightSegment = rightSegments[rightIndex];
+    if (!RouteConflictDetector.segmentsCanOverlap(leftSegment, rightSegment)) {
+      return false;
+    }
+    // A named wildcard like `*path` matches one or more segments, wherever
+    // it appears in the path
+    return (
+      RouteConflictDetector.segmentListsCanOverlap(
+        leftSegments,
+        rightSegments,
+        leftIndex + 1,
+        rightIndex + 1,
+      ) ||
+      (leftSegment.kind === 'wildcard' &&
+        RouteConflictDetector.segmentListsCanOverlap(
+          leftSegments,
+          rightSegments,
+          leftIndex,
+          rightIndex + 1,
+        )) ||
+      (rightSegment.kind === 'wildcard' &&
+        RouteConflictDetector.segmentListsCanOverlap(
+          leftSegments,
+          rightSegments,
+          leftIndex + 1,
+          rightIndex,
+        ))
+    );
   }
 
   /**
