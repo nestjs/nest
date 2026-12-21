@@ -10,6 +10,7 @@ import {
   FastifyAdapter,
   NestFastifyApplication,
 } from '@nestjs/platform-fastify';
+import { WebSocketGateway } from '@nestjs/websockets';
 import { once } from 'events';
 import * as http from 'http';
 import * as net from 'net';
@@ -45,6 +46,13 @@ class SlowShutdownHook implements OnModuleDestroy {
 
 @Module({ imports: [AppModule], providers: [SlowShutdownHook] })
 class SlowShutdownModule {}
+
+// Its Socket.IO server closes the HTTP server before the adapter does
+@WebSocketGateway()
+class AppGateway {}
+
+@Module({ imports: [AppModule], providers: [AppGateway] })
+class GatewayModule {}
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -86,6 +94,15 @@ const requestHold = (host: string, port: number, family?: number) =>
         resolve(socket);
       })
       .on('error', () => {});
+  });
+
+const requestEvents = (port: number, agent: http.Agent) =>
+  new Promise<http.IncomingMessage>((resolve, reject) => {
+    http
+      .get({ host: '127.0.0.1', port, path: '/events', agent }, res =>
+        resolve(res.resume()),
+      )
+      .on('error', reject);
   });
 
 describe('Graceful Shutdown (Fastify)', () => {
@@ -326,4 +343,25 @@ describe('Graceful Shutdown (Fastify)', () => {
       agent.destroy();
     }
   });
+
+  it('should close soon after the shutdown hooks end an event stream, with a gateway on the same port', async () => {
+    app = await NestFactory.create<NestFastifyApplication>(
+      GatewayModule,
+      new FastifyAdapter(),
+      { logger: false },
+    );
+    await app.listen(0, '127.0.0.1');
+    const server = app.getHttpServer();
+    // close() would wait this long for the connection to idle out
+    server.keepAliveTimeout = 60_000;
+    const { port } = server.address() as net.AddressInfo;
+    const agent = new http.Agent({ keepAlive: true });
+
+    try {
+      await requestEvents(port, agent);
+      await app.close();
+    } finally {
+      agent.destroy();
+    }
+  }, 10000);
 });
