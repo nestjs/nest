@@ -684,17 +684,20 @@ export class RouterResponseController {
                   // turns a JSON.stringify error (BigInts, circular references)
                   // into an error of this pipeline, handled by catchError below,
                   // instead of a throw that leaves the stream stuck mid-write.
-                  // Fields are copied one by one, as a spread would drop the
-                  // getters of an event implemented as a class.
-                  return isNil(event.data) || isString(event.data)
-                    ? event
-                    : {
-                        type: event.type,
-                        id: event.id,
-                        retry: event.retry,
-                        comment: event.comment,
-                        data: JSON.stringify(event.data),
-                      };
+                  // A producer can reuse the event while earlier writes are
+                  // queued. Read its fields now, including getters that a
+                  // spread would skip.
+                  const { type, id, retry, comment, data } = event;
+                  return {
+                    type,
+                    id,
+                    retry,
+                    comment,
+                    data:
+                      isNil(data) || isString(data)
+                        ? data
+                        : JSON.stringify(data),
+                  };
                 }),
                 tap(message => {
                   pendingDataLength += getDataLength(message);

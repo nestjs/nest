@@ -2176,6 +2176,35 @@ data: test
       request.destroy();
     });
 
+    it('should keep each emitted value when the producer reuses an event', async () => {
+      const response = new PassThrough();
+      const request = new PassThrough();
+      let content = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => (content += chunk));
+
+      const events = new Observable<MessageEvent>(subscriber => {
+        const event = { data: '' };
+        for (const data of ['first', 'second', 'third']) {
+          event.data = data;
+          subscriber.next(event);
+        }
+        subscriber.complete();
+      });
+
+      await routerResponseController.sse(
+        events,
+        response as unknown as ServerResponse,
+        request as unknown as IncomingMessage,
+      );
+      await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+      request.destroy();
+
+      expect(content).toBe(
+        '\nid: 1\ndata: first\n\nid: 2\ndata: second\n\nid: 3\ndata: third\n\n',
+      );
+    });
+
     it('should keep the fields of an event implemented as a class with getters', async () => {
       class TypedEvent implements MessageEvent {
         constructor(readonly data: object) {}
