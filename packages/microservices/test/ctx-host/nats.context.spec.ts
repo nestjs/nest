@@ -38,6 +38,27 @@ describe('NatsContext', () => {
         'x-request-id': 'trace-1',
       });
     });
+    it('should leave out a header repeated more often than a call takes arguments', () => {
+      const headers = createHeaders();
+      headers.set('x-request-id', 'trace-1');
+      for (let i = 0; i < 500_000; i++) {
+        headers.append('x-tag', 'a');
+      }
+
+      expect(new NatsContext(['test', headers]).getMetadata()).toEqual({
+        'x-request-id': 'trace-1',
+      });
+    });
+    it('should read headers that only have "keys()" and "values()"', () => {
+      const headers = {
+        keys: () => ['x-request-id', 'x-tag'],
+        values: (key: string) => (key === 'x-tag' ? ['a', 'b'] : ['trace-1']),
+      };
+
+      expect(new NatsContext(['test', headers]).getMetadata()).toEqual({
+        'x-request-id': 'trace-1',
+      });
+    });
     it('should return undefined for a message without headers', () => {
       expect(
         new NatsContext(['test', undefined]).getMetadata(),

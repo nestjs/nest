@@ -36,8 +36,7 @@ export class InternalServerErrorException extends HttpException {
   constructor(
     objectOrError?: any,
     descriptionOrOptions:
-      | string
-      | HttpExceptionOptions = 'Internal Server Error',
+      string | HttpExceptionOptions = 'Internal Server Error',
   ) {
     const { description = 'Internal Server Error', httpExceptionOptions } =
       HttpException.extractDescriptionAndOptionsFrom(descriptionOrOptions);

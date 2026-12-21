@@ -1,0 +1,84 @@
+name: PR content guard (sweep)
+
+# Scans the open pull requests whose head commit has no "PR content guard"
+# result yet. The scan normally starts from `pr-content-guard.yml`, but that
+# file is taken from the pull request itself, so a pull request can remove or
+# rename it, and a run that awaits approval may not start the scan either.
+# This workflow only runs from the default branch, on a schedule, so a pull
+# request cannot switch it off.
+#
+# Same rules as the scan: no checkout, no package installs, and no `${{ }}`
+# expressions in `run:` scripts.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pr-content-guard-sweep
+  cancel-in-progress: false
+
+jobs:
+  find:
+    name: Find unscanned pull requests
+    # Forks have no pull requests of their own worth sweeping.
+    if: github.repository == 'nestjs/nest'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pull-requests: read
+      checks: read
+    outputs:
+      shas: ${{ steps.find.outputs.shas }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      # Scans started per sweep; the rest waits for the next one.
+      MAX_SCANS: '20'
+      # Leaves a pull request that was just pushed to its regular scan.
+      MIN_AGE_SECONDS: '600'
+    steps:
+      - name: Find head commits without a result
+        id: find
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Most recently updated first, as those are the ones being reviewed.
+          gh api --paginate "repos/$REPO/pulls?state=open&sort=updated&direction=desc&per_page=100" \
+            --jq '.[] | select((now - (.updated_at | fromdateiso8601)) >= (env.MIN_AGE_SECONDS | tonumber)) | .head.sha' |
+            awk '!seen[$0]++' > "$RUNNER_TEMP/heads.txt"
+
+          shas=()
+          while read -r sha; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
+            (( ${#shas[@]} < MAX_SCANS )) || break
+            count=$(gh api "repos/$REPO/commits/$sha/check-runs?check_name=PR%20content%20guard&per_page=1" \
+              --jq '.total_count')
+            if [[ "$count" == "0" ]]; then
+              shas+=("$sha")
+            fi
+          done < "$RUNNER_TEMP/heads.txt"
+
+          echo "Pull requests to scan: ${#shas[@]} (of $(wc -l < "$RUNNER_TEMP/heads.txt" | tr -d ' ') open)"
+          echo "shas=$(jq -cn '$ARGS.positional' --args "${shas[@]}")" >> "$GITHUB_OUTPUT"
+
+  scan:
+    name: Scan ${{ matrix.sha }}
+    needs: find
+    if: needs.find.outputs.shas != '[]' && needs.find.outputs.shas != ''
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        sha: ${{ fromJSON(needs.find.outputs.shas) }}
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    uses: ./.github/workflows/pr-content-guard-scan.yml
+    with:
+      head_sha: ${{ matrix.sha }}

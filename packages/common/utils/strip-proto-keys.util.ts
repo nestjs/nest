@@ -16,7 +16,9 @@ const BUILT_IN_TYPES = [Date, RegExp, Error, Map, Set, WeakMap, WeakSet];
  * entity with a two-way relation) is walked once instead of forever.
  */
 export function stripProtoKeys(value: any): void {
-  const visited = new WeakSet<object>();
+  // A Set rather than a WeakSet: a WeakSet slows down sharply once it holds
+  // a couple of million objects, and this one lives only for the call.
+  const visited = new Set<object>();
   const stack = [value];
 
   while (stack.length > 0) {

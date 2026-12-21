@@ -60,9 +60,22 @@ export class ParseFilePipe implements PipeTransform {
       for (const file of value) {
         await this.validate(file);
       }
+    } else if (this.isFilesByField(value)) {
+      // Files grouped by field name, as `FileFieldsInterceptor` sets them
+      // (`{ avatar: [file], documents: [file, file] }`).
+      for (const files of Object.values(value)) {
+        for (const file of files) {
+          await this.validate(file);
+        }
+      }
     } else {
       await this.validate(value);
     }
+  }
+
+  private isFilesByField(value: unknown): value is Record<string, unknown[]> {
+    // A file always has non-array properties (e.g. `fieldname`, `size`).
+    return isObject(value) && Object.values(value).every(Array.isArray);
   }
 
   private thereAreNoFilesIn(value: unknown): boolean {

@@ -40,6 +40,24 @@ describe('FileTypeValidator', () => {
       },
     );
 
+    it.each([
+      ['an empty', ''],
+      ['an undefined', undefined],
+    ])('should accept no file for %s file type', async (_, fileType) => {
+      const file = {
+        mimetype: 'image/png',
+        size: pngBuffer.length,
+        buffer: pngBuffer,
+      };
+      for (const options of [{}, { skipMagicNumbersValidation: true }]) {
+        const validator = new FileTypeValidator({
+          fileType: fileType as string,
+          ...options,
+        });
+        expect(await validator.isValid(file)).toBe(false);
+      }
+    });
+
     it('should reuse a sticky regexp for magic number validation', async () => {
       const fileType = /^image\/png$/y;
       const validator = new FileTypeValidator({ fileType });
@@ -187,7 +205,7 @@ describe('FileTypeValidator', () => {
       expect(await fileTypeValidator.isValid(requestFile)).toBe(true);
     });
 
-    it('should return true when no validation options are provided', async () => {
+    it('should return false when no validation options are provided', async () => {
       const fileTypeValidator = new FileTypeValidator({} as any);
       const jpegBuffer = Buffer.from([
         0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46,
@@ -197,7 +215,7 @@ describe('FileTypeValidator', () => {
         buffer: jpegBuffer,
       } as IFile;
 
-      expect(await fileTypeValidator.isValid(requestFile)).toBe(true);
+      expect(await fileTypeValidator.isValid(requestFile)).toBe(false);
     });
 
     it('should skip magic numbers validation when the skipMagicNumbersValidation is true', async () => {

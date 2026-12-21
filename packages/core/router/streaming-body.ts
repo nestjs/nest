@@ -95,7 +95,19 @@ export function listenForStreamError(value: unknown): void {
 export function openStreamingBody(source: BodySource): StreamingBodyIterator {
   if (isFunction((source as ReadableStream).getReader)) {
     const reader = (source as ReadableStream).getReader();
-    return { next: () => reader.read(), return: () => reader.cancel() };
+    let isRead = false;
+    return {
+      next: () => {
+        isRead = true;
+        return reader.read();
+      },
+      return: async () => {
+        if (!isRead) {
+          await startReading(reader);
+        }
+        return reader.cancel();
+      },
+    };
   }
   const iterator = source[Symbol.asyncIterator]();
   return {
@@ -108,6 +120,21 @@ export function openStreamingBody(source: BodySource): StreamingBodyIterator {
       return iterator.return?.();
     },
   };
+}
+
+/**
+ * Starts to read a web stream that is about to be cancelled unread. One that
+ * Node.js builds over a Node.js stream (e.g. `ReadableStream.from()` or
+ * `new Response(fs.createReadStream(path))`) reads it through an iterator, and
+ * cancelling calls the return() of that iterator, which does nothing as long as
+ * it has not started: the file stays open, and a failure to open it goes
+ * unhandled. A turn of the event loop is enough for it to start, so a stream
+ * that went quiet is not waited for. The price is that what produces the body
+ * runs up to its first chunk (e.g. a generator wrapped in a Response).
+ */
+async function startReading(reader: ReadableStreamDefaultReader) {
+  reader.read().catch(ignoreError);
+  await new Promise(resolve => setImmediate(resolve));
 }
 
 /**

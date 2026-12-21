@@ -16,6 +16,61 @@ interface PathStep {
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+/** The largest array index, which `push()` cannot go past. */
+const MAX_ARRAY_INDEX = 2 ** 32 - 2;
+
+/**
+ * The items of an array a field name indexes (`a[3]`), while the form is
+ * parsed: an array (or an object) written at an index takes memory for
+ * every slot up to it, even the empty ones, and a `Map` does not.
+ * `closeArrayGaps()` turns each into an array of its items, in the order of
+ * their indexes, once the form is parsed.
+ */
+class IndexedItems {
+  readonly items = new Map<number, unknown>();
+  /** The length the array would have. */
+  length = 0;
+
+  static from(array: unknown[]) {
+    const indexed = new IndexedItems();
+    // Only the indices that hold a value, so that the work depends on the
+    // number of items rather than on the length of a sparse array.
+    for (const index of Object.keys(array)) {
+      if (array[index as any] !== undefined) {
+        indexed.items.set(Number(index), array[index as any]);
+      }
+    }
+    indexed.length = array.length;
+    return indexed;
+  }
+
+  set(index: number, value: unknown) {
+    this.items.set(index, value);
+    if (index <= MAX_ARRAY_INDEX) {
+      this.length = Math.max(this.length, index + 1);
+    }
+  }
+
+  /** Appends `value`, as `push()` does to an array. */
+  push(value: unknown) {
+    if (this.length > MAX_ARRAY_INDEX) {
+      throw new RangeError('Invalid array length');
+    }
+    this.set(this.length, value);
+  }
+
+  toArray() {
+    return [...this.items.keys()]
+      .sort((a, b) => a - b)
+      .map(index => this.items.get(index));
+  }
+
+  /** Serialized as the array it becomes, e.g. when `req.body` is logged. */
+  toJSON() {
+    return this.toArray();
+  }
+}
+
 function parsePath(key: string): PathStep[] {
   const failure = (): PathStep[] => [{ type: 'object', key, last: true }];
   const firstKey = /^[^[]*/.exec(key)![0];
@@ -63,7 +118,7 @@ function valueType(value: unknown) {
   if (value === undefined) {
     return 'undefined';
   }
-  if (Array.isArray(value)) {
+  if (Array.isArray(value) || value instanceof IndexedItems) {
     return 'array';
   }
   // `null` is a value `@fastify/multipart` may hand over for a JSON field.
@@ -79,7 +134,18 @@ function valueType(value: unknown) {
  * members are not values of the body.
  */
 function ownValue(ctx: any, key: string | number) {
+  if (ctx instanceof IndexedItems) {
+    return ctx.items.get(key as number);
+  }
   return Object.hasOwn(ctx, key) ? ctx[key] : undefined;
+}
+
+function assign(ctx: any, key: string | number, value: unknown) {
+  if (ctx instanceof IndexedItems) {
+    ctx.set(key as number, value);
+  } else {
+    ctx[key] = value;
+  }
 }
 
 function setLastValue(
@@ -90,10 +156,10 @@ function setLastValue(
 ): any {
   switch (valueType(current)) {
     case 'undefined':
-      ctx[step.key] = step.append ? [value] : value;
+      assign(ctx, step.key, step.append ? [value] : value);
       break;
     case 'array':
-      ctx[step.key].push(value);
+      current.push(value);
       break;
     case 'object':
       return setLastValue(
@@ -103,7 +169,7 @@ function setLastValue(
         value,
       );
     case 'scalar':
-      ctx[step.key] = [ctx[step.key], value];
+      assign(ctx, step.key, [current, value]);
       break;
   }
   return ctx;
@@ -116,28 +182,38 @@ function setValue(ctx: any, step: PathStep, current: any, value: unknown): any {
   let obj: any;
   switch (valueType(current)) {
     case 'undefined':
-      ctx[step.key] = step.nextType === 'array' ? [] : Object.create(null);
-      return ctx[step.key];
+      obj =
+        step.nextType === 'array' ? new IndexedItems() : Object.create(null);
+      assign(ctx, step.key, obj);
+      return obj;
     case 'object':
       return current;
     case 'array':
-      if (step.nextType === 'array') {
-        return current;
-      }
-      obj = Object.create(null);
-      ctx[step.key] = obj;
-      // Only the indices that hold a value, so that the work depends on the
-      // number of items rather than on the length of a sparse array.
-      for (const index of Object.keys(current)) {
-        if (current[index] !== undefined) {
-          obj[index] = current[index];
+      if (current instanceof IndexedItems) {
+        if (step.nextType === 'array') {
+          return current;
+        }
+        obj = Object.create(null);
+        for (const [index, item] of current.items) {
+          obj[index] = item;
+        }
+      } else {
+        // An array appended to (`a[]`), or given as a JSON field
+        obj = IndexedItems.from(current);
+        if (step.nextType !== 'array') {
+          const items = obj.items;
+          obj = Object.create(null);
+          for (const [index, item] of items) {
+            obj[index] = item;
+          }
         }
       }
+      assign(ctx, step.key, obj);
       return obj;
     case 'scalar':
       obj = Object.create(null);
       obj[''] = current;
-      ctx[step.key] = obj;
+      assign(ctx, step.key, obj);
       return obj;
   }
 }
@@ -185,7 +261,7 @@ export function closeArrayGaps(store: object): void {
   // Not recursive, as `fieldNestingDepth` may be lifted.
   const pending: object[] = [store];
   while (pending.length > 0) {
-    const container = pending.pop()!;
+    const container = pending.pop()! as any;
     // The values rather than the indexes up to `length`, so that the work
     // depends on the number of values: `fieldArrayIndexLimit` may be lifted.
     const values = Object.values(container);
@@ -193,7 +269,12 @@ export function closeArrayGaps(store: object): void {
       values.forEach((value, index) => (container[index] = value));
       container.length = values.length;
     }
-    for (const value of values) {
+    for (const key of Object.keys(container)) {
+      let value = container[key];
+      if (value instanceof IndexedItems) {
+        value = value.toArray();
+        container[key] = value;
+      }
       if (typeof value === 'object' && value !== null) {
         pending.push(value);
       }

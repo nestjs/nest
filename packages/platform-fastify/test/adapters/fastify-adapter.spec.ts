@@ -25,9 +25,12 @@ import {
   fastify,
 } from 'fastify';
 import { EventEmitter } from 'events';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import * as http from 'http';
 import { inject } from 'light-my-request';
 import { AddressInfo } from 'net';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { PassThrough, Readable } from 'stream';
 
 describe('FastifyAdapter', () => {
@@ -241,6 +244,102 @@ describe('FastifyAdapter', () => {
       expect(res.headers['content-length']).toBeUndefined();
       expect(res.body).toBe('hello world');
       await fastifyAdapter.close();
+    });
+
+    describe('with a 205 status code', () => {
+      afterEach(() => fastifyAdapter.close());
+
+      it.each([
+        ['a string', () => 'hello world'],
+        ['an object', () => ({ message: 'hello world' })],
+        [
+          'a StreamableFile',
+          () =>
+            new StreamableFile(Buffer.from('hello world'), {
+              type: 'text/csv',
+              length: 11,
+            }),
+        ],
+      ])(
+        'should send no body or Content-Type, and a zero Content-Length, for %s',
+        async (_, createBody) => {
+          fastifyAdapter.get(
+            '/',
+            (_req: FastifyRequest, reply: FastifyReply) => {
+              reply.header('Content-Type', 'text/plain');
+              fastifyAdapter.reply(reply, createBody(), 205);
+            },
+          );
+
+          const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+          expect(res.statusCode).toBe(205);
+          expect(res.headers['content-type']).toBeUndefined();
+          expect(res.headers['content-length']).toBe('0');
+          expect(res.body).toBe('');
+        },
+      );
+
+      it('should destroy the stream of a StreamableFile', async () => {
+        const source = new PassThrough();
+        fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+          fastifyAdapter.reply(reply, new StreamableFile(source), 205);
+        });
+
+        await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+        expect(source.destroyed).toBe(true);
+      });
+
+      it('should send no body when the status was set on the reply before', async () => {
+        fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+          reply.status(205);
+          fastifyAdapter.reply(reply, 'hello world');
+        });
+
+        const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(205);
+        expect(res.headers['content-length']).toBe('0');
+        expect(res.body).toBe('');
+      });
+
+      it('should send no body on a raw response', async () => {
+        fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+          reply.hijack();
+          fastifyAdapter.reply(reply.raw, 'hello world', 205);
+        });
+
+        const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(205);
+        expect(res.headers['content-length']).toBe('0');
+        expect(res.body).toBe('');
+      });
+    });
+
+    describe('with a 304 status code and a StreamableFile', () => {
+      afterEach(() => fastifyAdapter.close());
+
+      it('should answer without reading the stream, and destroy it', async () => {
+        // A stream that never ends: Fastify would wait for it to end
+        const source = new PassThrough();
+        source.write('hello world');
+        fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+          fastifyAdapter.reply(
+            reply,
+            new StreamableFile(source, { type: 'text/csv', length: 11 }),
+            304,
+          );
+        });
+
+        const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(304);
+        expect(res.headers['content-type']).toBeUndefined();
+        expect(res.body).toBe('');
+        expect(source.destroyed).toBe(true);
+      });
     });
 
     it('should destroy the stream of a StreamableFile once the reply was sent', () => {
@@ -609,6 +708,11 @@ describe('FastifyAdapter', () => {
       const error = Object.assign(new Error('Test error'), { statusCode: 400 });
       expect(fastifyAdapter.mapException(error)).toBe(error);
     });
+
+    it('should not map an "aborted" error without a status code', () => {
+      const error = Object.assign(new Error('aborted'), { code: 'ECONNRESET' });
+      expect(fastifyAdapter.mapException(error)).toBe(error);
+    });
   });
 
   describe('isHeadersSent', () => {
@@ -650,6 +754,178 @@ describe('FastifyAdapter', () => {
 
       expect(response.payload).toBe('partial');
       await fastifyAdapter.close();
+    });
+  });
+
+  describe('redirect', () => {
+    afterEach(() => fastifyAdapter.close());
+
+    it('should redirect a raw response', async () => {
+      fastifyAdapter.initHttpServer();
+      fastifyAdapter.get('/p', (_req, reply) => {
+        // Nest middleware, and the exception filters of its errors, receive
+        // the raw response instead of the reply.
+        fastifyAdapter.redirect(reply.raw, 301, '/target');
+      });
+
+      await fastifyAdapter.getInstance().ready();
+      const response = await fastifyAdapter.inject({
+        method: 'GET',
+        url: '/p',
+      });
+
+      expect(response.statusCode).toBe(301);
+      expect(response.headers.location).toBe('/target');
+    });
+
+    it('should redirect a raw response with 302 when no status code is given', async () => {
+      fastifyAdapter.initHttpServer();
+      fastifyAdapter.get('/p', (_req, reply) => {
+        fastifyAdapter.redirect(reply.raw, undefined!, '/target');
+      });
+
+      await fastifyAdapter.getInstance().ready();
+      const response = await fastifyAdapter.inject({
+        method: 'GET',
+        url: '/p',
+      });
+
+      expect(response.statusCode).toBe(302);
+      expect(response.headers.location).toBe('/target');
+    });
+  });
+
+  describe('render', () => {
+    afterEach(() => fastifyAdapter.close());
+
+    describe('with a "view" reply decorator', () => {
+      beforeEach(() => {
+        fastifyAdapter.initHttpServer();
+        // Renders and sends like the one @fastify/view registers
+        fastifyAdapter
+          .getInstance()
+          .decorateReply(
+            'view',
+            async function (this: FastifyReply, view: string, data: any) {
+              try {
+                if (!data.message) {
+                  throw new Error('Missing message');
+                }
+                if (!this.getHeader('Content-Type')) {
+                  this.header('Content-Type', 'text/html; charset=utf-8');
+                }
+                this.send(`<${view}>${data.message}`);
+              } catch (err) {
+                this.send(err);
+              }
+              return this;
+            },
+          );
+      });
+
+      it('should render a view on a raw response', async () => {
+        fastifyAdapter.get('/p', (_req, reply) => {
+          // Nest middleware, and the exception filters of its errors, receive
+          // the raw response instead of the reply.
+          fastifyAdapter.status(reply.raw, 401);
+          void fastifyAdapter.render(reply.raw, 'h1', {
+            message: 'Sign in first',
+          });
+        });
+
+        await fastifyAdapter.getInstance().ready();
+        const response = await fastifyAdapter.inject({
+          method: 'GET',
+          url: '/p',
+        });
+
+        expect(response.statusCode).toBe(401);
+        expect(response.headers['content-type']).toBe(
+          'text/html; charset=utf-8',
+        );
+        expect(response.body).toBe('<h1>Sign in first');
+      });
+
+      it('should pass a view that fails to render on a raw response to the error handler', async () => {
+        const errorHandler = vi.fn((err: Error, _req, reply: FastifyReply) => {
+          reply.code(500).send(err.message);
+        });
+        fastifyAdapter.setErrorHandler(errorHandler);
+        fastifyAdapter.get('/p', (_req, reply) => {
+          void fastifyAdapter.render(reply.raw, 'h1', {});
+        });
+
+        await fastifyAdapter.getInstance().ready();
+        const response = await fastifyAdapter.inject({
+          method: 'GET',
+          url: '/p',
+        });
+
+        expect(response.statusCode).toBe(500);
+        expect(response.body).toBe('Missing message');
+        expect(errorHandler).toHaveBeenCalledOnce();
+      });
+
+      it('should render a view on a reply', async () => {
+        fastifyAdapter.get('/p', (_req, reply) =>
+          fastifyAdapter.render(reply, 'h1', { message: 'Hello' }),
+        );
+
+        await fastifyAdapter.getInstance().ready();
+        const response = await fastifyAdapter.inject({
+          method: 'GET',
+          url: '/p',
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(response.body).toBe('<h1>Hello');
+      });
+    });
+
+    describe('with @fastify/view', () => {
+      // The part of the handlebars API @fastify/view calls
+      const handlebars = {
+        compile: (source: string) => (data: Record<string, string>) =>
+          source.replace('{{message}}', data.message),
+        registerPartial: () => {},
+      };
+      let templates: string;
+
+      beforeEach(() => {
+        templates = mkdtempSync(join(tmpdir(), 'nest-fastify-view-'));
+        writeFileSync(join(templates, 'page.hbs'), '<h1>{{message}}</h1>');
+      });
+
+      afterEach(() => rmSync(templates, { recursive: true, force: true }));
+
+      it('should render a view on a raw response with the charset of the view engine', async () => {
+        fastifyAdapter.initHttpServer();
+        // Its handlebars renderer reads the route options of the request,
+        // which a raw response has no route for
+        await fastifyAdapter.setViewEngine({
+          engine: { handlebars },
+          templates,
+          charset: 'iso-8859-1',
+        });
+        fastifyAdapter.get('/p', (_req, reply) => {
+          fastifyAdapter.status(reply.raw, 401);
+          void fastifyAdapter.render(reply.raw, 'page', {
+            message: 'Sign in first',
+          });
+        });
+
+        await fastifyAdapter.getInstance().ready();
+        const response = await fastifyAdapter.inject({
+          method: 'GET',
+          url: '/p',
+        });
+
+        expect(response.statusCode).toBe(401);
+        expect(response.headers['content-type']).toBe(
+          'text/html; charset=iso-8859-1',
+        );
+        expect(response.body).toBe('<h1>Sign in first</h1>');
+      });
     });
   });
 
@@ -946,6 +1222,20 @@ describe('FastifyAdapter', () => {
     });
   });
 
+  describe('hasRouteConstraints', () => {
+    it('should tell whether a handler carries route constraints', () => {
+      const constrained = () => {};
+      Reflect.defineMetadata(
+        FASTIFY_ROUTE_CONSTRAINTS_METADATA,
+        { host: 'admin.example.com' },
+        constrained,
+      );
+
+      expect(fastifyAdapter.hasRouteConstraints(constrained)).toBe(true);
+      expect(fastifyAdapter.hasRouteConstraints(() => {})).toBe(false);
+    });
+  });
+
   describe('getRouteMatchingOptions', () => {
     it.each([
       {
@@ -1179,6 +1469,89 @@ describe('FastifyAdapter', () => {
           await adapter.close();
         },
       );
+    });
+
+    describe('with a path that starts with an optional group', () => {
+      it.each([
+        ['{/:locale}/account', '/account'],
+        ['{/:locale}/account', '/en/account'],
+        ['{/en}/account', '/account'],
+        ['{/en}/account', '/en/account'],
+        ['{/*path}', '/'],
+        ['{/*path}', '/account'],
+      ])('should run the middleware of "%s" for "%s"', async (path, url) => {
+        const adapter = new FastifyAdapter();
+        const middleware = vi.fn((_req, _res, next: Function) => next());
+        const register = await adapter.createMiddlewareFactory(
+          RequestMethod.GET,
+        );
+        register(path, middleware);
+        adapter.get('/', () => 'route');
+        adapter.get('/account', () => 'route');
+        adapter.get('/:locale/account', () => 'route');
+
+        const res = await adapter.inject({ method: 'GET', url });
+
+        expect(res.body).toBe('route');
+        expect(middleware).toHaveBeenCalledOnce();
+        await adapter.close();
+      });
+    });
+
+    // The router ends the first parameter at the last "-for-" of the
+    // segment as written, so the second one may hold "-FOR-"
+    describe('with text between two parameters of a segment', () => {
+      it.each([
+        [{}, '/invoices/17-for-acme'],
+        [{}, '/invoices/17-for-x-FOR-'],
+        [{}, '/invoices/17-for-x-FOR-y'],
+        [{}, '/invoices/1-for-2-for-3'],
+        [
+          { routerOptions: { caseSensitive: false } },
+          '/invoices/1-for-2-for-3',
+        ],
+        [{ routerOptions: { caseSensitive: false } }, '/INVOICES/17-for-acme'],
+      ])(
+        'should run the middleware (options: %j) for "%s"',
+        async (options, url) => {
+          const adapter = new FastifyAdapter(options);
+          const middleware = vi.fn((_req, _res, next: Function) => next());
+          const register = await adapter.createMiddlewareFactory(
+            RequestMethod.GET,
+          );
+          register('/invoices/:id-for-:customer', middleware);
+          adapter.get('/invoices/:id-for-:customer', () => 'route');
+
+          const res = await adapter.inject({ method: 'GET', url });
+
+          expect(res.body).toBe('route');
+          expect(middleware).toHaveBeenCalledOnce();
+          await adapter.close();
+        },
+      );
+    });
+
+    describe('with text between two parameters on a case-insensitive router', () => {
+      it('should not serve the route for a value its middleware does not match', async () => {
+        const adapter = new FastifyAdapter({
+          routerOptions: { caseSensitive: false },
+        });
+        const middleware = vi.fn((_req, _res, next: Function) => next());
+        const register = await adapter.createMiddlewareFactory(
+          RequestMethod.GET,
+        );
+        register('/invoices/:id-for-:customer', middleware);
+        adapter.get('/invoices/:id-for-:customer', () => 'route');
+
+        const res = await adapter.inject({
+          method: 'GET',
+          url: '/invoices/17-for-x-FOR-',
+        });
+
+        expect(res.statusCode).toBe(404);
+        expect(middleware).not.toHaveBeenCalled();
+        await adapter.close();
+      });
     });
 
     describe('on a case-insensitive router', () => {
@@ -1855,13 +2228,15 @@ describe('FastifyAdapter', () => {
       expect(middleware).toHaveBeenCalledOnce();
     });
 
-    it.each(['*users', 'users', '*', 'ftp://localhost/users'])(
-      'should pass a request for "%s" to the not-found handler',
+    // "find-my-way" < 9.10.2 routes these as "/users" (see the not-found
+    // handling of `isRoutableRequestTarget()`), later versions reject them
+    it.each(['*users', 'users', 'ftp://localhost/users'])(
+      'should not run the route or its middleware for "%s"',
       async target => {
         const res = await injectRequestTarget('GET', target);
 
-        expect(res.statusCode).toBe(404);
-        expect(res.body).toBe('not found');
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({ code: 'FST_ERR_BAD_URL' });
         expect(handler).not.toHaveBeenCalled();
         expect(middleware).not.toHaveBeenCalled();
       },
@@ -1907,10 +2282,13 @@ describe('FastifyAdapter', () => {
     it('should pass a request the router did not match to the not-found handler', async () => {
       const warn = vi.spyOn(fastifyAdapter.getInstance().log, 'warn');
 
-      const res = await injectRequestTarget('GET', '*unknown');
+      // Routed as "/", which has no GET route
+      const res = await injectRequestTarget('GET', '*');
 
       expect(res.statusCode).toBe(404);
       expect(res.body).toBe('not found');
+      expect(handler).not.toHaveBeenCalled();
+      expect(middleware).not.toHaveBeenCalled();
       expect(warn).not.toHaveBeenCalled();
     });
 
@@ -1920,7 +2298,7 @@ describe('FastifyAdapter', () => {
         return undefined;
       });
 
-      const res = await injectRequestTarget('GET', '*users');
+      const res = await injectRequestTarget('OPTIONS', '*');
 
       expect(res.statusCode).toBe(404);
       expect(res.headers['x-content-type-options']).toBe('nosniff');
@@ -2046,6 +2424,55 @@ describe('FastifyAdapter', () => {
       });
       expect(res.statusCode).toBe(200);
     });
+
+    it.each([
+      [
+        'header',
+        { type: VersioningType.HEADER, header: 'X-API-Version' },
+        { 'x-api-version': '2' },
+      ],
+      [
+        'media type',
+        { type: VersioningType.MEDIA_TYPE, key: 'v=' },
+        { accept: 'application/json;v=2' },
+      ],
+      [
+        'custom',
+        {
+          type: VersioningType.CUSTOM,
+          extractor: (request: any) => request.headers['x-api-version'],
+        },
+        { 'x-api-version': '2' },
+      ],
+    ] as const)(
+      'should serve a versioned route on a Fastify instance passed to the adapter (%s versioning)',
+      async (_type, versioningOptions, headers) => {
+        const adapter = new FastifyAdapter(fastify());
+        try {
+          const handler = (_req: FastifyRequest, reply: FastifyReply) =>
+            adapter.reply(reply, 'v2', 200);
+          adapter.get(
+            '/cats',
+            adapter.applyVersionFilter(
+              handler,
+              '2',
+              versioningOptions as VersioningOptions,
+            ),
+          );
+          await adapter.getInstance().ready();
+
+          const res = await adapter.inject({
+            method: 'GET',
+            url: '/cats',
+            headers,
+          });
+          expect(res.statusCode).toBe(200);
+          expect(res.payload).toBe('v2');
+        } finally {
+          await adapter.close();
+        }
+      },
+    );
 
     describe('when the extractor of custom versioning throws', () => {
       const handler = vi.fn(() => 'found');
@@ -2346,6 +2773,103 @@ describe('FastifyAdapter', () => {
       const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
       expect(res.statusCode).toBe(200);
       expect(res.body).toBe('ok');
+    });
+  });
+
+  describe('kept-alive connections while shutting down', () => {
+    afterEach(async () => {
+      await fastifyAdapter.close();
+    });
+
+    const listen = async () => {
+      await fastifyAdapter.getInstance().listen({ port: 0, host: '127.0.0.1' });
+      return (fastifyAdapter.getHttpServer().address() as AddressInfo).port;
+    };
+    const request = (port: number, agent: http.Agent) =>
+      new Promise<{ response: http.IncomingMessage; body: string }>(
+        (resolve, reject) => {
+          http
+            .get({ host: '127.0.0.1', port, path: '/', agent }, response => {
+              let body = '';
+              response.setEncoding('utf8');
+              response.on('data', chunk => (body += chunk));
+              response.on('end', () => resolve({ response, body }));
+            })
+            .on('error', reject);
+        },
+      );
+
+    it('should close the connection of a reply sent once shutting down', async () => {
+      fastifyAdapter.initHttpServer({});
+      fastifyAdapter.get('/', () => 'ok');
+      const port = await listen();
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+      try {
+        const before = await request(port, agent);
+        fastifyAdapter.beforeClose();
+        const during = await request(port, agent);
+
+        expect(before.response.headers.connection).toBe('keep-alive');
+        expect(during.response.statusCode).toBe(200);
+        expect(during.body).toBe('ok');
+        expect(during.response.headers.connection).toBe('close');
+      } finally {
+        agent.destroy();
+      }
+    });
+
+    it('should close the connection of a raw response replied to once shutting down', async () => {
+      fastifyAdapter.initHttpServer({});
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+        // Nest middleware and the exception filters of its errors get the
+        // raw response instead of the reply.
+        fastifyAdapter.reply(reply.raw, 'ok');
+      });
+      const port = await listen();
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+      try {
+        const before = await request(port, agent);
+        fastifyAdapter.beforeClose();
+        const during = await request(port, agent);
+
+        expect(before.response.headers.connection).toBe('keep-alive');
+        expect(during.response.statusCode).toBe(200);
+        expect(during.body).toBe('ok');
+        expect(during.response.headers.connection).toBe('close');
+      } finally {
+        agent.destroy();
+      }
+    });
+
+    it('should close once the requests in flight are answered, without waiting for their connections to time out', async () => {
+      fastifyAdapter.initHttpServer({});
+      // In an object: a reply is a thenable that settles once its response
+      // has finished
+      let pending!: (handle: { reply: FastifyReply }) => void;
+      const received = new Promise<{ reply: FastifyReply }>(
+        resolve => (pending = resolve),
+      );
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) =>
+        pending({ reply }),
+      );
+      const port = await listen();
+      // Far longer than the test may take
+      fastifyAdapter.getHttpServer().keepAliveTimeout = 60_000;
+      const agent = new http.Agent({ keepAlive: true });
+
+      try {
+        const response = request(port, agent);
+        const { reply } = await received;
+        const closing = fastifyAdapter.close();
+        reply.send('done');
+
+        expect((await response).response.headers.connection).toBe('close');
+        await closing;
+      } finally {
+        agent.destroy();
+      }
     });
   });
 
@@ -2772,6 +3296,38 @@ describe('FastifyAdapter', () => {
       },
     );
 
+    it('should listen on the default host for an empty host', () => {
+      const listen = spyOnListen();
+
+      fastifyAdapter.listen(3000, '');
+
+      expect(listen).toHaveBeenCalledOnce();
+      expect(listen.mock.calls[0][0]).toEqual({ port: 3000 });
+      expect(listen.mock.calls[0][0]).not.toHaveProperty('host', '');
+    });
+
+    it('should listen on the default host for an empty host option', () => {
+      const listen = spyOnListen();
+      const callback = vi.fn();
+
+      fastifyAdapter.listen({ port: 3000, host: '' }, callback);
+
+      expect(listen).toHaveBeenCalledOnce();
+      expect(listen.mock.calls[0][0]).not.toHaveProperty('host', '');
+      expect(listen.mock.calls[0][1]).toBe(callback);
+    });
+
+    it('should listen on the host it is given', () => {
+      const listen = spyOnListen();
+
+      fastifyAdapter.listen(3000, '0.0.0.0');
+
+      expect(listen).toHaveBeenCalledWith(
+        { port: 3000, host: '0.0.0.0' },
+        undefined,
+      );
+    });
+
     it('should listen on a string that is not a number as a path', () => {
       const listen = spyOnListen();
 
@@ -2851,6 +3407,41 @@ describe('FastifyAdapter', () => {
         undefined,
       );
     });
+
+    it('should pass the callback that follows the host', () => {
+      const listen = spyOnListen();
+      const callback = vi.fn();
+
+      fastifyAdapter.listen(3000, '127.0.0.1', callback);
+
+      expect(listen).toHaveBeenCalledWith(
+        { port: 3000, host: '127.0.0.1' },
+        callback,
+      );
+    });
+
+    it('should pass the backlog and the callback that follow the host', () => {
+      const listen = spyOnListen();
+      const callback = vi.fn();
+
+      fastifyAdapter.listen(3000, '127.0.0.1', 511, callback);
+
+      expect(listen).toHaveBeenCalledWith(
+        { port: 3000, host: '127.0.0.1', backlog: 511 },
+        callback,
+      );
+    });
+
+    it('should not take the backlog for the callback', () => {
+      const listen = spyOnListen();
+
+      fastifyAdapter.listen(3000, '127.0.0.1', 511);
+
+      expect(listen).toHaveBeenCalledWith(
+        { port: 3000, host: '127.0.0.1', backlog: 511 },
+        undefined,
+      );
+    });
   });
 
   describe('useStaticAssets / setViewEngine', () => {
@@ -2871,6 +3462,276 @@ describe('FastifyAdapter', () => {
       fastifyAdapter.setViewEngine({ engine: { handlebars: {} } });
 
       expect(register).toHaveBeenCalledOnce();
+    });
+
+    describe('setHeaders', () => {
+      let root: string;
+
+      beforeEach(() => {
+        root = mkdtempSync(join(tmpdir(), 'nest-fastify-static-'));
+        writeFileSync(join(root, 'report.txt'), 'report');
+        fastifyAdapter = new FastifyAdapter();
+      });
+
+      afterEach(async () => {
+        await fastifyAdapter.close();
+        rmSync(root, { recursive: true, force: true });
+      });
+
+      const serve = async (options: Record<string, any>) => {
+        fastifyAdapter.useStaticAssets({ root, ...options });
+        const instance = fastifyAdapter.getInstance();
+        await instance.ready();
+        return instance;
+      };
+
+      it('should end only the response when setHeaders throws', async () => {
+        const logError = vi
+          .spyOn(fastifyAdapter['logger'], 'error')
+          .mockImplementation(() => {});
+        const headerError = new Error('Invalid character in header content');
+
+        const instance = await serve({
+          setHeaders: () => {
+            throw headerError;
+          },
+        });
+
+        await expect(
+          instance.inject({ method: 'GET', url: '/report.txt' }),
+        ).rejects.toThrow();
+        expect(logError).toHaveBeenCalledWith(headerError);
+      });
+
+      it('should log a rejection of an async setHeaders', async () => {
+        const logError = vi
+          .spyOn(fastifyAdapter['logger'], 'error')
+          .mockImplementation(() => {});
+        const headerError = new Error('Lookup failed');
+
+        const instance = await serve({
+          setHeaders: async () => {
+            throw headerError;
+          },
+        });
+
+        const res = await instance.inject({
+          method: 'GET',
+          url: '/report.txt',
+        });
+        expect(res.statusCode).toBe(200);
+        expect(res.payload).toBe('report');
+        await vi.waitFor(() =>
+          expect(logError).toHaveBeenCalledWith(headerError),
+        );
+      });
+
+      it('should accept a setHeaders that returns the reply', async () => {
+        let then: any;
+
+        const instance = await serve({
+          setHeaders: (reply: any) => {
+            then = vi.spyOn(reply, 'then');
+            return reply.header('X-Report', 'yes');
+          },
+        });
+
+        const res = await instance.inject({
+          method: 'GET',
+          url: '/report.txt',
+        });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.headers['x-report']).toBe('yes');
+        // `reply.then()` calls its first argument without checking it.
+        expect(then).not.toHaveBeenCalledWith(undefined, expect.any(Function));
+      });
+
+      it('should call setHeaders with the arguments @fastify/static gives it', async () => {
+        const setHeaders = vi.fn((reply: any) => {
+          reply.header('X-Report', 'yes');
+        });
+
+        const instance = await serve({
+          prefix: '/files',
+          setHeaders,
+        });
+
+        const res = await instance.inject({
+          method: 'GET',
+          url: '/files/report.txt',
+        });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.headers['x-report']).toBe('yes');
+        expect(setHeaders).toHaveBeenCalledWith(
+          expect.anything(),
+          join(root, 'report.txt'),
+          expect.objectContaining({ size: 6 }),
+        );
+      });
+    });
+  });
+
+  describe('enableCors', () => {
+    const serve = async (options: any) => {
+      fastifyAdapter.initHttpServer();
+      fastifyAdapter.enableCors(options);
+      fastifyAdapter.get('/', (_req, res) => {
+        res.send({ ok: true });
+      });
+      const instance = fastifyAdapter.getInstance();
+      await instance.ready();
+      return instance.inject({
+        method: 'GET',
+        url: '/',
+        headers: { origin: 'https://example.com' },
+      });
+    };
+
+    afterEach(async () => {
+      await fastifyAdapter.close();
+    });
+
+    it('should apply the options an async delegator calls back with', async () => {
+      const response = await serve({
+        delegator: async (_req: any, callback: any) => {
+          callback(null, { origin: 'https://example.com' });
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['access-control-allow-origin']).toBe(
+        'https://example.com',
+      );
+    });
+
+    it('should apply the options a callback delegator passed as options calls back with', async () => {
+      fastifyAdapter.initHttpServer();
+      fastifyAdapter.enableCors((req, callback) => {
+        callback(null, {
+          origin:
+            req.headers.origin === 'https://allowed.example'
+              ? 'https://allowed.example'
+              : false,
+        });
+      });
+      fastifyAdapter.get('/', (_req, res) => {
+        res.send({ ok: true });
+      });
+      const instance = fastifyAdapter.getInstance();
+      await instance.ready();
+      const allowed = await instance.inject({
+        method: 'GET',
+        url: '/',
+        headers: { origin: 'https://allowed.example' },
+      });
+      const disallowed = await instance.inject({
+        method: 'GET',
+        url: '/',
+        headers: { origin: 'https://other.example' },
+      });
+
+      expect(allowed.statusCode).toBe(200);
+      expect(allowed.headers['access-control-allow-origin']).toBe(
+        'https://allowed.example',
+      );
+      expect(disallowed.statusCode).toBe(200);
+      expect(disallowed.headers['access-control-allow-origin']).toBeUndefined();
+    });
+
+    it('should reject a top-level promise delegator instead of falling back to defaults', async () => {
+      await expect(
+        serve(async (_req: any) => ({ origin: 'https://shop.example' })),
+      ).rejects.toThrow(TypeError);
+    });
+
+    it('should reject a rejecting top-level promise delegator without an unhandled rejection', async () => {
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        await expect(
+          serve(async () => {
+            throw new Error('boom');
+          }),
+        ).rejects.toThrow(TypeError);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
+    });
+
+    it('should apply the options a promise delegator resolves with', async () => {
+      const res = await serve({
+        delegator: async _req => ({ origin: 'https://shop.example' }),
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['access-control-allow-origin']).toBe(
+        'https://shop.example',
+      );
+    });
+
+    it('should fail the request when a promise delegator rejects', async () => {
+      const res = await serve({
+        delegator: async _req => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+
+      expect(res.statusCode).toBe(500);
+      expect(res.body).toContain('Tenant lookup failed');
+    });
+
+    it('should fail the request when an async delegator rejects', async () => {
+      const response = await serve({
+        delegator: async (_req: any, _callback: any) => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+
+      expect(response.statusCode).toBe(500);
+      expect(response.body).toContain('Tenant lookup failed');
+    });
+
+    it('should fail the request when an async delegator passed as options rejects', async () => {
+      const response = await serve(async (_req: any, _callback: any) => {
+        throw new Error('Tenant lookup failed');
+      });
+
+      expect(response.statusCode).toBe(500);
+      expect(response.body).toContain('Tenant lookup failed');
+    });
+
+    it('should fail the request when an async delegator rejects on a later hook', async () => {
+      const response = await serve({
+        hook: 'preHandler',
+        delegator: async (_req: any, _callback: any) => {
+          throw new Error('Tenant lookup failed');
+        },
+      });
+
+      expect(response.statusCode).toBe(500);
+      expect(response.body).toContain('Tenant lookup failed');
+    });
+
+    it('should log a rejection after the delegator called back', async () => {
+      const errorSpy = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      const response = await serve({
+        delegator: async (_req: any, callback: any) => {
+          callback(null, { origin: 'https://example.com' });
+          throw new Error('Tenant lookup failed');
+        },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(response.statusCode).toBe(200);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'Tenant lookup failed' }),
+      );
     });
   });
 });

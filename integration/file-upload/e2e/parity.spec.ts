@@ -8,7 +8,11 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import request from 'supertest';
 import { uploadApis } from '../src/upload-api.js';
-import { createUploadModule, engineDir } from '../src/upload.module.js';
+import {
+  createUploadModule,
+  engineDir,
+  requestsInFlight,
+} from '../src/upload.module.js';
 import { type AdapterName, createApp, PNG, txt } from './utils.js';
 
 type Send = (http: ReturnType<typeof request>) => request.Test;
@@ -234,6 +238,55 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
           ),
       );
       expect(res.body.file.originalname).toBe('a"b\nc.txt');
+    });
+
+    it('should reject a file whose name holds a NUL character', async () => {
+      const boundary = '----nestboundary';
+      const nulPart = (name: string) =>
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="${name}"; filename*=utf-8''a.%00txt\r\n` +
+        'Content-Type: text/plain\r\n\r\nhello\r\n';
+      const expected = {
+        status: 400,
+        body: {
+          statusCode: 400,
+          error: 'Bad Request',
+          message: 'Invalid file name',
+        },
+      };
+
+      const single = await expectParity(http =>
+        http
+          .post('/single')
+          .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+          .send(`${nulPart('avatar')}--${boundary}--\r\n`),
+      );
+      expect(single).toEqual(expected);
+
+      // Earlier files in the same request are removed on disk too.
+      const disk = await expectParity(http =>
+        http
+          .post('/disk')
+          .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+          .send(
+            `--${boundary}\r\n` +
+              'Content-Disposition: form-data; name="docs"; filename="ok.txt"\r\n' +
+              'Content-Type: text/plain\r\n\r\nfine\r\n' +
+              `${nulPart('docs')}--${boundary}--\r\n`,
+          ),
+      );
+      expect(disk).toEqual(expected);
+      expect(readdirSync(dirs.express)).toEqual([]);
+      expect(readdirSync(dirs.fastify)).toEqual([]);
+      expect(readdirSync(dirs.node)).toEqual([]);
+
+      const streamed = await expectParity(http =>
+        http
+          .post('/hash')
+          .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+          .send(`${nulPart('upload')}--${boundary}--\r\n`),
+      );
+      expect(streamed).toEqual(expected);
     });
   });
 
@@ -528,12 +581,12 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
       const ok = await expectParity(http =>
         http
           .post('/none')
-          .field('a' + '[b]'.repeat(32), 'x')
+          .field('a' + '[b]'.repeat(5), 'x')
           .field('c[1000]', 'y'),
       );
       expect(ok.status).toBe(201);
       for (const [name, message] of [
-        ['a' + '[b]'.repeat(33), 'Field name nesting too deep'],
+        ['a' + '[b]'.repeat(6), 'Field name nesting too deep'],
         ['c[1001]', 'Field name array index too large'],
       ]) {
         const res = await expectParity(http =>
@@ -811,6 +864,49 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
         }
       }
     });
+  });
+
+  describe('a client that disconnects before the upload interceptor runs', () => {
+    const boundary = '----nestboundary';
+    const part =
+      `--${boundary}\r\n` +
+      'Content-Disposition: form-data; name="docs"; filename="a.bin"\r\n' +
+      'Content-Type: application/octet-stream\r\n\r\npart';
+
+    it.each([
+      ['an upload cut short', '/after-disconnect', 1_000_000, part],
+      [
+        'a complete form',
+        '/after-disconnect',
+        undefined,
+        `${part}\r\n--${boundary}--\r\n`,
+      ],
+      ['a streamed upload', '/after-disconnect-stream', 1_000_000, part],
+    ])(
+      'should end the request for the interceptors bound earlier (%s)',
+      async (_, path, contentLength = 0, body) => {
+        for (const adapterName of adapterNames) {
+          const { port } = apps[adapterName]
+            .getHttpServer()
+            .address() as AddressInfo;
+          const socket = connect(port, '127.0.0.1');
+          await once(socket, 'connect');
+          socket.write(
+            `POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\n` +
+              `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
+              `Content-Length: ${contentLength || body.length}\r\n\r\n` +
+              body,
+          );
+          try {
+            await vi.waitFor(() => expect(requestsInFlight.size).toBe(1));
+          } finally {
+            socket.destroy();
+          }
+          await vi.waitFor(() => expect(requestsInFlight.size).toBe(0));
+          expect(readdirSync(dirs[adapterName])).toEqual([]);
+        }
+      },
+    );
   });
 
   describe('streaming (FileStreamInterceptor on Fastify, memory on Express)', () => {

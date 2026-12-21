@@ -104,6 +104,23 @@ describe('DependenciesScanner', () => {
     stub.mockRestore();
   });
 
+  it('should warn of a controller declared with transient scope', () => {
+    @Controller({ scope: Scope.TRANSIENT })
+    class TransientController {}
+
+    const warn = vi
+      .spyOn((scanner as any).logger, 'warn')
+      .mockImplementation(() => {});
+    vi.spyOn(untypedScanner.container, 'addController').mockImplementation(
+      () => {},
+    );
+    scanner.insertController(TransientController, 'token');
+    scanner.insertController(TestComponent as any, 'token');
+
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0][0]).toContain('TransientController');
+  });
+
   it('should "insertController" call twice (2 components) container method "addController"', async () => {
     const addControllerSpy = vi.spyOn(container, 'addController');
     await scanner.scan(TestModule);

@@ -15,6 +15,13 @@ describe('ParamsTokenFactory', () => {
           );
         });
       });
+      describe(`RouteParamtypes.RAW_BODY`, () => {
+        it('should return body object', () => {
+          expect(
+            factory.exchangeEnumForString(RouteParamtypes.RAW_BODY),
+          ).toEqual('body');
+        });
+      });
       describe(`RouteParamtypes.QUERY`, () => {
         it('should return query object', () => {
           expect(factory.exchangeEnumForString(RouteParamtypes.QUERY)).toEqual(

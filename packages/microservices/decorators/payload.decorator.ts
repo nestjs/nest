@@ -86,13 +86,9 @@ export function Payload(
 export function Payload(options: ParameterDecoratorOptions): ParameterDecorator;
 export function Payload(
   propertyOrPipe?:
-    | string
-    | (Type<PipeTransform> | PipeTransform)
-    | ParameterDecoratorOptions,
+    string | (Type<PipeTransform> | PipeTransform) | ParameterDecoratorOptions,
   optionsOrPipe?:
-    | ParameterDecoratorOptions
-    | Type<PipeTransform>
-    | PipeTransform,
+    ParameterDecoratorOptions | Type<PipeTransform> | PipeTransform,
   ...pipes: (Type<PipeTransform> | PipeTransform)[]
 ): ParameterDecorator {
   return createPipesRpcParamDecorator(RpcParamtype.PAYLOAD)(

@@ -1,6 +1,7 @@
 import {
   CallHandler,
   ExecutionContext,
+  Logger,
   NestInterceptor,
   StreamableFile,
 } from '@nestjs/common';
@@ -8,13 +9,16 @@ import { AsyncLocalStorage, createHook } from 'async_hooks';
 import {
   Observable,
   defer,
+  finalize,
   lastValueFrom,
+  map,
   merge,
   observable,
   of,
   retry,
 } from 'rxjs';
 import { PassThrough } from 'stream';
+import { registerClassRef } from '../../helpers/class-ref-registry.js';
 import { InterceptorsConsumer } from '../../interceptors/interceptors-consumer.js';
 
 describe('InterceptorsConsumer', () => {
@@ -141,7 +145,8 @@ describe('InterceptorsConsumer', () => {
         } finally {
           hook.disable();
         }
-        expect(types).toEqual(['bound-anonymous-fn', 'bound-anonymous-fn']);
+        // one scope per `handle()` call, the handler runs in the last one
+        expect(types).toEqual(['interceptor-scope']);
       });
     });
 
@@ -174,6 +179,247 @@ describe('InterceptorsConsumer', () => {
       });
     });
   });
+  describe('interceptor chain', () => {
+    const run = (chain: NestInterceptor[], next: () => Promise<unknown>) =>
+      consumer.intercept(chain, null!, { constructor: null }, null!, next);
+
+    it('should run the handler in the store of the nearest `handle()` call, behind several interceptors', async () => {
+      const storage = new AsyncLocalStorage<string>();
+      const setStore = (value: string): NestInterceptor => ({
+        intercept: (_context, next) =>
+          storage.run(value, () => next.handle()) as Observable<any>,
+      });
+      const seen: Array<string | undefined> = [];
+      const result = await transformToResult(
+        await storage.run('outer', () =>
+          run([setStore('a'), { intercept: (_c, h) => h.handle() }], () => {
+            seen.push(storage.getStore());
+            return Promise.resolve('done');
+          }),
+        ),
+      );
+      expect(result).toBe('done');
+      expect(seen).toEqual(['a']);
+    });
+
+    it('should keep the store when an interceptor subscribes to the handler later', async () => {
+      const storage = new AsyncLocalStorage<string>();
+      const seen: Array<string | undefined> = [];
+      const later: NestInterceptor = {
+        intercept: (_context, next) => {
+          const handled = next.handle();
+          return new Observable(subscriber => {
+            setTimeout(() => handled.subscribe(subscriber), 1);
+          });
+        },
+      };
+      await transformToResult(
+        await run(
+          [
+            {
+              intercept: (_c, h) =>
+                storage.run('a', () => h.handle()) as Observable<any>,
+            },
+            later,
+          ],
+          () => {
+            seen.push(storage.getStore());
+            return Promise.resolve(1);
+          },
+        ),
+      );
+      expect(seen).toEqual(['a']);
+    });
+
+    it('should emit a plain handler value once and complete, through a mapping interceptor', async () => {
+      const emitted: unknown[] = [];
+      let completed = 0;
+      const mapping: NestInterceptor = {
+        intercept: (_context, next) =>
+          next.handle().pipe(map(data => ({ data }))),
+      };
+      const observable$ = (await run(
+        [mapping, { intercept: (_c, h) => h.handle() }],
+        async () => 'x',
+      )) as Observable<unknown>;
+      await new Promise<void>(resolve =>
+        observable$.subscribe({
+          next: v => emitted.push(v),
+          complete: () => {
+            completed++;
+            resolve();
+          },
+        }),
+      );
+      expect(emitted).toEqual([{ data: 'x' }]);
+      expect(completed).toBe(1);
+    });
+
+    it('should tear the chain down on unsubscribe without subscribing the handler result', async () => {
+      let resolveNext!: (value: unknown) => void;
+      const handlerResult$ = new Observable(() => {
+        throw new Error('the handler result must not be subscribed');
+      });
+      const teardowns: string[] = [];
+      const watching: NestInterceptor = {
+        intercept: (_context, next) =>
+          next.handle().pipe(finalize(() => teardowns.push('interceptor'))),
+      };
+      const observable$ = (await run(
+        [watching],
+        () => new Promise(resolve => (resolveNext = resolve)),
+      )) as Observable<unknown>;
+      const subscription = observable$.subscribe();
+      await new Promise(resolve => setTimeout(resolve, 1));
+      subscription.unsubscribe();
+      resolveNext(handlerResult$);
+      await new Promise(resolve => setTimeout(resolve, 1));
+      expect(teardowns).toEqual(['interceptor']);
+    });
+
+    it('should unsubscribe from the handler result when the consumer unsubscribes', async () => {
+      let unsubscribed = false;
+      const handlerResult$ = new Observable(() => () => {
+        unsubscribed = true;
+      });
+      const observable$ = (await run(
+        [{ intercept: (_c, h) => h.handle() }],
+        async () => handlerResult$,
+      )) as Observable<unknown>;
+      const subscription = observable$.subscribe();
+      await new Promise(resolve => setTimeout(resolve, 1));
+      subscription.unsubscribe();
+      expect(unsubscribed).toBe(true);
+    });
+
+    it('should accept an Observable of another copy of rxjs returned by an interceptor', async () => {
+      const source$ = of('foreign');
+      const foreign$ = {
+        lift: source$.lift.bind(source$),
+        subscribe: source$.subscribe.bind(source$),
+        [observable]: () => source$,
+      };
+      const result = await transformToResult(
+        await run([{ intercept: () => foreign$ as any }], async () => 1),
+      );
+      expect(result).toBe('foreign');
+    });
+
+    it('should accept a Promise of an Observable returned by an interceptor', async () => {
+      const result = await transformToResult(
+        await run(
+          [{ intercept: async (_c, h) => h.handle() }],
+          async () => 'p',
+        ),
+      );
+      expect(result).toBe('p');
+    });
+
+    it('should turn an interceptor throwing synchronously into an error notification', async () => {
+      const observable$ = (await run(
+        [
+          {
+            intercept: () => {
+              throw new Error('boom');
+            },
+          },
+        ],
+        async () => 1,
+      )) as Observable<unknown>;
+      await expect(lastValueFrom(observable$)).rejects.toThrow('boom');
+    });
+
+    describe('when a teardown throws once the request has failed', () => {
+      // e.g. an interceptor's finalize() that releases what the handler was
+      // to create
+      const teardownError = new Error('teardown');
+      const throwingTeardown: NestInterceptor = {
+        intercept: (_c, h) =>
+          h.handle().pipe(
+            finalize(() => {
+              throw teardownError;
+            }),
+          ),
+      };
+      let unhandled: ReturnType<typeof vi.fn>;
+      let errorLogSpy: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        unhandled = vi.fn();
+        process.on('unhandledRejection', unhandled);
+        process.on('uncaughtException', unhandled);
+        errorLogSpy = vi
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+      });
+      afterEach(() => {
+        process.off('unhandledRejection', unhandled);
+        process.off('uncaughtException', unhandled);
+      });
+
+      const settle = async (observable$: Observable<unknown>) => {
+        await lastValueFrom(observable$).catch(() => undefined);
+        await new Promise(resolve => setTimeout(resolve, 5));
+      };
+
+      it('should log what the teardown throws when the handler rejects', async () => {
+        await settle(
+          (await run([throwingTeardown], () =>
+            Promise.reject(new Error('handler')),
+          )) as Observable<unknown>,
+        );
+
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(errorLogSpy).toHaveBeenCalled();
+      });
+
+      it('should log what the teardown throws when the request succeeds behind an async interceptor', async () => {
+        await settle(
+          (await run(
+            [throwingTeardown, { intercept: async (_c, h) => h.handle() }],
+            async () => 1,
+          )) as Observable<unknown>,
+        );
+
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(errorLogSpy).toHaveBeenCalled();
+      });
+
+      it('should log what the teardown throws when an interceptor rejects', async () => {
+        await settle(
+          (await run(
+            [
+              throwingTeardown,
+              { intercept: () => Promise.reject(new Error('interceptor')) },
+            ],
+            async () => 1,
+          )) as Observable<unknown>,
+        );
+
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(errorLogSpy).toHaveBeenCalled();
+      });
+    });
+
+    it('should subscribe the Observable an interceptor returns without a microtask hop', async () => {
+      const calls: string[] = [];
+      const observable$ = (await run(
+        [
+          { intercept: (_c, h) => h.handle() },
+          {
+            intercept: (_c, h) => {
+              calls.push('second');
+              return h.handle();
+            },
+          },
+        ],
+        async () => 1,
+      )) as Observable<unknown>;
+      observable$.subscribe();
+      expect(calls).toEqual(['second']);
+    });
+  });
+
   describe('createContext', () => {
     it('should return execution context object', () => {
       const instance = { constructor: {} };
@@ -182,6 +428,27 @@ describe('InterceptorsConsumer', () => {
 
       expect(context.getClass()).toEqual(instance.constructor);
       expect(context.getHandler()).toEqual(callback);
+    });
+    describe('when a mixin helper overwrote the "constructor" of the host prototype', () => {
+      class Mixin {
+        public mixedIn() {}
+      }
+      class Host {
+        public own() {}
+      }
+      // What the TypeScript handbook's `applyMixins()` does
+      Object.defineProperties(
+        Host.prototype,
+        Object.getOwnPropertyDescriptors(Mixin.prototype),
+      );
+      registerClassRef(Host);
+
+      it('should return the registered class, not the overwritten "constructor"', () => {
+        const context = consumer.createContext([], new Host(), () => null);
+
+        expect(Host.prototype.constructor).toBe(Mixin);
+        expect(context.getClass()).toBe(Host);
+      });
     });
   });
   describe('transformDeferred', () => {
@@ -192,6 +459,16 @@ describe('InterceptorsConsumer', () => {
         expect(await lastValueFrom(consumer.transformDeferred(next))).toEqual(
           val,
         );
+      });
+    });
+    describe('when next() result is a plain value', () => {
+      it('should emit it in the turn that resolves next()', async () => {
+        const emitted: unknown[] = [];
+        consumer
+          .transformDeferred(() => Promise.resolve(1))
+          .subscribe(value => emitted.push(value));
+        await Promise.resolve();
+        expect(emitted).toEqual([1]);
       });
     });
     describe('when next() result is Promise', () => {
@@ -287,9 +564,9 @@ describe('InterceptorsConsumer', () => {
           .subscribe({ error: () => {} });
         sub.unsubscribe();
         resolveNext(new Response(new ReadableStream({ cancel })));
-        await new Promise(resolve => setImmediate(resolve));
 
-        expect(cancel).toHaveBeenCalledTimes(1);
+        // Nothing has read it, so it is started before it is cancelled
+        await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
       });
     });
   });

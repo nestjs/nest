@@ -1,6 +1,6 @@
 import FindMyWay from 'find-my-way';
 import { METHODS } from 'http';
-import { match, parse, TokenData, type Token } from 'path-to-regexp';
+import { compile, match, parse, TokenData, type Token } from 'path-to-regexp';
 import { getLiteralPrefix, getPrefixSkips, loosen } from './utils.js';
 
 export type RouteHandler = (
@@ -13,8 +13,8 @@ export interface RouteMatch {
   handlers: RouteHandler[];
   params: Record<string, any>;
   /**
-   * The params of each handler, when the routes of the handlers name them
-   * differently (`params` are then those of the first handler).
+   * The params of each handler, when their routes have different names or
+   * optional captures (`params` are then those of the first handler).
    */
   paramsByHandler?: Record<string, any>[];
   /** Registration order of each handler, see {@link RouteTable.lookupRest}. */
@@ -36,8 +36,10 @@ interface RouteRecord {
    * pass control to each other through `next()`, as in Express.
    */
   paramNames: string[][];
-  /** Whether the routes of the handlers name their parameters differently. */
-  hasDistinctNames: boolean;
+  /** Rematches an optional route from the captures of its concrete variant. */
+  paramsMatchers: (ParamsMatcher | undefined)[];
+  /** Whether the handlers need separate parameter objects. */
+  hasDistinctParams: boolean;
   /** Whether the last parameter is a trailing wildcard (find-my-way's `*`). */
   hasWildcard: boolean;
   /** Number of "/" in the route path before the wildcard. */
@@ -46,6 +48,8 @@ interface RouteRecord {
   wildcardOffset: number;
   /** See `FindMyWayVariant.hasMixedSegment`. */
   hasMixedSegment: boolean;
+  /** See `FindMyWayVariant.endsWithBareParam`. */
+  endsWithBareParam: boolean;
   /** Every route of a HEAD record, see `RouteTable.addToRecord()`. */
   entries?: RecordEntry[];
   /**
@@ -61,6 +65,7 @@ interface RecordEntry {
   handler: RouteHandler;
   seq: number;
   paramNames: string[];
+  paramsMatcher: ParamsMatcher | undefined;
   pathMatcher: Matcher | undefined;
   /** Upper-case method of the route, `null` for every method. */
   method: string | null;
@@ -82,6 +87,7 @@ interface FoundRoute {
 }
 
 interface FindMyWayVariant {
+  tokens: Token[];
   path: string;
   paramNames: string[];
   hasWildcard: boolean;
@@ -94,6 +100,11 @@ interface FindMyWayVariant {
   hasMixedSegment: boolean;
   /** Ends with "/", see `toFindMyWayPath()`. */
   trailingSlash: boolean;
+  /**
+   * Whether the route ends with a parameter or wildcard that is a whole
+   * segment ("/users/:id", "/files/*path"), see `RouteTable.lookup()`.
+   */
+  endsWithBareParam: boolean;
 }
 
 function hasDistinctNames(paramNames: string[][]): boolean {
@@ -114,6 +125,10 @@ function positionalName(index: number) {
 }
 
 type Matcher = (path: string) => false | { params: Record<string, any> };
+type ParamsMatcher = (
+  values: Record<string, string>,
+  wildcard: string[] | undefined,
+) => ReturnType<Matcher>;
 
 interface FallbackRoute {
   method: string | null;
@@ -122,6 +137,11 @@ interface FallbackRoute {
   seq: number;
   /** Also in find-my-way, but for its variants ending with "/". */
   partial?: boolean;
+  /**
+   * A route find-my-way cannot express, without a wildcard
+   * (":name@:host"), see `RouteTable.lookup()`.
+   */
+  precise?: boolean;
   /**
    * For a partial route, matches its variants ending with "/" alone ("/files/"
    * of "/files/{*path}"), see `RouteTable.lookup()`.
@@ -135,6 +155,8 @@ interface RegisteredRoute {
   path: string;
   /** Compiled on first use. */
   matcher?: Matcher;
+  /** Its group-free variants as segments, see `reportIfShadowed()`. */
+  segments?: Segment[][];
   /** What every path the route matches starts with. */
   prefix: string;
   handler: RouteHandler;
@@ -185,6 +207,29 @@ export interface RouteTableOptions {
    * not limited. Defaults to {@link MAX_PARAM_LENGTH}.
    */
   maxParamLength?: number;
+  /**
+   * Called when a route with a parameter next to text in a segment
+   * (":name@:host"), which the table matches after the others, cannot be
+   * reached for some paths another, less specific route of the table also
+   * matches (":id/settings"): those paths go to that route.
+   *
+   * @internal
+   */
+  onShadowedRoute?: (route: ShadowedRoute) => void;
+}
+
+/**
+ * A route that `RouteTable` cannot reach for some paths, see
+ * {@link RouteTableOptions.onShadowedRoute}.
+ *
+ * @internal
+ */
+export interface ShadowedRoute {
+  /** Upper-case method, or `null` for every method. */
+  method: string | null;
+  path: string;
+  /** The route that serves those paths instead. */
+  by: { method: string | null; path: string };
 }
 
 /**
@@ -199,15 +244,141 @@ export const PARAM_TOO_LONG: RouteMatch = Object.freeze({
 
 // What `find()` returns in that case (find-my-way's onMaxParamLength result)
 const TOO_LONG = {} as FoundRoute;
-// What `find()` returns when path-to-regexp does not match what find-my-way
-// did, as for an empty parameter (see `lookup()`)
+// What `find()` returns for a wildcard the path leaves empty, without an
+// empty segment (see `emptyWildcard()` and `lookup()`): "/files/v-" for
+// "/files/v-*rest"
 const EMPTY_PARAM = {} as FoundRoute;
-// The same, for a parameter or wildcard that is a whole segment of the route:
-// the path then has an empty segment ("/users//profile" for
-// "/users/:id/profile"), or is "/" (for "/:id")
+// The same, for a wildcard that is a whole segment of the route: "/files/"
+// for "/files/*path"
 const EMPTY_SEGMENT = {} as FoundRoute;
 
 function noop() {}
+
+// A segment of a group-free route: its tokens, or a wildcard taking the rest
+// of the path
+type Segment = Token[] | typeof REST;
+const REST = 'rest';
+
+// How specific a segment is: text, then a parameter next to text, then a
+// parameter, then a wildcard (as find-my-way ranks them)
+function segmentRank(segment: Segment): number {
+  if (segment === REST) {
+    return 0;
+  }
+  const hasParam = segment.some(token => token.type === 'param');
+  const hasText = segment.some(token => token.type === 'text');
+  return !hasParam ? 3 : hasText || segment.length > 1 ? 2 : 1;
+}
+
+// Splits a group-free route into its segments ("/a/:x@:y" gives [], [a] and
+// [x, @, y]); `undefined` for a wildcard that is not the last token
+function toSegments(tokens: Token[]): Segment[] | undefined {
+  const segments: Segment[] = [];
+  let current: Token[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === 'text') {
+      token.value.split('/').forEach((part, index) => {
+        if (index > 0) {
+          segments.push(current);
+          current = [];
+        }
+        if (part !== '') {
+          current.push({ type: 'text', value: part });
+        }
+      });
+    } else if (token.type === 'param') {
+      current.push(token);
+    } else if (
+      token.type === 'wildcard' &&
+      i === tokens.length - 1 &&
+      current.length === 0
+    ) {
+      segments.push(REST);
+      return segments;
+    } else {
+      return undefined;
+    }
+  }
+  segments.push(current);
+  return segments;
+}
+
+// A path segment `segment` matches: its text, with "x" for each parameter
+function sampleSegment(segment: Token[]): string {
+  return segment
+    .map(token => (token.type === 'text' ? token.value : 'x'))
+    .join('');
+}
+
+/**
+ * A path that both `precise`, a route without a wildcard, and `other` may
+ * match, when `other` is less specific than `precise` in some segment (a
+ * parameter where `precise` has text): taken from `other` where it only has
+ * text, from `precise` elsewhere. `undefined` when there is none.
+ */
+function getSharedPath(
+  precise: Segment[],
+  other: Segment[],
+): string | undefined {
+  const rest = other[other.length - 1] === REST;
+  const fixed = rest ? other.length - 1 : other.length;
+  if (rest ? precise.length <= fixed : precise.length !== fixed) {
+    return undefined;
+  }
+  let lessSpecific = false;
+  const parts: string[] = [];
+  for (let i = 0; i < precise.length; i++) {
+    const own = precise[i] as Token[];
+    const theirs = i < fixed ? other[i] : REST;
+    if (segmentRank(theirs) < segmentRank(own)) {
+      lessSpecific = true;
+    }
+    parts.push(
+      theirs !== REST && segmentRank(theirs) === 3
+        ? sampleSegment(theirs)
+        : sampleSegment(own),
+    );
+  }
+  return lessSpecific ? parts.join('/') : undefined;
+}
+
+function getSegments(route: RegisteredRoute): Segment[][] {
+  if (route.segments === undefined) {
+    const { tokens } = parse(route.path);
+    route.segments =
+      countGroups(tokens) > MAX_EXPANDED_GROUPS
+        ? []
+        : expandGroups(tokens)
+            .map(toSegments)
+            .filter(segments => segments !== undefined);
+  }
+  return route.segments;
+}
+
+function tokensHaveWildcard(tokens: Token[]): boolean {
+  return tokens.some(
+    token =>
+      token.type === 'wildcard' ||
+      (token.type === 'group' && tokensHaveWildcard(token.tokens)),
+  );
+}
+
+/**
+ * What `find()` returns for a wildcard that `path` leaves empty. In a path
+ * with an empty segment ("/docs/a//" for "/docs/:id/*page"), only the routes
+ * of the record may still match, as for an empty parameter (see `lookup()`);
+ * other paths may go to another route.
+ */
+function emptyWildcard(
+  record: RouteRecord,
+  path: string,
+  sentinel: FoundRoute,
+): FoundRoute {
+  return path.indexOf('//') === -1
+    ? sentinel
+    : { handlers: [], seqs: record.seqs, params: {}, mismatch: 'param' };
+}
 
 const GET_AND_HEAD = ['GET', 'HEAD'];
 
@@ -298,6 +469,7 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
   let segmentText = 0;
   let segmentHasParam = false;
   let hasMixedSegment = false;
+  let endsWithBareParam = false;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     switch (token.type) {
@@ -332,6 +504,8 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
         if (segmentText > 0 || segmentHasParam) {
           hasMixedSegment = true;
         }
+        endsWithBareParam =
+          i === tokens.length - 1 && segmentText === 0 && !segmentHasParam;
         path += `:${positionalName(paramNames.length)}`;
         paramNames.push(token.name);
         segmentHasParam = true;
@@ -344,6 +518,7 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
           return undefined;
         }
         wildcardSlashes = path.split('/').length - 1;
+        endsWithBareParam = segmentText === 0;
         path += '*';
         paramNames.push(token.name);
         hasWildcard = true;
@@ -363,6 +538,7 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
   // "/admin", as with Express, but find-my-way's ignoreTrailingSlash would
   const trailingSlash = path.length > 1 && path.endsWith('/');
   return {
+    tokens,
     path: path || '/',
     paramNames,
     hasWildcard,
@@ -370,6 +546,7 @@ function toFindMyWayPath(tokens: Token[]): FindMyWayVariant | undefined {
     wildcardOffset: hasWildcard ? segmentText : 0,
     hasMixedSegment,
     trailingSlash,
+    endsWithBareParam,
   };
 }
 
@@ -390,20 +567,22 @@ export class RouteTable {
   private readonly records = new Map<string, RouteRecord>();
   private readonly fallbackRoutes: FallbackRoute[] = [];
   private readonly routes: RegisteredRoute[] = [];
-  /**
-   * The routes that can match a path with an empty segment ("/a//b"), in
-   * registration order: those with a wildcard, a variant ending with "/" or
-   * holding "//", a variant in the tree as "/" (where "//" goes), or a variant
-   * find-my-way cannot express.
-   */
-  private readonly emptySegmentRoutes: RegisteredRoute[] = [];
   /** See `getPrefixSkips()`, for `lookupFirst()` and `lookupRest()`. */
   private routeSkips: number[] | undefined;
   private seq = 0;
   private hasPartialRoutes = false;
+  private hasPreciseFallbacks = false;
+  /** Whether the record `find()` last matched ends with a bare parameter. */
+  private foundBareParam = false;
+  /** The routes of `fallbackRoutes` that are `precise`. */
+  private readonly preciseRoutes: RegisteredRoute[] = [];
+  /** The pairs of routes `onShadowedRoute` was called for. */
+  private readonly reportedShadows = new Set<string>();
+  private readonly onShadowedRoute: RouteTableOptions['onShadowedRoute'];
 
   constructor(options: RouteTableOptions = {}) {
     this.maxParamLength = options.maxParamLength ?? MAX_PARAM_LENGTH;
+    this.onShadowedRoute = options.onShadowedRoute;
     const routerOptions = {
       ignoreTrailingSlash: true,
       maxParamLength: this.maxParamLength,
@@ -418,6 +597,13 @@ export class RouteTable {
    * @param method Upper-case HTTP method, or `null` for every method.
    */
   public add(method: string | null, path: string, handler: RouteHandler) {
+    this.register(method, path, handler);
+    if (this.onShadowedRoute !== undefined && this.preciseRoutes.length > 0) {
+      this.reportShadowedRoutes(this.routes[this.routes.length - 1]);
+    }
+  }
+
+  private register(method: string | null, path: string, handler: RouteHandler) {
     const seq = this.seq++;
     const route: RegisteredRoute = {
       method,
@@ -434,32 +620,24 @@ export class RouteTable {
         ? undefined
         : expandGroups(tokens);
     const variants = expanded?.map(toFindMyWayPath) ?? [undefined];
-    // A variant ending with "/" also matches the path with one more "/"
-    // ("/a{/}" matches "/a//"), as "/" does ("//"); one find-my-way cannot
-    // express may be anything
-    if (
-      variants.some(
-        variant =>
-          variant === undefined ||
-          variant.hasWildcard ||
-          variant.trailingSlash ||
-          variant.path === '/' ||
-          variant.path.includes('//'),
-      )
-    ) {
-      this.emptySegmentRoutes.push(route);
-    }
-
     if (
       variants.some(variant => variant === undefined) ||
       variants.every(variant => variant!.trailingSlash)
     ) {
+      const precise =
+        variants.some(variant => variant === undefined) &&
+        !tokensHaveWildcard(tokens);
       this.fallbackRoutes.push({
         method,
         matcher: compileMatcher(path),
         handler,
         seq,
+        precise,
       });
+      this.hasPreciseFallbacks ||= precise;
+      if (precise) {
+        this.preciseRoutes.push(route);
+      }
       return;
     }
     // The variants ending with "/" ("/admin/" of "/admin/{*path}") stay out
@@ -507,6 +685,29 @@ export class RouteTable {
           recordMatcher = matcher;
         }
       }
+      // A variant without some of the route's groups, with a parameter next
+      // to text or another parameter in a segment ("/:name.:ext" of
+      // "/:name{.:locale}.:ext"), may win over a longer variant in
+      // find-my-way when an earlier route put its node in the tree first:
+      // its captures then come from the route's own pattern. The variant with
+      // every group, and the other ones, keep find-my-way's.
+      let paramsMatcher: ParamsMatcher | undefined;
+      if (variant !== variants[0] && variant.hasMixedSegment) {
+        let index = 0;
+        const tokens = variant.tokens.map(token =>
+          token.type === 'param'
+            ? { ...token, name: positionalName(index++) }
+            : token.type === 'wildcard'
+              ? { ...token, name: '*' }
+              : token,
+        );
+        const toPath = compile(new TokenData(tokens));
+        const matcher = (route.matcher ??= compileMatcher(path));
+        // Positional captures retain repeated names; rebuilding encodes values
+        // once while preserving literal route text.
+        paramsMatcher = (values, wildcard) =>
+          matcher(toPath(wildcard ? { ...values, '*': wildcard } : values));
+      }
       for (const treeMethod of treeMethods) {
         if (
           !this.addToRecord(
@@ -516,6 +717,7 @@ export class RouteTable {
             handler,
             seq,
             recordMatcher,
+            paramsMatcher,
           )
         ) {
           // Same shape as an existing route under different parameter names
@@ -531,6 +733,70 @@ export class RouteTable {
     }
   }
 
+  /**
+   * Reports the routes of `preciseRoutes` that `route`, just added, keeps
+   * from some of their paths, or the one route that keeps `route` from them.
+   */
+  private reportShadowedRoutes(route: RegisteredRoute) {
+    if (this.preciseRoutes.includes(route)) {
+      for (const other of this.routes) {
+        if (!this.preciseRoutes.includes(other)) {
+          this.reportIfShadowed(route, other);
+        }
+      }
+      return;
+    }
+    for (const precise of this.preciseRoutes) {
+      this.reportIfShadowed(precise, route);
+    }
+  }
+
+  private reportIfShadowed(precise: RegisteredRoute, other: RegisteredRoute) {
+    if (
+      precise.method !== null &&
+      other.method !== null &&
+      precise.method !== other.method
+    ) {
+      return;
+    }
+    // Nest registers a route once per version or host it serves
+    const key = `${precise.method} ${precise.path}\n${other.method} ${other.path}`;
+    if (this.reportedShadows.has(key)) {
+      return;
+    }
+    const method = precise.method ?? other.method ?? 'GET';
+    try {
+      for (const own of getSegments(precise)) {
+        for (const theirs of getSegments(other)) {
+          const path = getSharedPath(own, theirs);
+          if (
+            path === undefined ||
+            !(precise.matcher ??= compileMatcher(precise.path))(path) ||
+            !(other.matcher ??= compileMatcher(other.path))(path)
+          ) {
+            continue;
+          }
+          const found = this.lookup(method, path);
+          if (
+            found !== null &&
+            found.seqs.includes(other.seq) &&
+            !found.seqs.includes(precise.seq)
+          ) {
+            this.reportedShadows.add(key);
+            this.onShadowedRoute!({
+              method: precise.method,
+              path: precise.path,
+              by: { method: other.method, path: other.path },
+            });
+            return;
+          }
+        }
+      }
+    } catch {
+      // Only a diagnostic: a path it cannot build or match is not reported
+    }
+  }
+
   private addToRecord(
     treeMethod: string,
     variant: FindMyWayVariant,
@@ -538,6 +804,7 @@ export class RouteTable {
     handler: RouteHandler,
     seq: number,
     pathMatcher: Matcher | undefined,
+    paramsMatcher: ParamsMatcher | undefined,
   ): boolean {
     const {
       path: routePath,
@@ -546,6 +813,7 @@ export class RouteTable {
       wildcardSlashes,
       wildcardOffset,
       hasMixedSegment,
+      endsWithBareParam,
     } = variant;
     const key = `${treeMethod} ${routePath}`;
     let record = this.records.get(key);
@@ -554,11 +822,13 @@ export class RouteTable {
         handlers: [],
         seqs: [],
         paramNames: [],
-        hasDistinctNames: false,
+        paramsMatchers: [],
+        hasDistinctParams: false,
         hasWildcard,
         wildcardSlashes,
         wildcardOffset,
         hasMixedSegment,
+        endsWithBareParam,
         pathMatchers: [],
         hasPathMatchers: false,
       };
@@ -574,14 +844,22 @@ export class RouteTable {
       record.handlers.push(handler);
       record.seqs.push(seq);
       record.paramNames.push(paramNames);
+      record.paramsMatchers.push(paramsMatcher);
       record.pathMatchers.push(pathMatcher);
-      record.hasDistinctNames = hasDistinctNames(record.paramNames);
+      record.hasDistinctParams = this.hasDistinctParams(record);
       return true;
     }
     // A HEAD route takes precedence over the GET routes of the same path,
     // which then only run through lookupRest()
     const entries = (record.entries ??= []);
-    entries.push({ handler, seq, paramNames, pathMatcher, method });
+    entries.push({
+      handler,
+      seq,
+      paramNames,
+      pathMatcher,
+      paramsMatcher,
+      method,
+    });
     const hasHead = entries.some(entry => entry.method === 'HEAD');
     const active = hasHead
       ? entries.filter(entry => entry.method !== 'GET')
@@ -589,9 +867,17 @@ export class RouteTable {
     record.handlers = active.map(entry => entry.handler);
     record.seqs = active.map(entry => entry.seq);
     record.paramNames = active.map(entry => entry.paramNames);
+    record.paramsMatchers = active.map(entry => entry.paramsMatcher);
     record.pathMatchers = active.map(entry => entry.pathMatcher);
-    record.hasDistinctNames = hasDistinctNames(record.paramNames);
+    record.hasDistinctParams = this.hasDistinctParams(record);
     return true;
+  }
+
+  private hasDistinctParams(record: RouteRecord): boolean {
+    return (
+      hasDistinctNames(record.paramNames) ||
+      (record.handlers.length > 1 && record.paramsMatchers.some(Boolean))
+    );
   }
 
   public lookup(method: string, path: string): RouteMatch | null {
@@ -624,12 +910,9 @@ export class RouteTable {
         found.seqs.map(seq => this.routes[seq]),
       );
     } else if (found === EMPTY_PARAM || found === EMPTY_SEGMENT) {
-      // A wildcard left empty: find-my-way does not look past the most
-      // specific route, while another one may match. A path with an empty
-      // segment can only match `emptySegmentRoutes`.
-      if (path.indexOf('//') !== -1) {
-        return this.lookupFirst(method, path, this.emptySegmentRoutes);
-      }
+      // A wildcard left empty, in a path without an empty segment (see
+      // `emptyWildcard()`): find-my-way does not look past the most specific
+      // route, while another one may match
       if (found === EMPTY_PARAM) {
         return this.lookupFirst(
           method,
@@ -641,6 +924,15 @@ export class RouteTable {
       found = null;
     }
     if (found !== null) {
+      // A route find-my-way cannot express (":name@:host") is more specific
+      // than a parameter or wildcard that takes its whole segment (":id",
+      // "*path"), which find-my-way would pick for the same path
+      if (this.hasPreciseFallbacks && this.foundBareParam) {
+        const precise = this.lookupFallback(method, path, undefined, true);
+        if (precise !== null && precise !== PARAM_TOO_LONG) {
+          return precise;
+        }
+      }
       // find-my-way serves "/admin/" with a route for "/admin" (or a
       // catch-all), while it may be for the variant ending with "/" of a route
       // registered before ("/admin/{*path}"), as Express would match it. Any
@@ -704,7 +996,7 @@ export class RouteTable {
       for (let i = 0; i < record.wildcardSlashes; i++) {
         const slash = path.indexOf('/', start);
         if (slash === -1) {
-          return EMPTY_PARAM;
+          return emptyWildcard(record, path, EMPTY_PARAM);
         }
         start = slash + 1;
       }
@@ -717,16 +1009,23 @@ export class RouteTable {
       }
       // path-to-regexp wildcards match one or more characters
       if (start === 0 || end <= start) {
-        return record.wildcardOffset > 0 || record.hasMixedSegment
-          ? EMPTY_PARAM
-          : EMPTY_SEGMENT;
+        return emptyWildcard(
+          record,
+          path,
+          record.wildcardOffset > 0 || record.hasMixedSegment
+            ? EMPTY_PARAM
+            : EMPTY_SEGMENT,
+        );
       }
-      wildcard = path.slice(start, end).split('/').map(decodeSegment);
+      // Up to the very end of the path, a final "/" included: path-to-regexp
+      // captures it too ("/files/a/" is ["a", ""] for "/files/*path"), and
+      // the route has to read the value its middleware was matched with
+      wildcard = path.slice(start).split('/').map(decodeSegment);
     }
-    // Every handler sees the parameters under the names its route uses: with
-    // the same names for all of them, one object serves every handler
+    // Share one object unless handlers need different names or captures.
+    this.foundBareParam = record.endsWithBareParam;
     let params = new ParamsObject();
-    const paramsByHandler = record.hasDistinctNames ? [params] : undefined;
+    const paramsByHandler = record.hasDistinctParams ? [params] : undefined;
     // find-my-way matched "/admin/x/" with the variant of "/admin/{*path}"
     // without the "/", path-to-regexp gives the route's own parameters
     const usePathMatchers =
@@ -751,6 +1050,18 @@ export class RouteTable {
         }
         Object.assign(params, result.params);
         continue;
+      }
+      // See `RouteTable.add()`
+      const paramsMatcher = record.paramsMatchers[h];
+      if (paramsMatcher !== undefined) {
+        const result = paramsMatcher(values, wildcard);
+        if (result) {
+          params = result.params;
+          if (paramsByHandler !== undefined) {
+            paramsByHandler[h] = params;
+          }
+          continue;
+        }
       }
       const names = record.paramNames[h];
       const last = names.length - 1;
@@ -819,9 +1130,14 @@ export class RouteTable {
     path: string,
     // Only the partial routes registered before this one
     beforeSeq?: number,
+    // Only the routes find-my-way cannot express, without a wildcard
+    preciseOnly = false,
   ): RouteMatch | null {
     let exceeded = false;
     for (const route of this.fallbackRoutes) {
+      if (preciseOnly && !route.precise) {
+        continue;
+      }
       if (beforeSeq !== undefined) {
         if (route.seq >= beforeSeq) {
           break;

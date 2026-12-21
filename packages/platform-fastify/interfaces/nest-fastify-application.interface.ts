@@ -1,4 +1,7 @@
-import { FastifyCorsOptions } from '@fastify/cors';
+import {
+  FastifyCorsOptions,
+  FastifyCorsOptionsDelegateCallback,
+} from '@fastify/cors';
 import type { HttpServer, INestApplication } from '@nestjs/common';
 import {
   FastifyBodyParser,
@@ -81,7 +84,9 @@ export interface NestFastifyApplication<
    *
    * @returns {void}
    */
-  enableCors(options?: FastifyCorsOptions): void;
+  enableCors(
+    options?: FastifyCorsOptions | FastifyCorsOptionsDelegateCallback,
+  ): void;
 
   /**
    * Sets a view engine for templates (views), for example: `pug`, `handlebars`, or `ejs`.

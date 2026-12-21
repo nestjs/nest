@@ -112,7 +112,14 @@ export class SseStream extends Transform {
   private readonly _isHttp2: boolean;
 
   constructor(req?: IncomingMessage) {
-    super({ objectMode: true });
+    // The marks count events, not their size. Kept low, so that the events a
+    // client is not reading wait where "maxPendingDataLength" counts them,
+    // rather than here
+    super({
+      objectMode: true,
+      readableHighWaterMark: 1,
+      writableHighWaterMark: 2,
+    });
     this._isHttp2 = (req?.httpVersionMajor ?? 1) > 1;
     // Under HTTP/2 these calls are not request-scoped: `setTimeout` is routed
     // to the shared `Http2Session` and the rest to the shared TCP socket, so

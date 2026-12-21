@@ -291,9 +291,9 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
       } catch (err) {
         return callback({ err, isDisposed: true });
       }
-      if (message.id && message.id !== packet.id) {
-        return undefined;
-      }
+      // The inbox belongs to this request alone, so whatever arrives on it is
+      // its reply. The "id" is not compared: in a reply from a service that is
+      // not a Nest app, it is part of the payload.
       const { err, response, isDisposed } = message;
       if (isDisposed || err) {
         return callback({
@@ -345,6 +345,11 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
           err: Error | null,
           msg: NatsMsg,
         ) => Promise<never>,
+        // The server answers a publish it refuses (no permission for the
+        // subject) with an error and no reply. nats.js hands that error to
+        // the subscription whose "requestSubject" (copied over from these
+        // options, as its own request() sets it) is the refused subject.
+        requestSubject: channel,
       });
 
       cleanup = () => {

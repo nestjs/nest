@@ -1,9 +1,13 @@
-import type { DynamicModule, Type } from '@nestjs/common';
+import type { DynamicModule, Logger, Type } from '@nestjs/common';
 import { ModuleOverride } from '../../interfaces/module-override.interface.js';
 import { DependenciesScanner } from '../../scanner.js';
 import { ModuleCompiler } from '../compiler.js';
 import { SilentLogger } from '../helpers/silent-logger.js';
 import { InstanceLoader } from '../instance-loader.js';
+import {
+  invalidateInstanceLinks,
+  setModulesInLazyLoad,
+} from '../instance-links-host.js';
 import { Module } from '../module.js';
 import { ModuleRef } from '../module-ref.js';
 import { ModulesContainer } from '../modules-container.js';
@@ -11,6 +15,10 @@ import { LazyModuleLoaderLoadOptions } from './lazy-module-loader-options.interf
 
 export class LazyModuleLoader {
   private readonly modulesInFlight = new WeakMap<Module, Promise<void>>();
+  // The instance loader is shared by every load(), so its logger is swapped
+  // for the first silent load() in flight and restored after the last one.
+  private silentLoadsInFlight = 0;
+  private loggerBeforeSilentLoads?: Logger;
 
   constructor(
     private readonly dependenciesScanner: DependenciesScanner,
@@ -72,6 +80,7 @@ export class LazyModuleLoader {
     modulesToBuild.forEach(moduleInstance =>
       this.modulesInFlight.set(moduleInstance, build),
     );
+    setModulesInLazyLoad(modulesToBuild, true);
     try {
       await build;
     } catch (err) {
@@ -81,6 +90,9 @@ export class LazyModuleLoader {
       modulesToBuild.forEach(moduleInstance =>
         this.modulesInFlight.delete(moduleInstance),
       );
+      setModulesInLazyLoad(modulesToBuild, false);
+      // Lookups through any `ModuleRef` see the modules from now on
+      invalidateInstanceLinks(this.modulesContainer);
     }
     const [targetModule] = moduleInstances;
     return this.getTargetModuleRef(targetModule);
@@ -95,28 +107,26 @@ export class LazyModuleLoader {
     if (moduleInstances.length === 0) {
       return;
     }
-    const originalLogger = (this.instanceLoader as any).logger;
+    const isSilent = loadOpts?.logger === false;
+    if (isSilent && this.silentLoadsInFlight++ === 0) {
+      this.loggerBeforeSilentLoads = (this.instanceLoader as any).logger;
+      this.instanceLoader.setLogger(new SilentLogger());
+    }
     try {
-      this.registerLoggerConfiguration(loadOpts);
-
       const lazyModulesContainer =
         this.createLazyModulesContainer(moduleInstances);
       await this.dependenciesScanner.scanModulesForDependencies(
         lazyModulesContainer,
+        this.moduleOverrides,
       );
       await this.instanceLoader.createInstancesOfDependencies(
         lazyModulesContainer,
       );
     } finally {
-      if (loadOpts?.logger === false) {
-        this.instanceLoader.setLogger(originalLogger);
+      if (isSilent && --this.silentLoadsInFlight === 0) {
+        this.instanceLoader.setLogger(this.loggerBeforeSilentLoads!);
+        this.loggerBeforeSilentLoads = undefined;
       }
-    }
-  }
-
-  private registerLoggerConfiguration(loadOpts?: LazyModuleLoaderLoadOptions) {
-    if (loadOpts?.logger === false) {
-      this.instanceLoader.setLogger(new SilentLogger());
     }
   }
 

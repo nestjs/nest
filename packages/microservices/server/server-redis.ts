@@ -1,10 +1,12 @@
 import {
   NO_MESSAGE_HANDLER,
   REDIS_DEFAULT_HOST,
+  REDIS_DEFAULT_MAX_MESSAGE_SIZE,
   REDIS_DEFAULT_PORT,
 } from '../constants.js';
 import { RedisContext } from '../ctx-host/index.js';
 import { Transport } from '../enums/index.js';
+import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import { MaxRedisChannelLengthExceededException } from '../errors/max-redis-channel-length-exceeded.exception.js';
 import {
   RedisEvents,
@@ -36,15 +38,24 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
 
   protected subClient: Redis;
   protected pubClient: Redis;
+  protected readonly maxMessageSize: number;
   protected isManuallyClosed = false;
   protected wasInitialConnectionSuccessful = false;
   protected pendingEventListeners: Array<{
     event: keyof RedisEvents;
     callback: RedisEvents[keyof RedisEvents];
   }> = [];
+  private closeCount = 0;
 
   constructor(protected readonly options: Required<RedisOptions>['options']) {
     super();
+    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
+    // A value that is not a number (such as NaN from an unset environment
+    // variable) gets the default: no size compares greater than NaN
+    this.maxMessageSize =
+      maxMessageSize == null || isNaN(maxMessageSize)
+        ? REDIS_DEFAULT_MAX_MESSAGE_SIZE
+        : maxMessageSize;
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -53,9 +64,23 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
   public async listen(
     callback: (err?: unknown, ...optionalParams: unknown[]) => void,
   ) {
+    const closeCount = this.closeCount;
     try {
-      this.subClient = await this.createRedisClient();
-      this.pubClient = await this.createRedisClient();
+      const subClient = await this.createRedisClient();
+      const pubClient = await this.createRedisClient().catch(err => {
+        subClient.disconnect();
+        throw err;
+      });
+      if (this.closeCount !== closeCount) {
+        // The clients connect lazily and have not connected yet. "quit" would
+        // connect them first, "disconnect" just ends them.
+        subClient.disconnect();
+        pubClient.disconnect();
+        callback(new Error('Connection closed'));
+        return;
+      }
+      this.subClient = subClient;
+      this.pubClient = pubClient;
       // A close() before this listen() must not keep retries off for good.
       // Set once the replacement clients exist, so an old client cannot report
       // its own "end" through the flag while the swap is in progress
@@ -110,6 +135,7 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
   }
 
   public async close() {
+    this.closeCount++;
     this.isManuallyClosed = true;
     if (this.getOptionsProp(this.options, 'gracefulShutdown')) {
       await this.stopReceivingMessages();
@@ -184,6 +210,11 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
     pub: Redis,
     pattern: string,
   ) {
+    if (buffer.length > this.maxMessageSize) {
+      // Decoding it could exhaust the heap, which ends the process. The id is
+      // inside the message, so a request cannot be answered either.
+      throw new MaxPacketLengthExceededException(buffer.length);
+    }
     const rawMessage = this.parseMessage(buffer);
     if (
       this.options?.wildcards &&

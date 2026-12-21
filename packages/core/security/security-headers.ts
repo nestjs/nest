@@ -161,6 +161,12 @@ export function serializeContentSecurityPolicy(
       fail(`Content-Security-Policy directive "${name}" is set twice.`);
     }
     seen.add(name);
+    // As for the other options, undefined is "not given": only null and
+    // false remove a directive, so a value missing from the configuration
+    // keeps the default
+    if (rawValue === undefined) {
+      continue;
+    }
 
     const values = normalizeDirectiveValue(name, rawValue);
     if (values === null) {
@@ -202,9 +208,9 @@ function normalizeDirectiveName(rawName: string): string {
 
 function normalizeDirectiveValue(
   name: string,
-  value: ContentSecurityPolicyDirectiveValue | undefined,
+  value: ContentSecurityPolicyDirectiveValue,
 ): readonly string[] | null {
-  if (value === null || value === false || value === undefined) {
+  if (value === null || value === false) {
     return null;
   }
   if (value === true) {
@@ -447,9 +453,9 @@ function pick(
   option: string,
   value: unknown,
   allowed: readonly string[],
-  fallback: string,
+  fallback?: string,
 ): string {
-  if (value === undefined) {
+  if (value === undefined && fallback !== undefined) {
     return fallback;
   }
   if (!isString(value) || !allowed.includes(value)) {
@@ -473,7 +479,8 @@ function resolveReferrerPolicy(
   }
   const unique = new Set<unknown>();
   for (const token of tokens) {
-    pick('referrerPolicy.policy', token, REFERRER_POLICIES, 'no-referrer');
+    // An entry of the list has no default, unlike the option itself
+    pick('referrerPolicy.policy', token, REFERRER_POLICIES);
     if (unique.has(token)) {
       fail(`referrerPolicy.policy contains "${token}" more than once.`);
     }

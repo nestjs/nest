@@ -18,7 +18,11 @@ export type ContextIdResolverFn = (info: HostComponentInfo) => ContextId;
 
 export interface ContextIdResolver {
   /**
-   * Payload associated with the custom context id
+   * Payload associated with the custom context id. Durable providers get it
+   * as their request object. For non-durable providers, its keys are copied
+   * onto the request object (e.g. the RPC or WebSocket context), where they
+   * take the place of any field of the same name, so use names that do not
+   * clash with the request's own, such as `{ tenantId }`.
    */
   payload: unknown;
   /**

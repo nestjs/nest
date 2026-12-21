@@ -19,6 +19,7 @@ import {
   type SecurityRequestHook,
   type VersionValue,
   addLeadingSlash,
+  isFunction,
   isNil,
   isObject,
   isString,
@@ -40,8 +41,8 @@ import type {
 import { createRequire } from 'module';
 import { pathToRegexp } from 'path-to-regexp';
 import serveStatic from 'serve-static';
-import { Duplex, Readable, Transform, Writable } from 'stream';
-import { types } from 'util';
+import { Duplex, Readable, Writable } from 'stream';
+import type { NestNodeApplication } from '../interfaces/nest-node-application.interface.js';
 import type {
   NestNodeBodyParserOptionsFor,
   NestNodeBodyParserType,
@@ -63,14 +64,18 @@ import { createRequestClass } from './configured-request.js';
 import { type NodeViewOptions, ViewRenderer } from '../views/view-renderer.js';
 import {
   endWithoutBody,
+  isBinaryBody,
   NodeRequest,
   NodeResponse,
+  omitInvalidTrailer,
   ROUTE_ERROR_HANDLER,
   SHUTTING_DOWN,
   toBytes,
 } from './node-request.js';
 import { getMediaTypeVersion } from './utils/get-media-type-version.util.js';
 import { onResponseClose } from './utils/on-response-close.util.js';
+import { setTextContentType } from './utils/set-text-content-type.util.js';
+import { toWritableChunks } from './utils/to-writable-chunks.util.js';
 
 type StreamableHandlerResponse = Parameters<StreamableFile['errorHandler']>[1];
 
@@ -147,6 +152,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
   NodeRequest,
   NodeResponse
 > {
+  declare protected readonly __nestApplicationType: NestNodeApplication;
   declare protected instance: NodeRouter;
   private readonly logger = new Logger(NodeAdapter.name);
   private readonly openConnections = new Set<Duplex>();
@@ -188,6 +194,10 @@ export class NodeAdapter extends AbstractHttpAdapter<
       // For the requests of another server the router handles
       router.requestPrototype = this.requestClass.prototype;
     }
+    router.onShadowedRoute = ({ method, path, by }) =>
+      this.logger.warn(
+        `Route "${method ?? 'ALL'} ${path}" may not be reached for the paths that "${by.method ?? 'ALL'} ${by.path}" also matches, which go to the latter. Give one of the two routes a path the other cannot match.`,
+      );
     this.setInstance(router);
   }
 
@@ -256,13 +266,19 @@ export class NodeAdapter extends AbstractHttpAdapter<
     }
     if (body instanceof StreamableFile) {
       // A stream that failed before the reply (e.g. while an interceptor
-      // awaited) has already emitted its 'error' event
-      const { errored } = body.getStream();
-      if (errored) {
+      // awaited) has already emitted its 'error' event, and one destroyed
+      // without an error emits nothing more, so piping either of them would
+      // never end the response
+      const earlyError = getEarlyStreamError(body.getStream());
+      if (earlyError) {
         return body.errorHandler(
-          errored,
+          earlyError,
           this.toStreamableHandlerResponse(response),
         );
+      }
+      // No body for a 204, 205 or 304 (RFC 9110), as for any other body
+      if (endWithoutBody(response)) {
+        return body.getStream().destroy();
       }
       this.applyStreamHeaders(response, body);
       const stream = body.getStream();
@@ -281,7 +297,15 @@ export class NodeAdapter extends AbstractHttpAdapter<
       // ends once the source is readable or has ended instead, which still
       // leaves an error opening it (e.g. a missing file) to the error handler.
       if (response.req?.method === 'HEAD') {
-        const end = () => response.end();
+        // Called from a stream listener, where nothing else would catch a
+        // throw from committing the headers (e.g. an invalid status message)
+        const end = () => {
+          try {
+            response.end();
+          } catch (err) {
+            this.handleStreamError(body, err, response);
+          }
+        };
         if (stream.readableEnded) {
           end();
         } else {
@@ -289,7 +313,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
         }
         return response.on('error', (err: Error) => body.errorLogger(err));
       }
-      return this.toWritableChunks(stream)
+      return toWritableChunks(stream, 'A StreamableFile')
         .pipe<Writable>(response)
         .on('error', (err: Error) => body.errorLogger(err));
     }
@@ -312,6 +336,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
         // A custom error body (e.g. "new HttpException({ ... }, 404)") need
         // not have a "statusCode" of its own
         (isObject(body) &&
+          !isBinaryBody(body) &&
           !isNil(statusCode) &&
           statusCode >= HttpStatus.BAD_REQUEST))
     ) {
@@ -327,16 +352,16 @@ export class NodeAdapter extends AbstractHttpAdapter<
       response.send !== NodeResponse.prototype.send ||
       response.json !== NodeResponse.prototype.json
     ) {
-      return isObject(body) && !ArrayBuffer.isView(body)
+      return isObject(body) && !isBinaryBody(body)
         ? response.json(body)
-        : response.send(ArrayBuffer.isView(body) ? body : String(body));
+        : response.send(isBinaryBody(body) ? body : String(body));
     }
-    // Buffers, typed arrays and DataViews go out as binary, as with Fastify
-    if (ArrayBuffer.isView(body)) {
+    // Buffers, typed arrays, DataViews and ArrayBuffers go out as binary,
+    // as with Fastify
+    if (isBinaryBody(body)) {
       return this.writeBody(
         response,
         toBytes(body),
-        responseContentType,
         'application/octet-stream',
       );
     }
@@ -344,16 +369,10 @@ export class NodeAdapter extends AbstractHttpAdapter<
       return this.writeBody(
         response,
         JSON.stringify(body) ?? '',
-        responseContentType,
         'application/json; charset=utf-8',
       );
     }
-    return this.writeBody(
-      response,
-      String(body),
-      responseContentType,
-      'text/plain; charset=utf-8',
-    );
+    return this.writeBody(response, String(body), 'text/plain; charset=utf-8');
   }
 
   public status(response: NodeResponse, statusCode: number) {
@@ -384,12 +403,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
       }
       return response.send(html);
     }
-    return this.writeBody(
-      response,
-      html,
-      response.getHeader('Content-Type'),
-      'text/html; charset=utf-8',
-    );
+    return this.writeBody(response, html, 'text/html; charset=utf-8');
   }
 
   public redirect(response: NodeResponse, statusCode: number, url: string) {
@@ -455,7 +469,9 @@ export class NodeAdapter extends AbstractHttpAdapter<
   }
 
   public appendHeader(response: NodeResponse, name: string, value: string) {
-    return response.appendHeader(name, value);
+    // Into a new list, as Express does: Node's own appendHeader() pushes onto
+    // the array a setHeader() was given, which the app may reuse
+    return response.append(name, value);
   }
 
   public normalizePath(path: string): string {
@@ -531,10 +547,14 @@ export class NodeAdapter extends AbstractHttpAdapter<
   }
 
   public useStaticAssets(path: string, options?: ServeStaticOptions) {
-    if (options?.prefix) {
-      return this.use(options.prefix, serveStatic(path, options));
+    if (isFunction(options?.setHeaders)) {
+      options = { ...options, setHeaders: this.guardSetHeaders(options) };
     }
-    return this.use(serveStatic(path, options));
+    const serve = serveFiles(serveStatic(path, options));
+    if (options?.prefix) {
+      return this.use(options.prefix, serve);
+    }
+    return this.use(serve);
   }
 
   public setViewEngine(options: NodeViewOptions | string) {
@@ -570,7 +590,70 @@ export class NodeAdapter extends AbstractHttpAdapter<
   }
 
   public enableCors(options?: CorsOptions | CorsOptionsDelegate<any>) {
-    return this.use(cors(options as any));
+    // The cors package drops what the options delegate and the origin
+    // function return, so the rejection of an async one would go unhandled.
+    // It fails the request through the function's callback instead.
+    const withOrigin = (corsOptions: CorsOptions | undefined) =>
+      isFunction(corsOptions?.origin)
+        ? {
+            ...corsOptions,
+            origin: this.observeCorsCallback(corsOptions.origin),
+          }
+        : corsOptions;
+    if (isFunction(options)) {
+      const delegate = this.observeCorsCallback(options);
+      return this.use(
+        cors((req: any, callback: Function) =>
+          delegate(req, (err: Error | null, corsOptions?: CorsOptions) =>
+            callback(err, withOrigin(corsOptions)),
+          ),
+        ),
+      );
+    }
+    return this.use(cors(withOrigin(options) as any));
+  }
+
+  private guardSetHeaders(options: ServeStaticOptions) {
+    const { setHeaders } = options;
+    const logger = this.logger;
+    // send calls it from a file system callback, where nothing else would
+    // catch a throw. The response is destroyed, as send goes on to stream
+    // the file once it returns.
+    return function (this: unknown, res: any, path: string, stat: any) {
+      try {
+        const result = setHeaders!.call(this, res, path, stat);
+        if (result && typeof result.then === 'function') {
+          result.then(undefined, (err: unknown) => logger.error(err));
+        }
+      } catch (err) {
+        logger.error(err);
+        res.destroy();
+      }
+    };
+  }
+
+  private observeCorsCallback(fn: Function) {
+    return (arg: unknown, callback: Function) => {
+      let completed = false;
+      const callbackOnce = (err: Error | null, value?: unknown) => {
+        if (completed) {
+          if (err) {
+            this.logger.error(err);
+          }
+          return;
+        }
+        completed = true;
+        callback(err, value);
+      };
+      const result = fn(arg, callbackOnce);
+      if (result && typeof result.then === 'function') {
+        result.then(undefined, (err: unknown) =>
+          callbackOnce(
+            err instanceof Error ? err : new Error('CORS callback failed'),
+          ),
+        );
+      }
+    };
   }
 
   public createMiddlewareFactory(
@@ -739,6 +822,14 @@ export class NodeAdapter extends AbstractHttpAdapter<
         const extractedVersion = versioningOptions.extractor(req);
 
         if (Array.isArray(version)) {
+          // No version was supplied
+          if (
+            version.includes(VERSION_NEUTRAL) &&
+            (isUndefined(extractedVersion) ||
+              (Array.isArray(extractedVersion) && !extractedVersion.length))
+          ) {
+            return handler(req, res, next);
+          }
           if (
             Array.isArray(extractedVersion) &&
             version.filter(v => extractedVersion.includes(v as string)).length
@@ -908,6 +999,17 @@ export class NodeAdapter extends AbstractHttpAdapter<
     if (!prototype) {
       const { constructor: _, ...methods } =
         Object.getOwnPropertyDescriptors(own);
+      const writeHead: ((...args: unknown[]) => unknown) | undefined =
+        methods.writeHead?.value;
+      if (writeHead) {
+        // It calls the one of ServerResponse, past NodeResponse.writeHead()
+        methods.writeHead.value = function (
+          this: http.ServerResponse,
+          ...args: unknown[]
+        ) {
+          return omitInvalidTrailer(this, () => writeHead.apply(this, args));
+        };
+      }
       prototype = Object.create(base, methods) as object;
       this.injectedPrototypes.set(own, prototype);
     }
@@ -971,17 +1073,20 @@ export class NodeAdapter extends AbstractHttpAdapter<
     }
   }
 
-  // Writes the headers in a single "writeHead()" call, which is cheaper than
+  // Writes the default headers in a single "writeHead()" call, cheaper than
   // one "setHeader()" per header, with an explicit "Content-Length" (also
   // sent in answer to HEAD requests, which carry no body).
   private writeBody(
     response: NodeResponse,
     payload: string | Uint8Array,
-    contentType: unknown,
     defaultContentType: string,
   ) {
     if (endWithoutBody(response)) {
       return;
+    }
+    const contentType = response.getHeader('Content-Type');
+    if (typeof payload === 'string' && contentType !== undefined) {
+      setTextContentType(response, defaultContentType);
     }
     const contentLength =
       typeof payload === 'string'
@@ -1040,50 +1145,24 @@ export class NodeAdapter extends AbstractHttpAdapter<
     err: Error,
     response: NodeResponse,
   ) {
-    try {
-      streamable.errorHandler(err, this.toStreamableHandlerResponse(response));
-    } catch (handlerError) {
+    const onHandlerError = (handlerError: unknown) => {
       this.logger.error(handlerError);
       if (!response.writableEnded) {
         response.destroy();
       }
-    }
-  }
-
-  /**
-   * response.write() throws for a chunk that is neither a string nor bytes,
-   * inside the "data" listener of pipe(), where nothing catches it. A source
-   * in object mode (e.g. "Readable.from()" over values) is checked as it is
-   * read instead, and fails like any other stream on such a chunk.
-   */
-  private toWritableChunks(stream: Readable): Readable {
-    if (!stream.readableObjectMode) {
-      return stream;
-    }
-    // Passes the chunks on as they are (an empty string, too, which sends
-    // the headers early), one at a time, so that it does not read ahead of
-    // the response
-    const checked = new Transform({
-      objectMode: true,
-      highWaterMark: 1,
-      transform(chunk, _encoding, callback) {
-        callback(null, isWritableChunk(chunk) ? chunk : undefined);
-      },
-    });
-    // Registered before pipe(), so the source fails as it emits the chunk,
-    // before it can end. Its error handler then answers the request, or
-    // aborts a response that has started, as for a file that fails midway.
-    stream.on('data', chunk => {
-      if (!isWritableChunk(chunk)) {
-        checked.destroy();
-        stream.destroy(
-          new TypeError(
-            `A StreamableFile can only send string and Uint8Array chunks, received ${typeof chunk}`,
-          ),
-        );
+    };
+    try {
+      // Typed as returning nothing, but an async handler returns a promise
+      const result: unknown = streamable.errorHandler(
+        err,
+        this.toStreamableHandlerResponse(response),
+      );
+      if (result && typeof (result as Promise<void>).then === 'function') {
+        (result as Promise<void>).then(undefined, onHandlerError);
       }
-    });
-    return stream.pipe(checked);
+    } catch (handlerError) {
+      onHandlerError(handlerError);
+    }
   }
 
   private setHeaderIfNotExists(
@@ -1116,10 +1195,6 @@ export class NodeAdapter extends AbstractHttpAdapter<
   }
 }
 
-function isWritableChunk(chunk: unknown): chunk is string | Uint8Array {
-  return typeof chunk === 'string' || types.isUint8Array(chunk);
-}
-
 /**
  * Returns true when `err` is an "http-errors"-shaped error (the body parsers,
  * csrf, etc.), as the ExpressAdapter checks it.
@@ -1134,4 +1209,70 @@ function isHttpError(
     typeof (err as any).statusCode === 'number' &&
     (err as any).status === (err as any).statusCode
   );
+}
+
+/**
+ * Returns the error a StreamableFile source can no longer be piped for. That
+ * is the error it failed with, or for a source destroyed before it ended
+ * without one (e.g. "fs.ReadStream#close()"), a premature close error like
+ * the one `stream.finished()` reports.
+ */
+function getEarlyStreamError(stream: Readable): Error | undefined {
+  if (stream.errored) {
+    return stream.errored;
+  }
+  if (stream.destroyed && !stream.readableEnded) {
+    return Object.assign(new Error('Premature close'), {
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+    });
+  }
+  return undefined;
+}
+
+/**
+ * Serves files for the routing path of the request only (see
+ * `getRoutingPath()`), the path middleware mounted on a subdirectory is
+ * matched against. A path that names a file only once serve-static has
+ * normalized it (an empty or dot segment, an encoded "/", a backslash) is
+ * passed on, so that it is not served past the middleware of the directory
+ * it is in.
+ */
+function serveFiles(serve: ReturnType<typeof serveStatic>) {
+  return (req: NodeRequest, res: NodeResponse, next: (err?: any) => void) => {
+    const url = req.url!;
+    let path: string;
+    try {
+      path = getRoutingPath(url);
+    } catch {
+      return next();
+    }
+    if (!isCanonicalFilePath(path)) {
+      return next();
+    }
+    const query = url.indexOf('?');
+    req.url = query === -1 ? path : path + url.slice(query);
+    serve(req, res, (err?: any) => {
+      req.url = url;
+      next(err);
+    });
+  };
+}
+
+function isCanonicalFilePath(path: string): boolean {
+  if (path.indexOf('\\') !== -1 || /%2f/i.test(path)) {
+    return false;
+  }
+  const segments = path.split('/');
+  // The first is before the leading "/", the last may be empty (a directory)
+  for (let i = 1; i < segments.length; i++) {
+    const segment = segments[i];
+    if (
+      (segment === '' && i < segments.length - 1) ||
+      segment === '.' ||
+      segment === '..'
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

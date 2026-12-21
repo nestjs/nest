@@ -5,6 +5,7 @@ import {
   type RpcExceptionFilterMetadata,
   selectExceptionFilterMetadata,
   isEmptyArray,
+  isFunction,
   isUndefined,
 } from '@nestjs/common/internal';
 import type { ArgumentsHost } from '@nestjs/common';
@@ -26,12 +27,41 @@ export class RpcExceptionsHandler extends BaseRpcExceptionFilter {
     reportUnhandled = false,
   ): Observable<any> {
     const filterResult$ = this.invokeCustomFilters(exception, host);
+    if (isFunction((filterResult$ as any)?.then)) {
+      // What an async filter returns is known once it settles. A filter that
+      // rejects is left as it is: the caller answers and logs that.
+      return Promise.resolve<unknown>(filterResult$).then(result =>
+        this.isLeftUnanswered(result)
+          ? this.handleUnanswered(exception, host, reportUnhandled)
+          : result,
+      ) as unknown as Observable<any>;
+    }
     // `undefined` stands for "not handled": no filter caught the exception,
     // or the one that did returned nothing. Any other falsy result is still
     // the response, wrapped as RxJS accepts only streams from `catchError()`.
-    if (!isUndefined(filterResult$)) {
+    if (!isUndefined(filterResult$) && !this.isLeftUnanswered(filterResult$)) {
       return filterResult$ || of(filterResult$);
     }
+    return this.handleUnanswered(exception, host, reportUnhandled);
+  }
+
+  /**
+   * An `Error` that a filter returns is not a reply. A filter written for
+   * another context hands it back, e.g. a GraphQL exception filter returns
+   * the error for GraphQL to report, and it runs for message handlers too
+   * once it is bound to them (as an inherited global filter of a hybrid
+   * application is). Sent as the reply, the error would reach the peer as a
+   * successful result, with its enumerable properties.
+   */
+  private isLeftUnanswered(result: unknown): boolean {
+    return result instanceof Error;
+  }
+
+  private handleUnanswered(
+    exception: Error | RpcException,
+    host: ArgumentsHost,
+    reportUnhandled: boolean,
+  ): Observable<any> {
     if (reportUnhandled && exception instanceof RpcException) {
       BaseRpcExceptionFilter.logger.error(exception);
     }

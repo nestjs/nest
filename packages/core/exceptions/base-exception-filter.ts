@@ -13,7 +13,13 @@ import { STATUS_CODES } from 'http';
 import { AbstractHttpAdapter } from '../adapters/index.js';
 import { MESSAGES } from '../constants.js';
 import { HttpAdapterHost } from '../helpers/http-adapter-host.js';
-import { isObject } from '@nestjs/common/internal';
+import { isFunction, isObject } from '@nestjs/common/internal';
+
+/**
+ * How long, in milliseconds, a failed response whose "end()" a middleware has
+ * replaced may take to end before it is destroyed (see `abortResponse()`).
+ */
+const REPLACED_END_TIMEOUT = 5_000;
 
 export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
   private static readonly logger = new Logger('ExceptionsHandler');
@@ -47,7 +53,7 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
     if (!applicationRef.isHeadersSent(response)) {
       applicationRef.reply(response, message, exception.getStatus());
     } else {
-      applicationRef.end(response);
+      this.abortResponse(response, applicationRef);
     }
   }
 
@@ -70,12 +76,53 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
     if (!applicationRef.isHeadersSent(response)) {
       applicationRef.reply(response, body, body.statusCode);
     } else {
-      applicationRef.end(response);
+      this.abortResponse(response, applicationRef);
     }
 
     if (!(exception instanceof IntrinsicException)) {
       BaseExceptionFilter.logger.error(exception);
     }
+  }
+
+  /**
+   * Closes a response whose headers have left already. The code that began
+   * the reply (e.g. a handler on "@Res()" that a timeout interceptor gave up
+   * on) is not stopped by the exception and may keep writing: ending the
+   * response would pass the partial body off as complete, and a later write
+   * to an ended response that has not finished yet emits an "error" nobody
+   * listens to. A response that is still open is destroyed instead, which
+   * discards such writes; one its writer has ended is left to finish.
+   *
+   * A middleware that replaces "end()" may hold back the end of a complete
+   * response: "compression" until the body is compressed, "express-session"
+   * until the session is saved. Such a response is only destroyed if it does
+   * not end in time.
+   */
+  private abortResponse(
+    response: any,
+    applicationRef: AbstractHttpAdapter | HttpServer,
+  ) {
+    // A Fastify reply keeps the Node.js response in "raw"
+    const rawResponse = response?.raw ?? response;
+    if (
+      rawResponse?.writableEnded === false &&
+      isFunction(rawResponse.destroy)
+    ) {
+      if (!Object.hasOwn(rawResponse, 'end')) {
+        rawResponse.destroy();
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (!rawResponse.writableEnded) {
+          rawResponse.destroy();
+        }
+      }, REPLACED_END_TIMEOUT);
+      // No "close" follows if the client has left already
+      timer.unref();
+      rawResponse.once('close', () => clearTimeout(timer));
+      return;
+    }
+    applicationRef.end(response);
   }
 
   public isExceptionObject(err: any): err is Error {
@@ -94,9 +141,11 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
     }
 
     if (
-      // Fastify's schema validation errors are plain errors with this code
+      // Fastify's schema validation errors are plain errors with this code.
+      // Fastify also puts it on an error thrown inside a validator, with a
+      // 500 status: that one is the application's, not the client's
       (err.constructor?.name === 'FastifyError' ||
-        err.code === 'FST_ERR_VALIDATION') &&
+        (err.code === 'FST_ERR_VALIDATION' && err.statusCode < 500)) &&
       typeof err.code === 'string' &&
       typeof err.statusCode === 'number'
     ) {

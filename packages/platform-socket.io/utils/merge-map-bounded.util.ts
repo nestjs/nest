@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import {
   defer,
   Observable,
@@ -7,6 +8,8 @@ import {
 
 interface WaitingValue<T> {
   value: T;
+  // The async context the value arrived in, kept for a value that waits
+  scope?: AsyncResource;
   next?: WaitingValue<T>;
 }
 
@@ -21,6 +24,9 @@ interface WaitingValue<T> {
  * e.g. to stop reading from the client in the meantime. Where reading cannot
  * be stopped, `maxWaiting` caps the list: a value that arrives while that many
  * wait is dropped, and `onOverflow` is called, e.g. to disconnect the client.
+ * A value that waits is projected in the async context it arrived in, as it
+ * would have been without waiting, not in that of whatever freed its slot,
+ * e.g. the completion of another client's handler.
  */
 export function mergeMapBounded<T, R>(
   project: (value: T) => ObservableInput<R>,
@@ -47,7 +53,7 @@ export function mergeMapBounded<T, R>(
         }
         isDraining = true;
         while (head && active < concurrent && !subscriber.closed) {
-          const { value } = head;
+          const { value, scope } = head;
           head = head.next;
           waiting--;
           if (!head) {
@@ -55,7 +61,7 @@ export function mergeMapBounded<T, R>(
             tail = undefined;
           }
           active++;
-          subscriber.add(
+          const start = () =>
             defer(() => project(value)).subscribe({
               next: result => subscriber.next(result),
               error: err => subscriber.error(err),
@@ -63,8 +69,8 @@ export function mergeMapBounded<T, R>(
                 active--;
                 drain();
               },
-            }),
-          );
+            });
+          subscriber.add(scope ? scope.runInAsyncScope(start) : start());
         }
         isDraining = false;
 
@@ -87,6 +93,10 @@ export function mergeMapBounded<T, R>(
               return;
             }
             const node: WaitingValue<T> = { value };
+            if (head || !(active < concurrent)) {
+              // It waits, so it may be started from another context
+              node.scope = new AsyncResource('mergeMapBounded');
+            }
             tail = head ? (tail!.next = node) : (head = node);
             waiting++;
             drain();

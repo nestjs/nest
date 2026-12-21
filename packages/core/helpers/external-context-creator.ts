@@ -16,6 +16,7 @@ import { GuardsConsumer, GuardsContextCreator } from '../guards/index.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
 import { NestContainer } from '../injector/container.js';
 import { ContextId, InstanceWrapper } from '../injector/instance-wrapper.js';
+import type { Module } from '../injector/module.js';
 import { ModulesContainer } from '../injector/modules-container.js';
 import {
   InterceptorsConsumer,
@@ -26,6 +27,7 @@ import { getClassRef } from './class-ref-registry.js';
 import { ContextUtils, ParamProperties } from './context-utils.js';
 import { ExternalErrorProxy } from './external-proxy.js';
 import { HandlerMetadataStorage } from './handler-metadata-storage.js';
+import { isThenable } from './is-thenable.js';
 import { ExternalHandlerMetadata } from './interfaces/external-handler-metadata.interface.js';
 import { ParamsMetadata } from './interfaces/params-metadata.interface.js';
 
@@ -119,12 +121,15 @@ export class ExternalContextCreator {
       this.getHostModuleKey(instance, classRef, inquirerId) ||
       this.getContextModuleKey(classRef);
     // Transient enhancers are created per host, so those of a static entry
-    // provider can only be found with that provider as the inquirer.
-    inquirerId ??= this.modulesContainer
-      .get(moduleKey)
-      ?.entryProviders.find(
-        item => item.token === classRef || item.instance === instance,
-      )?.id;
+    // provider can only be found with that provider as the inquirer (not with
+    // an alias of it, which holds the same instance).
+    const hostModule = this.modulesContainer.get(moduleKey);
+    inquirerId ??=
+      hostModule?.entryProviders.find(
+        item =>
+          !item.isAlias &&
+          (item.token === classRef || item.instance === instance),
+      )?.id ?? this.getHostController(hostModule, classRef, instance)?.id;
     const { argsLength, paramtypes, getParamsMetadata } = this.getMetadata<
       TParamsMetadata,
       TContext
@@ -180,7 +185,8 @@ export class ExternalContextCreator {
       (initialArgs: unknown[], ...args: unknown[]) =>
       async () => {
         if (fnApplyPipes) {
-          await fnApplyPipes(initialArgs, ...args);
+          const pendingPipes = fnApplyPipes(initialArgs, ...args);
+          pendingPipes && (await pendingPipes);
           return callback.apply(instance, initialArgs);
         }
         return callback.apply(instance, args);
@@ -278,7 +284,25 @@ export class ExternalContextCreator {
         return key;
       }
     }
+    for (const [key, moduleRef] of this.modulesContainer.entries()) {
+      if (moduleRef.controllers.has(moduleCtor)) {
+        return key;
+      }
+    }
     return emptyModuleKey;
+  }
+
+  /**
+   * Returns the controller wrapper of the given module that holds the host,
+   * as the enhancers of a controller are registered with it as the host.
+   */
+  private getHostController(
+    moduleRef: Module | undefined,
+    classRef: Function,
+    instance: object,
+  ): InstanceWrapper | undefined {
+    const wrapper = moduleRef?.controllers.get(classRef);
+    return wrapper?.instance === instance ? wrapper : undefined;
   }
 
   /**
@@ -305,6 +329,12 @@ export class ExternalContextCreator {
     for (const [key, moduleRef] of this.modulesContainer.entries()) {
       const wrapper = moduleRef.providers.get(classRef);
       if (isHost(wrapper) && !wrapper.isNotMetatype) {
+        return key;
+      }
+    }
+    // A controller is registered under its class as well
+    for (const [key, moduleRef] of this.modulesContainer.entries()) {
+      if (isHost(moduleRef.controllers.get(classRef))) {
         return key;
       }
     }
@@ -372,31 +402,64 @@ export class ExternalContextCreator {
   public createPipesFn(
     pipes: PipeTransform[],
     paramsOptions: (ParamProperties & { metatype?: unknown })[],
-  ) {
-    const pipesFn = async (args: unknown[], ...params: unknown[]) => {
-      const resolveParamValue = async (
-        param: ParamProperties & { metatype?: unknown },
-      ) => {
-        const {
-          index,
-          extractValue,
-          type,
-          data,
-          metatype,
-          pipes: paramPipes,
-          schema,
-        } = param;
-        const value = extractValue(...params);
+  ):
+    | ((args: unknown[], ...params: unknown[]) => Promise<unknown> | undefined)
+    | null {
+    if (!paramsOptions.length) {
+      return null;
+    }
+    // Which pipes a param runs through is fixed for the handler, so it is
+    // worked out once here rather than on every call.
+    const params = paramsOptions.map(
+      ({
+        index,
+        extractValue,
+        type,
+        data,
+        metatype,
+        pipes: paramPipes,
+        schema,
+      }) => ({
+        index,
+        extractValue,
+        metadata: { metatype, type, data, schema } as ArgumentMetadata,
+        pipes: pipes.concat(paramPipes),
+      }),
+    );
 
-        args[index] = await this.getParamValue(
-          value,
-          { metatype, type, data, schema } as ArgumentMetadata,
-          pipes.concat(paramPipes),
-        );
-      };
-      await Promise.all(paramsOptions.map(resolveParamValue));
+    const applyPipes = async (
+      args: unknown[],
+      param: (typeof params)[number],
+      value: unknown,
+    ) => {
+      args[param.index] = await this.getParamValue(
+        value,
+        param.metadata,
+        param.pipes,
+      );
     };
-    return paramsOptions.length ? pipesFn : null;
+
+    return (args: unknown[], ...extractArgs: unknown[]) => {
+      // A value no pipe runs on is final once extracted and needs no promise,
+      // unless it is a thenable, which getParamValue() has always settled.
+      // The rest, and any extractor that throws, go through one
+      // Promise.all() in param order, as before.
+      let pending: Promise<void>[] | undefined;
+      for (let i = 0; i < params.length; i++) {
+        const param = params[i];
+        try {
+          const value = param.extractValue(...extractArgs);
+          if (param.pipes.length > 0 || isThenable(value)) {
+            (pending ??= []).push(applyPipes(args, param, value));
+          } else {
+            args[param.index] = value;
+          }
+        } catch (err) {
+          (pending ??= []).push(Promise.reject(err));
+        }
+      }
+      return pending && Promise.all(pending);
+    };
   }
 
   public async getParamValue<T>(

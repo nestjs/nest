@@ -17,6 +17,7 @@ import { Module } from './module.js';
 import { ModulesContainer } from './modules-container.js';
 import { ByReferenceModuleOpaqueKeyFactory } from './opaque-key-factory/by-reference-module-opaque-key-factory.js';
 import { DeepHashedModuleOpaqueKeyFactory } from './opaque-key-factory/deep-hashed-module-opaque-key-factory.js';
+import { invalidateInstanceLinks } from './instance-links-host.js';
 import { ModuleOpaqueKeyFactory } from './opaque-key-factory/interfaces/module-opaque-key-factory.interface.js';
 import {
   type EnhancerSubtype,
@@ -285,9 +286,19 @@ export class NestContainer {
     if (!moduleRef) {
       throw new UnknownModuleException();
     }
+    const replacedRef = moduleRef.providers.get(
+      moduleRef.isCustomProvider(provider) ? provider.provide : provider,
+    );
     const providerKey = moduleRef.addProvider(provider, enhancerSubtype!);
     const providerRef = moduleRef.getProviderByKey(providerKey);
 
+    if (replacedRef && replacedRef !== providerRef) {
+      // The module keeps the later provider of a token, so the replaced one
+      // is never instantiated and must not be discovered
+      DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
+        replacedRef,
+      ]);
+    }
     DiscoverableMetaHostCollection.inspectProvider(this.modules, providerRef);
 
     return providerKey as Function;
@@ -328,9 +339,15 @@ export class NestContainer {
     if (isNil(controller)) {
       throw new CircularDependencyException(moduleRef.metatype.name);
     }
+    const replacedRef = moduleRef.controllers.get(controller);
     moduleRef.addController(controller);
 
     const controllerRef = moduleRef.controllers.get(controller)!;
+    if (replacedRef && replacedRef !== controllerRef) {
+      DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
+        replacedRef,
+      ]);
+    }
     DiscoverableMetaHostCollection.inspectController(
       this.modules,
       controllerRef,
@@ -347,6 +364,7 @@ export class NestContainer {
         continue;
       }
       this.modules.delete(moduleRef.token);
+      invalidateInstanceLinks(this.modules);
       this.globalModules.delete(moduleRef);
       this.dynamicModulesMetadata.delete(moduleRef.token);
       this.modules.forEach(module => module.imports.delete(moduleRef));
@@ -364,8 +382,27 @@ export class NestContainer {
     }
   }
 
-  public replace(toReplace: any, options: { scope: any[] | null }) {
-    this.modules.forEach(moduleRef => moduleRef.replace(toReplace, options));
+  public replace(
+    toReplace: any,
+    options: { scope: any[] | null; isProvider?: boolean },
+  ) {
+    this.modules.forEach(moduleRef => {
+      const providerRef = options.isProvider
+        ? moduleRef.providers.get(toReplace)
+        : undefined;
+      moduleRef.replace(toReplace, options);
+      if (providerRef) {
+        // The wrapper now stands for another class or value, so it must be
+        // discovered by the metadata of that one, not of the replaced class
+        DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
+          providerRef,
+        ]);
+        DiscoverableMetaHostCollection.inspectProvider(
+          this.modules,
+          providerRef,
+        );
+      }
+    });
   }
 
   public bindGlobalScope() {

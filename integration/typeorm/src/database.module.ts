@@ -20,6 +20,8 @@ export class DatabaseModule {
           synchronize: true,
           retryAttempts: 2,
           retryDelay: 1000,
+          // mysql2 >= 3.26 only fetches the server key over TLS unless allowed
+          extra: { allowPublicKeyRetrieval: true },
         }),
       ],
     };

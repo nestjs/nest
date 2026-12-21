@@ -1,5 +1,6 @@
 import { once } from 'events';
-import { createServer } from 'http';
+import { createServer, get } from 'http';
+import { type AddressInfo, connect } from 'net';
 import { WebSocket, WebSocketServer } from 'ws';
 import { WsAdapter } from '../adapters/ws-adapter.js';
 
@@ -161,5 +162,124 @@ describe('WsAdapter createWithoutListener', () => {
     expect(() => adapter.createWithoutListener({ namespace: '/chat' })).toThrow(
       /does not support namespaces/,
     );
+  });
+});
+
+describe('WsAdapter allowRequest', () => {
+  const create = (options: Record<string, unknown>) => {
+    const adapter = new WsAdapter(createServer());
+    const warn = vi
+      .spyOn(adapter['logger'], 'warn')
+      .mockImplementation(() => undefined);
+    adapter.create(0, { path: '/live', ...options });
+    return { adapter, warn };
+  };
+
+  it('should refuse a gateway with only "allowRequest"', async () => {
+    const adapter = new WsAdapter(createServer());
+    vi.spyOn(adapter['logger'], 'error').mockImplementation(() => undefined);
+
+    expect(() =>
+      adapter.create(0, { path: '/live', allowRequest: () => undefined }),
+    ).toThrow(/does not call "allowRequest"/);
+    await adapter.dispose();
+  });
+
+  it('should not warn when the gateway sets "verifyClient" too', async () => {
+    const { adapter, warn } = create({
+      allowRequest: () => undefined,
+      verifyClient: () => true,
+    });
+
+    expect(warn).not.toHaveBeenCalled();
+    await adapter.dispose();
+  });
+});
+
+describe('WsAdapter on a port of its own', () => {
+  const getFreePort = async () => {
+    const probe = createServer();
+    await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise(resolve => probe.close(resolve));
+    return port;
+  };
+  // A client that connects and never sends a request
+  const connectSilently = async (port: number) => {
+    const socket = connect(port, '127.0.0.1');
+    // reset when the server closes it
+    socket.on('error', () => undefined);
+    await once(socket, 'connect');
+    return socket;
+  };
+  const settlesWithin = (promise: Promise<unknown>, ms: number) =>
+    Promise.race([
+      promise.then(() => 'settled'),
+      new Promise(resolve => setTimeout(() => resolve('pending'), ms)),
+    ]);
+
+  it.each([
+    ['without a path', undefined],
+    ['with a path', '/live'],
+  ])(
+    'should not wait for a connection that sent nothing when it closes %s',
+    async (_, path) => {
+      const adapter = new WsAdapter();
+      const port = await getFreePort();
+      const server = adapter.create(port, { path, host: '127.0.0.1' });
+      const httpServer =
+        adapter['httpServersRegistry'].get(port) ??
+        adapter['ownHttpServers'].get(server);
+      if (!httpServer.listening) {
+        await once(httpServer, 'listening');
+      }
+      // Node 24 closes such connections in close() by itself, Node 20 and 22
+      // wait for them
+      const closeAll = vi.spyOn(httpServer, 'closeAllConnections');
+      const socket = await connectSilently(port);
+      const ended = new Promise(resolve => socket.once('close', resolve));
+
+      const closed = adapter.close(server).then(() => adapter.dispose());
+
+      expect(await settlesWithin(closed, 2000)).toBe('settled');
+      expect(closeAll).toHaveBeenCalled();
+      await ended;
+    },
+  );
+
+  it('should free the port when the gateway closes its server by itself', async () => {
+    const adapter = new WsAdapter();
+    const port = await getFreePort();
+    const server = adapter.create(port, { host: '127.0.0.1' });
+    await once(server, 'listening');
+
+    await new Promise(resolve => server.close(resolve));
+
+    const httpServer = adapter['ownHttpServers'].get(server);
+    await adapter['closingHttpServers'].get(httpServer);
+    expect(httpServer.listening).toBe(false);
+    await adapter.close(server);
+  });
+
+  it('should still serve a client and answer other requests with 426 without a path', async () => {
+    const adapter = new WsAdapter();
+    const port = await getFreePort();
+    const server = adapter.create(port, { host: '127.0.0.1' });
+    server.on('connection', client => client.send('ready'));
+    await once(server, 'listening');
+    expect((server.address() as AddressInfo).port).toBe(port);
+
+    const status = await new Promise(resolve =>
+      get(`http://127.0.0.1:${port}/`, response => {
+        response.resume();
+        resolve(response.statusCode);
+      }),
+    );
+    expect(status).toBe(426);
+    const client = new WebSocket(`ws://127.0.0.1:${port}/anything`);
+    const [message] = await once(client, 'message');
+    expect(message.toString()).toBe('ready');
+    client.terminate();
+    await adapter.close(server);
   });
 });

@@ -59,6 +59,7 @@ import {
   type ExistingProvider,
   type FactoryProvider,
   type InjectionToken,
+  Logger,
   type NestInterceptor,
   type PipeTransform,
   Scope,
@@ -89,6 +90,9 @@ const ENHANCER_KIND_BY_TOKEN: Record<string, EnhancerKind> = {
 };
 
 export class DependenciesScanner {
+  private readonly logger = new Logger(DependenciesScanner.name, {
+    timestamp: true,
+  });
   private readonly applicationProvidersApplyMap: ApplicationProviderWrapper[] =
     [];
 
@@ -108,7 +112,10 @@ export class DependenciesScanner {
       moduleDefinition: module,
       overrides: options?.overrides,
     });
-    await this.scanModulesForDependencies();
+    await this.scanModulesForDependencies(
+      this.container.getModules(),
+      options?.overrides,
+    );
     this.addScopedEnhancersMetadata();
 
     // Modules distance calculation should be done after all modules are scanned
@@ -249,12 +256,13 @@ export class DependenciesScanner {
 
   public async scanModulesForDependencies(
     modules: Map<string, Module> = this.container.getModules(),
+    overrides: ModuleOverride[] = [],
   ) {
     for (const [token, { metatype }] of modules) {
       await this.reflectImports(metatype, token, metatype.name);
       this.reflectProviders(metatype, token);
       this.reflectControllers(metatype, token);
-      this.reflectExports(metatype, token);
+      this.reflectExports(metatype, token, overrides);
     }
   }
 
@@ -333,7 +341,11 @@ export class DependenciesScanner {
     this.reflectParamInjectables(cls, token, ROUTE_ARGS_METADATA, hostToken);
   }
 
-  public reflectExports(module: Type<unknown>, token: string) {
+  public reflectExports(
+    module: Type<unknown>,
+    token: string,
+    overrides: ModuleOverride[] = [],
+  ) {
     const exports = [
       ...this.reflectMetadata(MODULE_METADATA.EXPORTS, module),
       ...this.container.getDynamicMetadataByToken(
@@ -345,7 +357,11 @@ export class DependenciesScanner {
       if (exportedProvider === undefined) {
         throw new UndefinedModuleEntryException(module, 'exports', index);
       }
-      this.insertExportedProviderOrModule(exportedProvider, token);
+      // An overridden module is imported as the module that replaced it
+      const moduleToExport =
+        this.getOverrideModuleByModule(exportedProvider, overrides)
+          ?.newModule ?? exportedProvider;
+      this.insertExportedProviderOrModule(moduleToExport, token);
     });
   }
 
@@ -612,6 +628,13 @@ export class DependenciesScanner {
   }
 
   public insertController(controller: Type<Controller>, token: string) {
+    if (getClassScope(controller) === Scope.TRANSIENT) {
+      // Nothing injects a controller, so a transient one is never constructed:
+      // its handlers would run on an unconstructed instance
+      this.logger.warn(
+        `The controller "${controller.name}" is declared with "Scope.TRANSIENT", which controllers do not support. Use "Scope.DEFAULT" or "Scope.REQUEST" instead.`,
+      );
+    }
     this.container.addController(controller, token);
   }
 

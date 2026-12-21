@@ -4,7 +4,12 @@ import {
   PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
-import { isFunction, isNil, isPlainObject } from '@nestjs/common/internal';
+import {
+  isFunction,
+  isNil,
+  isPlainObject,
+  isString,
+} from '@nestjs/common/internal';
 import * as coreInternal from '@nestjs/core/internal';
 import { catchError, type MonoTypeOperatorFunction, throwError } from 'rxjs';
 import { finished } from 'stream';
@@ -53,7 +58,9 @@ function isRejectedByPipes(req: any): boolean {
  *
  * A local option or limit set to `null` or `undefined` (e.g. an optional
  * configuration value that is not set) keeps the global value, as if it were
- * not set: to lift a global limit, a route sets it to `Infinity`.
+ * not set: to lift a global limit, a route sets it to `Infinity`. So does a
+ * local limit set to `NaN` that `applyDefaultLimits()` would give its
+ * default (e.g. `Number()` of a configuration value that is not set).
  */
 export function mergeMulterOptions(
   options: MulterModuleOptions = {},
@@ -64,7 +71,10 @@ export function mergeMulterOptions(
     ...withoutNil(localOptions),
   };
   if (isPlainObject(options.limits) && isPlainObject(localOptions.limits)) {
-    merged.limits = { ...options.limits, ...withoutNil(localOptions.limits) };
+    merged.limits = {
+      ...options.limits,
+      ...withoutUnsetLimits(localOptions.limits),
+    };
   }
   // `dest` and `storage` both say where files go, and multer prefers
   // `storage`, so a global storage engine would shadow a local `dest`.
@@ -80,6 +90,23 @@ function withoutNil<T extends object>(options: T): Partial<T> {
   ) as Partial<T>;
 }
 
+/** The limits `applyDefaultLimits()` gives their default when `NaN`. */
+const LIMITS_DEFAULTED_WHEN_NAN = new Set([
+  'parts',
+  'fieldNestingDepth',
+  'fieldArrayIndexLimit',
+]);
+
+function withoutUnsetLimits(limits: object): Partial<MulterLimits> {
+  return Object.fromEntries(
+    Object.entries(limits).filter(
+      ([key, value]) =>
+        !isNil(value) &&
+        !(LIMITS_DEFAULTED_WHEN_NAN.has(key) && Number.isNaN(value)),
+    ),
+  );
+}
+
 /**
  * Sets the field name limits multer leaves at `Infinity` to
  * `DEFAULT_FIELD_NAME_LIMITS`, and `parts` to `DEFAULT_PARTS_LIMIT`,
@@ -87,14 +114,18 @@ function withoutNil<T extends object>(options: T): Partial<T> {
  * `limits`, so the defaults are added to the object, or to the object a
  * function-valued `limits` returns.
  *
- * `fileFilter` is wrapped as well (see `passErrorToCallback()`).
+ * `fileFilter` and the storage engine are wrapped as well (see
+ * `passErrorToCallback()` and `passStorageErrorToCallback()`).
  */
 export function applyDefaultLimits<T extends MulterOptions>(options: T): T {
-  const { limits, fileFilter } = options;
+  const { limits, fileFilter, storage } = options;
   return {
     ...options,
-    ...(isFunction(fileFilter) && {
-      fileFilter: passErrorToCallback(fileFilter),
+    fileFilter: refuseNulInFileName(
+      isFunction(fileFilter) ? passErrorToCallback(fileFilter) : undefined,
+    ),
+    ...(isFunction(storage?._handleFile) && {
+      storage: passStorageErrorToCallback(storage),
     }),
     limits:
       typeof limits === 'function'
@@ -145,17 +176,91 @@ function passErrorToCallback(fileFilter: FileFilter): FileFilter {
   };
 }
 
+/**
+ * Fails a file whose name holds a NUL character with a 400, before the
+ * filter and the storage engine see it: no file system accepts such a
+ * name, and a storage engine that builds its path from the client's file
+ * name (e.g. keeping its extension) would otherwise throw where nothing
+ * catches it, once a `filename` function calls back later than at once.
+ */
+function refuseNulInFileName(fileFilter: FileFilter | undefined): FileFilter {
+  return (req, file, callback) => {
+    if (file.originalname?.includes('\0')) {
+      return callback(
+        new BadRequestException(multerExceptions.INVALID_FILE_NAME) as any,
+        false,
+      );
+    }
+    if (fileFilter) {
+      return fileFilter(req, file, callback);
+    }
+    callback(null, true);
+  };
+}
+
+/**
+ * multer calls the storage engine's `_handleFile()` from the callback of
+ * `fileFilter`, where nothing catches what it throws either. multer's own
+ * `diskStorage()` throws there when the file system refuses the path it is
+ * given. What `_handleFile()` throws, or the promise it
+ * returns rejects with, is handed to its callback instead, so that multer
+ * fails the request with it. Once the engine has called back, an error is
+ * left as it is, as in `passErrorToCallback()`.
+ *
+ * The engine's methods are called on the engine itself.
+ */
+function passStorageErrorToCallback(storage: any) {
+  return {
+    _handleFile(req: any, file: any, callback: (...args: any[]) => void) {
+      let calledBack = false;
+      const callbackOnce = (...args: any[]) => {
+        if (!calledBack) {
+          calledBack = true;
+          callback(...args);
+        }
+      };
+      const fail = (error: unknown) => {
+        if (calledBack) {
+          throw error;
+        }
+        callbackOnce(
+          error || new Error(`Storage engine failed: ${String(error)}`),
+        );
+      };
+      let result: unknown;
+      try {
+        result = storage._handleFile(req, file, callbackOnce);
+      } catch (error) {
+        return fail(error);
+      }
+      if (isFunction((result as PromiseLike<unknown> | undefined)?.then)) {
+        (result as PromiseLike<unknown>).then(undefined, fail);
+      }
+    },
+    _removeFile(req: any, file: any, callback: (error: any) => void) {
+      return storage._removeFile(req, file, callback);
+    },
+  };
+}
+
+function resolveLimit(value: number | undefined, defaultValue: number): number {
+  return value == null || isNaN(value) ? defaultValue : value;
+}
+
 function withDefaultLimits(
   limits: MulterLimits | null | undefined,
 ): MulterLimits {
   return {
     ...limits,
-    fieldNestingDepth:
-      limits?.fieldNestingDepth ?? DEFAULT_FIELD_NAME_LIMITS.fieldNestingDepth,
-    fieldArrayIndexLimit:
-      limits?.fieldArrayIndexLimit ??
+    fieldNestingDepth: resolveLimit(
+      limits?.fieldNestingDepth,
+      DEFAULT_FIELD_NAME_LIMITS.fieldNestingDepth,
+    ),
+    fieldArrayIndexLimit: resolveLimit(
+      limits?.fieldArrayIndexLimit,
       DEFAULT_FIELD_NAME_LIMITS.fieldArrayIndexLimit,
-    parts: limits?.parts ?? DEFAULT_PARTS_LIMIT,
+    ),
+    parts: resolveLimit(limits?.parts, DEFAULT_PARTS_LIMIT),
   };
 }
 
@@ -187,11 +292,22 @@ export async function runMulter(
     }
   });
   try {
-    await new Promise<void>((resolve, reject) =>
-      middleware(req, res, (err: any) =>
-        err ? reject(transformException(err)) : resolve(),
-      ),
-    );
+    await new Promise<void>((resolve, reject) => {
+      const next = (err?: any) => (err ? reject(err) : resolve());
+      middleware(req, res, next);
+      // multer hears of a request closing early through the request's events
+      // alone, and fails it then. A request closed beforehand (e.g. while a
+      // guard or an interceptor bound earlier was awaited) emits nothing
+      // more, so multer would never call back: fail it here, as multer does,
+      // unless multer has settled it already.
+      if (req?.destroyed && !req.readableEnded) {
+        next(new Error('Request closed'));
+      }
+    });
+  } catch (error) {
+    // Mapped here rather than in multer's callback, which multer calls from
+    // events of the request, where nothing would catch a throw.
+    throw transformException(error);
   } finally {
     isReceiving = false;
     stopWatching();
@@ -235,6 +351,86 @@ export function closeArrayGaps(store: object): void {
       }
     }
   }
+}
+
+/**
+ * Fails a multipart request whose field names put a `__proto__` key, or a
+ * `constructor.prototype` path, in `req.body` (e.g. `__proto__[x]` or
+ * `constructor[prototype][x]`), as the NodeAdapter's JSON and urlencoded
+ * parsers do by default: a route handler that copies such a body onto
+ * another object (`Object.assign()`, a deep merge) would change that
+ * object's prototype. multer has no hook to refuse a field name before it
+ * appends it, so the body is checked once multer is done, and the files
+ * multer stored for the request are removed first.
+ */
+export async function rejectPrototypePoisoning(
+  storage: any,
+  req: any,
+): Promise<void> {
+  const body = req?.body;
+  // multer gives a multipart request a body without a prototype, and leaves
+  // any other body (checked by its own parser) alone.
+  if (
+    typeof body !== 'object' ||
+    body === null ||
+    Object.getPrototypeOf(body) ||
+    !hasPrototypeKey(body)
+  ) {
+    return;
+  }
+  await removeStoredFiles(storage, req);
+  throw new BadRequestException(multerExceptions.INVALID_FIELD_NAME);
+}
+
+/**
+ * Whether the store holds a `__proto__` key, or a `constructor` one whose
+ * value has a `prototype` key, at any depth: the two shapes that set a
+ * prototype when the body is copied onto another object, as
+ * `Object.assign()` copies an own `__proto__` key through the setter of
+ * `Object.prototype`. The same shapes fail for platform-node, which scans
+ * with `secure-json-parse`.
+ */
+function hasPrototypeKey(store: object): boolean {
+  // Not recursive, as `fieldNestingDepth` may be lifted.
+  const pending: object[] = [store];
+  while (pending.length > 0) {
+    const container = pending.pop()! as any;
+    if (Object.hasOwn(container, '__proto__')) {
+      return true;
+    }
+    if (
+      Object.hasOwn(container, 'constructor') &&
+      typeof container.constructor === 'object' &&
+      container.constructor !== null &&
+      Object.hasOwn(container.constructor, 'prototype')
+    ) {
+      return true;
+    }
+    // The values rather than the indexes up to `length`, so that the work
+    // depends on the number of values: `fieldArrayIndexLimit` may be lifted.
+    for (const value of Object.values(container)) {
+      if (typeof value === 'object' && value !== null) {
+        pending.push(value as object);
+      }
+    }
+  }
+  return false;
+}
+
+function removeStoredFiles(storage: any, req: any): Promise<void> {
+  return Promise.all(
+    storedFiles(req).map(
+      file =>
+        new Promise<void>(resolve => {
+          try {
+            storage._removeFile(req, file, () => resolve());
+          } catch {
+            // The request fails anyway.
+            resolve();
+          }
+        }),
+    ),
+  ).then(() => undefined);
 }
 
 function onResponseFinished(res: any, callback: () => void): () => void {
@@ -332,7 +528,10 @@ export function transformException(
   // multer accepts any `multipart/*` request, but busboy only parses
   // `multipart/form-data`. The client's content type is left out of the
   // response.
-  if (error.message?.startsWith(busboyExceptions.UNSUPPORTED_CONTENT_TYPE)) {
+  if (
+    isString(error.message) &&
+    error.message.startsWith(busboyExceptions.UNSUPPORTED_CONTENT_TYPE)
+  ) {
     return new UnsupportedMediaTypeException(
       busboyExceptions.UNSUPPORTED_CONTENT_TYPE,
       options,

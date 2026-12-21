@@ -1,3 +1,4 @@
+import { AsyncResource } from 'async_hooks';
 import type { HttpServer } from '@nestjs/common';
 import { pathToRegexp } from 'path-to-regexp';
 import { ApplicationConfig } from '../application-config.js';
@@ -11,6 +12,7 @@ import {
   VERSIONED_ROUTE_MAPPED_MESSAGE,
 } from '../helpers/messages.js';
 import { RouterMethodFactory } from '../helpers/router-method-factory.js';
+import { withoutStackTrace } from '../helpers/without-stack-trace.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
 import { NestContainer } from '../injector/container.js';
 import { Injector } from '../injector/injector.js';
@@ -208,19 +210,20 @@ export class RouterExplorer {
       routePathMetadata.versioningOptions;
     let routeHandler = this.applyHostFilter(host, proxy);
 
-    paths.forEach(path => {
-      if (
-        isVersioned &&
-        routePathMetadata.versioningOptions!.type !== VersioningType.URI
-      ) {
-        // All versioning (except for URI Versioning) is done via the "Version Filter"
-        routeHandler = this.applyVersionFilter(
-          router,
-          routePathMetadata,
-          routeHandler,
-        );
-      }
+    if (
+      paths.length > 0 &&
+      isVersioned &&
+      routePathMetadata.versioningOptions!.type !== VersioningType.URI
+    ) {
+      // All versioning (except for URI Versioning) is done via the "Version Filter"
+      routeHandler = this.applyVersionFilter(
+        router,
+        routePathMetadata,
+        routeHandler,
+      );
+    }
 
+    paths.forEach(path => {
       routePathMetadata.methodPath = path;
       const pathsToRegister = this.routePathFactory.create(
         routePathMetadata,
@@ -247,24 +250,15 @@ export class RouterExplorer {
         };
 
         if (!deferRegistration) {
-          this.copyMetadataToCallback(targetCallback, routeHandler);
-
-          const httpAdapter = this.container.getHttpAdapterRef();
-          const onRouteTriggered = httpAdapter.getOnRouteTriggered?.();
-          let handler = routeHandler;
-          if (onRouteTriggered) {
-            // Adapters read route options (e.g. the version) from the handler
-            handler = Object.assign((...args: unknown[]) => {
-              onRouteTriggered(requestMethod, path);
-              return routeHandler(...args);
-            }, routeHandler);
-            this.copyMetadataToCallback(targetCallback, handler);
-          }
-          Object.defineProperty(handler, 'name', {
-            configurable: true,
-            value: `${instanceWrapper.name}.${methodName}`,
-          });
-          routerMethodRef(normalizedPath, handler);
+          this.registerHandlerOnRouter(
+            routerMethodRef,
+            requestMethod,
+            normalizedPath,
+            path,
+            targetCallback,
+            routeHandler,
+            `${instanceWrapper.name}.${methodName}`,
+          );
         }
 
         onRouteResolved?.({
@@ -323,23 +317,44 @@ export class RouterExplorer {
       .get(router, route.method)
       .bind(router);
 
-    this.copyMetadataToCallback(route.targetCallback, route.handler);
-    const normalizedPath = route.path;
-    const rawPath = route.rawPath ?? route.path;
+    this.registerHandlerOnRouter(
+      routerMethodRef,
+      route.method,
+      route.path,
+      route.rawPath ?? route.path,
+      route.targetCallback,
+      route.handler,
+      `${route.instanceWrapper.name}.${route.methodName}`,
+    );
+  }
+
+  private registerHandlerOnRouter(
+    routerMethodRef: (path: string, callback: any) => unknown,
+    requestMethod: RequestMethod,
+    normalizedPath: string,
+    rawPath: string,
+    targetCallback: RouterProxyCallback,
+    baseHandler: Function,
+    handlerName: string,
+  ): void {
+    this.copyMetadataToCallback(targetCallback, baseHandler);
 
     const httpAdapter = this.container.getHttpAdapterRef();
     const onRouteTriggered = httpAdapter.getOnRouteTriggered?.();
+    let handler = baseHandler;
     if (onRouteTriggered) {
       // Adapters read route options (e.g. the version) from the handler
-      const handler = Object.assign((...args: unknown[]) => {
-        onRouteTriggered(route.method, rawPath);
-        return route.handler(...args);
-      }, route.handler);
-      this.copyMetadataToCallback(route.targetCallback, handler);
-      routerMethodRef(normalizedPath, handler);
-    } else {
-      routerMethodRef(normalizedPath, route.handler);
+      handler = Object.assign((...args: unknown[]) => {
+        onRouteTriggered(requestMethod, rawPath);
+        return baseHandler(...args);
+      }, baseHandler);
+      this.copyMetadataToCallback(targetCallback, handler);
     }
+    Object.defineProperty(handler, 'name', {
+      configurable: true,
+      value: handlerName,
+    });
+    routerMethodRef(normalizedPath, handler);
   }
 
   private applyHostFilter(
@@ -364,6 +379,13 @@ export class RouterExplorer {
           }
           throw e;
         }
+      }
+      if (!(host instanceof RegExp)) {
+        // Matching against any other value (e.g., an unset environment
+        // variable) would accept every host
+        throw new TypeError(
+          `Unsupported host "${String(host)}": a controller host must be a string or a regular expression.`,
+        );
       }
       return { regexp: host, keys: [] };
     });
@@ -416,7 +438,9 @@ export class RouterExplorer {
         }
         const method = httpAdapterRef.getRequestMethod(req);
         const url = httpAdapterRef.getRequestUrl(req);
-        throw new NotFoundException(`Cannot ${method} ${url}`);
+        throw withoutStackTrace(
+          () => new NotFoundException(`Cannot ${method} ${url}`),
+        );
       }
       return next();
     };
@@ -460,7 +484,11 @@ export class RouterExplorer {
       contextId,
       inquirerId,
     );
-    return this.routerProxy.createProxy(executionContext, exceptionFilter);
+    // The exception filters run in the scope as well, so they see a store
+    // a guard entered
+    return runInRequestScope(
+      this.routerProxy.createProxy(executionContext, exceptionFilter),
+    );
   }
 
   public createRequestScopedHandler(
@@ -508,6 +536,7 @@ export class RouterExplorer {
         );
         const host = new ExecutionContextHost([req, res, next]);
         exceptionFilter.next(err, host);
+        return res;
       }
     };
   }
@@ -545,4 +574,23 @@ export class RouterExplorer {
       );
     }
   }
+}
+
+/**
+ * Runs the route (guards, interceptors, pipes, the handler and the exception
+ * filters) in an async
+ * scope of its own. Node.js emits the requests of a keep-alive connection in
+ * one async resource, and with the async_hooks-based AsyncLocalStorage (the
+ * default before Node.js 24) a store that a guard enters with `enterWith()`
+ * before its first await would otherwise stay current for the next request on
+ * that connection. Stores entered before the route (e.g. by a middleware) are
+ * still seen in it.
+ */
+function runInRequestScope<T extends (...args: any[]) => any>(fn: T): T {
+  return ((...args: Parameters<T>) =>
+    new AsyncResource('nest-route').runInAsyncScope(
+      fn,
+      undefined,
+      ...args,
+    )) as T;
 }

@@ -27,6 +27,11 @@ export function mapStreamingBody(
   ) {
     return body;
   }
+  // As the router does for a stream it holds: once wrapped, the router cannot
+  // see the stream, and one that fails while it is stopped unread (e.g. for a
+  // HEAD request) would otherwise emit an 'error' that nothing listens for.
+  // Whatever reads it still gets the error.
+  listenForStreamError(body);
   let iterator: BodyIterator | undefined;
   const open = () => (iterator ??= openStreamingBody(body));
   const mapResult = async (result: IteratorResult<unknown>) => {
@@ -57,6 +62,30 @@ export function mapStreamingBody(
   };
 }
 
+const ignoreError = () => undefined;
+
+/**
+ * Starts to read a web stream that is about to be cancelled unread, as the
+ * router does: one that Node.js builds over a Node.js stream (e.g.
+ * `ReadableStream.from(readable)`) neither destroys that stream nor listens for
+ * its 'error' when it is cancelled before that. A turn of the event loop is
+ * enough, so a stream that went quiet is not waited for.
+ */
+async function startReading(reader: ReadableStreamDefaultReader) {
+  reader.read().catch(ignoreError);
+  await new Promise(resolve => setImmediate(resolve));
+}
+
+function listenForStreamError(body: any) {
+  if (
+    isFunction(body.on) &&
+    isFunction(body.listeners) &&
+    !body.listeners('error').includes(ignoreError)
+  ) {
+    body.on('error', ignoreError);
+  }
+}
+
 function isBinary(value: unknown): boolean {
   return ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value);
 }
@@ -70,9 +99,16 @@ function isBinary(value: unknown): boolean {
 function openStreamingBody(body: any): BodyIterator {
   if (isFunction(body.getReader)) {
     const reader = body.getReader();
+    let isRead = false;
     return {
-      next: () => reader.read(),
+      next: () => {
+        isRead = true;
+        return reader.read();
+      },
       return: async value => {
+        if (!isRead) {
+          await startReading(reader);
+        }
         await reader.cancel();
         return { done: true, value };
       },

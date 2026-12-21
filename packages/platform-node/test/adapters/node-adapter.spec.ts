@@ -30,6 +30,7 @@ import {
 import * as http from 'http';
 import createHttpError from 'http-errors';
 import * as https from 'https';
+import * as net from 'net';
 import type { AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -142,6 +143,23 @@ describe('NodeAdapter', () => {
 
       expect((await request(port, { path: '/users/me' })).text).toBe('me');
       expect((await request(port, { path: '/users/1' })).text).toBe('by id');
+    });
+
+    it('should warn about a route another one keeps from some of its paths', () => {
+      const warn = vi
+        .spyOn((adapter as any).logger, 'warn')
+        .mockImplementation(() => {});
+      const noop = () => {};
+
+      adapter.get('/accounts/:name@:host', noop);
+      adapter.get('/accounts/:id', noop);
+      expect(warn).not.toHaveBeenCalled();
+
+      adapter.get('/accounts/:name@:host/:tab', noop);
+      adapter.get('/accounts/:id/settings', noop);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        'Route "GET /accounts/:name@:host/:tab" may not be reached for the paths that "GET /accounts/:id/settings" also matches, which go to the latter. Give one of the two routes a path the other cannot match.',
+      );
     });
   });
 
@@ -650,6 +668,7 @@ describe('NodeAdapter', () => {
         'a DataView, as Fastify does',
         new DataView(new Uint8Array([7, 0x00, 0xff, 0x10, 0x80]).buffer, 1, 4),
       ],
+      ['an ArrayBuffer', new Uint8Array([0x00, 0xff, 0x10, 0x80]).buffer],
     ])('should send %s as binary data', async (_, body) => {
       const res = await replyWith(body);
 
@@ -701,10 +720,58 @@ describe('NodeAdapter', () => {
       }
     });
 
+    describe.each(['unwrapped', 'send', 'json'] as const)(
+      'with %s response methods',
+      method => {
+        it.each([
+          ['<p>zażółć</p>', 'text/html'],
+          [{ name: 'Grüß' }, 'application/json'],
+        ])(
+          'should add the charset to a native Content-Type for %j',
+          async (body, contentType) => {
+            const text = typeof body === 'string' ? body : JSON.stringify(body);
+            const res = await replyWith(body, undefined, response => {
+              response.setHeader('Content-Type', contentType);
+              if (method !== 'unwrapped') {
+                vi.spyOn(response, method);
+              }
+            });
+
+            expect(res.status).toBe(200);
+            expect(res.headers['content-type']).toBe(
+              `${contentType}; charset=utf-8`,
+            );
+            expect(res.headers['content-length']).toBe(
+              String(Buffer.byteLength(text)),
+            );
+            expect(res.text).toBe(text);
+          },
+        );
+      },
+    );
+
+    it('should normalize the Content-Type set while serializing the body', async () => {
+      let response: NodeResponse;
+      const body = {
+        toJSON() {
+          response.setHeader('Content-Type', 'text/plain');
+          return { name: 'Grüß' };
+        },
+      };
+
+      const res = await replyWith(body, undefined, res => (response = res));
+
+      expect(res.headers['content-type']).toBe('text/plain; charset=utf-8');
+      expect(res.text).toBe('{"name":"Grüß"}');
+    });
+
     it.each([
       ['a string', '<p>zażółć</p>', 'text/html; charset=utf-8'],
       ['an object', { data: [] }, 'application/vnd.api+json'],
       ['a Buffer', Buffer.from('%PDF-1.7'), 'application/pdf'],
+      ['a Buffer with a text type', Buffer.from('Hi'), 'text/html'],
+      ['an explicit charset', 'Hi', 'text/html; Charset=latin1'],
+      ['a raw extension', 'Hi', 'html'],
     ])(
       'should keep the Content-Type set by the handler for %s',
       async (_, body, contentType) => {
@@ -745,13 +812,16 @@ describe('NodeAdapter', () => {
     });
 
     it.each([
-      'application/json; charset=utf-8',
-      'application/problem+json',
-      'application/vnd.api+json; charset=utf-8',
-      'Application/JSON',
+      ['application/json; charset=utf-8', 'application/json; charset=utf-8'],
+      ['application/problem+json', 'application/problem+json'],
+      [
+        'application/vnd.api+json; charset=utf-8',
+        'application/vnd.api+json; charset=utf-8',
+      ],
+      ['Application/JSON', 'Application/JSON; charset=utf-8'],
     ])(
       'should keep the "%s" JSON Content-Type for error bodies',
-      async contentType => {
+      async (contentType, sent) => {
         const warn = vi
           .spyOn((adapter as any).logger, 'warn')
           .mockImplementation(() => {});
@@ -762,7 +832,7 @@ describe('NodeAdapter', () => {
           response => response.setHeader('Content-Type', contentType),
         );
 
-        expect(res.headers['content-type']).toBe(contentType);
+        expect(res.headers['content-type']).toBe(sent);
         expect(warn).not.toHaveBeenCalled();
       },
     );
@@ -792,7 +862,7 @@ describe('NodeAdapter', () => {
       );
 
       expect(res.status).toBe(404);
-      expect(res.headers['content-type']).toBe('text/html');
+      expect(res.headers['content-type']).toBe('text/html; charset=utf-8');
       expect(res.text).toBe('<h1>Not found</h1>');
     });
 
@@ -865,6 +935,39 @@ describe('NodeAdapter', () => {
       expect(res.headers['content-type']).toBeUndefined();
       expect(res.headers['content-length']).toBe('0');
       expect(res.body).toHaveLength(0);
+    });
+
+    it.each([204, 304])(
+      'should send a %i response with no body, Content-Type or Content-Length for a StreamableFile',
+      async statusCode => {
+        const source = Readable.from(['abcd']);
+
+        const res = await replyWith(
+          new StreamableFile(source, { type: 'text/csv', length: 4 }),
+          statusCode,
+        );
+
+        expect(res.status).toBe(statusCode);
+        expect(res.headers['content-type']).toBeUndefined();
+        expect(res.headers['content-length']).toBeUndefined();
+        expect(res.body).toHaveLength(0);
+        expect(source.destroyed).toBe(true);
+      },
+    );
+
+    it('should send a 205 response with no body or Content-Type, and a zero Content-Length, for a StreamableFile', async () => {
+      const source = Readable.from(['abcd']);
+
+      const res = await replyWith(
+        new StreamableFile(source, { type: 'text/csv', length: 4 }),
+        205,
+      );
+
+      expect(res.status).toBe(205);
+      expect(res.headers['content-type']).toBeUndefined();
+      expect(res.headers['content-length']).toBe('0');
+      expect(res.body).toHaveLength(0);
+      expect(source.destroyed).toBe(true);
     });
 
     // Middleware written for Express wraps them to log or reshape the body,
@@ -1117,6 +1220,25 @@ describe('NodeAdapter', () => {
         expect(logger).toHaveBeenCalledWith(handlerError);
       });
 
+      it('should destroy the response when an async error handler rejects', async () => {
+        const logger = vi
+          .spyOn((adapter as any).logger, 'error')
+          .mockImplementation(() => {});
+        const handlerError = new Error('Audit failed');
+        const source = new Readable({
+          read() {
+            this.destroy(new Error('ENOENT'));
+          },
+        });
+        const file = new StreamableFile(source).setErrorHandler(async () => {
+          await Promise.resolve();
+          throw handlerError;
+        });
+
+        await expect(replyWith(file)).rejects.toThrow('socket hang up');
+        expect(logger).toHaveBeenCalledWith(handlerError);
+      });
+
       it('should abort the response when the source fails after sending data', async () => {
         let reads = 0;
         const source = new Readable({
@@ -1171,6 +1293,32 @@ describe('NodeAdapter', () => {
         expect(res.status).toBe(410);
         expect(res.text).toBe('gone');
       });
+
+      it.each(['GET', 'HEAD'])(
+        'should hand a source destroyed before the reply without an error to the error handler (%s)',
+        async method => {
+          // e.g. a file stream closed while an interceptor awaits, which
+          // emits no 'error', nor anything else that would end the response
+          const source = new PassThrough();
+          const errorHandler = vi.fn(
+            (err: Error, response: StreamableHandlerResponse) => {
+              response.statusCode = 410;
+              response.send('gone');
+            },
+          );
+          const file = new StreamableFile(source).setErrorHandler(errorHandler);
+          source.destroy();
+          await new Promise(resolve => setImmediate(resolve));
+
+          const res = await replyWith(file, undefined, undefined, { method });
+
+          expect(errorHandler).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ code: 'ERR_STREAM_PREMATURE_CLOSE' }),
+            expect.anything(),
+          );
+          expect(res.status).toBe(410);
+        },
+      );
 
       it('should end a HEAD response without reading the whole source', async () => {
         const chunkCount = 1000;
@@ -1481,6 +1629,174 @@ describe('NodeAdapter', () => {
         });
       });
     });
+
+    // Node only sends a "Trailer" header with a chunked body
+    describe('on a route that declares trailers', () => {
+      const serve = async (answer: (res: NodeResponse) => unknown) => {
+        adapter.get('/', (_req: NodeRequest, res: NodeResponse) => {
+          res.setHeader('Trailer', 'Content-MD5');
+          answer(res);
+        });
+        return startServer();
+      };
+      const file = () => new StreamableFile(Buffer.from('data'));
+      const chunkedFile = () =>
+        new StreamableFile(Readable.from([Buffer.from('data')]));
+
+      it.each<[string, (res: NodeResponse) => unknown, number, string]>([
+        [
+          'an error body',
+          res => adapter.reply(res, { message: 'Bad' }, 400),
+          400,
+          '{"message":"Bad"}',
+        ],
+        ['text', res => adapter.reply(res, 'text'), 200, 'text'],
+        [
+          'a file of known length',
+          res => adapter.reply(res, file()),
+          200,
+          'data',
+        ],
+        ['a file with a 204', res => adapter.reply(res, file(), 204), 204, ''],
+        ['res.send()', res => res.send('text'), 200, 'text'],
+        [
+          'res.redirect()',
+          res => res.redirect('/x'),
+          302,
+          'Found. Redirecting to /x',
+        ],
+      ])(
+        'should send %s without the header',
+        async (_, answer, status, text) => {
+          const res = await request(await serve(answer));
+
+          expect(res.status).toBe(status);
+          expect(res.text).toBe(text);
+          expect(res.headers.trailer).toBeUndefined();
+        },
+      );
+
+      it('should answer a file that failed before the reply', async () => {
+        const source = new PassThrough();
+        const failed = new StreamableFile(source).setErrorLogger(() => {});
+        source.destroy(new Error('ENOENT'));
+        await new Promise(resolve => source.once('close', resolve));
+
+        const res = await request(
+          await serve(res => adapter.reply(res, failed)),
+        );
+
+        expect(res.status).toBe(400);
+        expect(res.headers.trailer).toBeUndefined();
+      });
+
+      it.each([
+        ['a file', file, '4'],
+        ['a file of unknown length', chunkedFile, undefined],
+      ])('should answer HEAD for %s', async (_, body, length) => {
+        const port = await serve(res => adapter.reply(res, body()));
+
+        const res = await request(port, { method: 'HEAD' });
+
+        expect(res.status).toBe(200);
+        expect(res.headers.trailer).toBeUndefined();
+        expect(res.headers['content-length']).toBe(length);
+      });
+
+      it('should answer HEAD for res.send() with a stream', async () => {
+        const port = await serve(res =>
+          res.send(Readable.from([Buffer.from('data')])),
+        );
+
+        const get = await request(port);
+        const head = await request(port, { method: 'HEAD' });
+
+        expect(get.text).toBe('data');
+        expect(get.headers.trailer).toBe('Content-MD5');
+        expect(head.status).toBe(200);
+        expect(head.headers.trailer).toBeUndefined();
+      });
+
+      it('should send res.sendFile() without the header', async () => {
+        const path = join(import.meta.dirname, 'node-adapter.spec.ts');
+        const port = await serve(res => res.sendFile(path));
+
+        const res = await request(port);
+
+        expect(res.status).toBe(200);
+        expect(res.body.equals(readFileSync(path))).toBe(true);
+        expect(res.headers.trailer).toBeUndefined();
+      });
+
+      it('should answer an injected request without the header', async () => {
+        await serve(res => adapter.reply(res, file()));
+
+        const res = await adapter.inject({ method: 'GET', url: '/' });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.payload).toBe('data');
+      });
+
+      it('should keep the header and the trailers of a chunked file', async () => {
+        const port = await serve(res => {
+          const source = Readable.from([Buffer.from('data')]);
+          source.once('end', () => res.addTrailers({ 'Content-MD5': 'abc' }));
+          adapter.reply(res, new StreamableFile(source));
+        });
+
+        const res = await new Promise<http.IncomingMessage>(
+          (resolve, reject) => {
+            http
+              .get({ host: '127.0.0.1', port, agent: false }, res => {
+                res.resume();
+                res.once('end', () => resolve(res));
+              })
+              .on('error', reject);
+          },
+        );
+
+        expect(res.headers.trailer).toBe('Content-MD5');
+        expect(res.trailers).toEqual({ 'content-md5': 'abc' });
+      });
+
+      it('should send a file to an HTTP/1.0 client without the header', async () => {
+        const port = await serve(res => adapter.reply(res, chunkedFile()));
+
+        const raw = await new Promise<string>((resolve, reject) => {
+          let data = '';
+          net
+            .connect(port, '127.0.0.1', function (this: net.Socket) {
+              this.write('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n');
+            })
+            .setEncoding('utf8')
+            .on('data', chunk => (data += chunk))
+            .on('end', () => resolve(data))
+            .on('error', reject);
+        });
+
+        expect(raw).toMatch(/^HTTP\/1\.1 200 OK\r\n/);
+        expect(raw).not.toMatch(/^Trailer:/im);
+        expect(raw.endsWith('\r\n\r\ndata')).toBe(true);
+      });
+    });
+
+    it('should pass an error ending a HEAD response to the error handler', async () => {
+      const endError = new Error('Invalid status message');
+      const errorHandler = vi.fn((_err: Error, res: any) => res.destroy());
+      adapter.get('/', (_req: NodeRequest, res: NodeResponse) => {
+        vi.spyOn(res, 'end').mockImplementation(() => {
+          throw endError;
+        });
+        adapter.reply(
+          res,
+          new StreamableFile(Buffer.from('data')).setErrorHandler(errorHandler),
+        );
+      });
+      const port = await startServer();
+
+      await expect(request(port, { method: 'HEAD' })).rejects.toThrow();
+      expect(errorHandler).toHaveBeenCalledWith(endError, expect.anything());
+    });
   });
 
   describe('status', () => {
@@ -1628,6 +1944,19 @@ describe('NodeAdapter', () => {
       expect(got).toEqual(['1', '2']);
     });
 
+    it('should not change the array a header was set to', async () => {
+      const defaults = ['theme=dark'];
+
+      const { got } = await run(response => {
+        response.setHeader('Set-Cookie', defaults);
+        adapter.appendHeader(response, 'Set-Cookie', 'session=1');
+        return adapter.getHeader(response, 'Set-Cookie');
+      });
+
+      expect(got).toEqual(['theme=dark', 'session=1']);
+      expect(defaults).toEqual(['theme=dark']);
+    });
+
     it('should send every appended Set-Cookie value', async () => {
       const { res } = await run(response => {
         adapter.appendHeader(response, 'Set-Cookie', 'a=1');
@@ -1767,6 +2096,19 @@ describe('NodeAdapter', () => {
       expect(res.headers['content-length']).toBe(
         String(Buffer.byteLength('<h1>Hello Zażółć</h1>')),
       );
+    });
+
+    it('should add the charset to a Content-Type set natively before rendering', async () => {
+      adapter.setViewEngine({ engine: { fake: fakeEngine }, root: viewsDir });
+      adapter.use((req: NodeRequest, res: NodeResponse, next: Next) => {
+        res.setHeader('Content-Type', 'text/html');
+        next();
+      });
+
+      const res = await renderIndex();
+
+      expect(res.headers['content-type']).toBe('text/html; charset=utf-8');
+      expect(res.text).toBe('<h1>Hello Zażółć</h1>');
     });
 
     it('should look views up in the directory set with setBaseViewsDir()', async () => {
@@ -2288,6 +2630,82 @@ describe('NodeAdapter', () => {
       expect(untrusted.text).toBe('ok');
       expect(untrusted.headers['access-control-allow-origin']).toBeUndefined();
     });
+
+    describe('with async callbacks', () => {
+      const lookupError = new Error('Tenant lookup failed');
+      const rejecting = async () => {
+        throw lookupError;
+      };
+      const get = () =>
+        request(port, {
+          path: '/cats',
+          headers: { origin: 'https://shop.example' },
+        });
+
+      // Registered after the CORS middleware, as Nest does
+      const serve = () => {
+        routeTo('/cats');
+        adapter.setErrorHandler(
+          (err: Error, _req: NodeRequest, res: NodeResponse, _next: Next) =>
+            adapter.reply(res, err.message, 500),
+        );
+      };
+
+      it.each([
+        ['an origin function', { origin: rejecting }],
+        ['an options delegate', rejecting],
+        [
+          'the origin function of delegated options',
+          (_req: unknown, callback: Function) =>
+            callback(null, { origin: rejecting }),
+        ],
+      ])('should fail the request when %s rejects', async (_, options) => {
+        adapter.enableCors(options as any);
+        serve();
+
+        const res = await get();
+
+        expect(res.status).toBe(500);
+        expect(res.text).toBe('Tenant lookup failed');
+      });
+
+      it('should apply the origin an async origin function passes on', async () => {
+        adapter.enableCors({
+          origin: async (origin, callback) => {
+            await Promise.resolve();
+            callback(null, origin);
+          },
+        });
+        serve();
+
+        const res = await get();
+
+        expect(res.text).toBe('ok');
+        expect(res.headers['access-control-allow-origin']).toBe(
+          'https://shop.example',
+        );
+      });
+
+      it('should log a rejection after the origin was passed on', async () => {
+        const logError = vi
+          .spyOn(adapter['logger'], 'error')
+          .mockImplementation(() => {});
+        adapter.enableCors({
+          origin: async (origin, callback) => {
+            callback(null, origin);
+            throw lookupError;
+          },
+        });
+        serve();
+
+        const res = await get();
+
+        expect(res.text).toBe('ok');
+        await vi.waitFor(() =>
+          expect(logError).toHaveBeenCalledWith(lookupError),
+        );
+      });
+    });
   });
 
   describe('useStaticAssets', () => {
@@ -2338,6 +2756,107 @@ describe('NodeAdapter', () => {
 
       expect(res.status).toBe(200);
       expect(res.text).toBe('Hello from a file');
+    });
+
+    it('should end only the response when setHeaders throws', async () => {
+      const logError = vi
+        .spyOn(adapter['logger'], 'error')
+        .mockImplementation(() => {});
+      const headerError = new Error('Invalid character in header content');
+      adapter.useStaticAssets(publicDir, {
+        setHeaders: () => {
+          throw headerError;
+        },
+      });
+      adapter.get('/', (_req: NodeRequest, res: NodeResponse) =>
+        adapter.reply(res, 'ok'),
+      );
+      const port = await startServer();
+
+      await expect(request(port, { path: '/hello.txt' })).rejects.toThrow();
+      expect(logError).toHaveBeenCalledWith(headerError);
+      expect((await request(port)).text).toBe('ok');
+    });
+
+    it('should log a rejection of an async setHeaders', async () => {
+      const logError = vi
+        .spyOn(adapter['logger'], 'error')
+        .mockImplementation(() => {});
+      const headerError = new Error('Lookup failed');
+      adapter.useStaticAssets(publicDir, {
+        setHeaders: async () => {
+          throw headerError;
+        },
+      });
+      const port = await startServer();
+
+      const res = await request(port, { path: '/hello.txt' });
+
+      expect(res.text).toBe('Hello from a file');
+      await vi.waitFor(() =>
+        expect(logError).toHaveBeenCalledWith(headerError),
+      );
+    });
+
+    it('should call setHeaders with the arguments and receiver send gives it', async () => {
+      const setHeaders = vi.fn((res: any) => {
+        res.setHeader('X-Report', 'yes');
+      });
+      adapter.useStaticAssets(publicDir, { prefix: '/static', setHeaders });
+      const port = await startServer();
+
+      const res = await request(port, { path: '/static/hello.txt' });
+
+      expect(res.headers['x-report']).toBe('yes');
+      expect(setHeaders).toHaveBeenCalledWith(
+        expect.anything(),
+        join(publicDir, 'hello.txt'),
+        expect.objectContaining({ size: 17 }),
+      );
+      // send's SendStream
+      expect(setHeaders.mock.contexts[0]).toBeInstanceOf(EventEmitter);
+    });
+
+    describe('with middleware mounted on a subdirectory', () => {
+      beforeAll(() => {
+        mkdirSync(join(publicDir, 'payroll'));
+        writeFileSync(join(publicDir, 'payroll', 'a.csv'), 'salaries');
+      });
+
+      const deny = (req: NodeRequest, res: NodeResponse) => {
+        res.statusCode = 401;
+        res.end();
+      };
+
+      it.each([
+        '/static/payroll/a.csv',
+        '/static/%70ayroll/a.csv',
+        '/static//payroll/a.csv',
+        '/static/payroll%2Fa.csv',
+        '/static/./payroll/a.csv',
+        '/static/x/../payroll/a.csv',
+        '/static/payroll%5Ca.csv',
+      ])('should not serve %s past that middleware', async path => {
+        adapter.use('/static/payroll', deny);
+        adapter.useStaticAssets(publicDir, { prefix: '/static' });
+        const port = await startServer();
+
+        const res = await request(port, { path });
+
+        expect(res.status).not.toBe(200);
+        expect(res.text).not.toContain('salaries');
+      });
+
+      it('should still serve the other files, with their query string', async () => {
+        adapter.use('/static/payroll', deny);
+        adapter.useStaticAssets(publicDir, { prefix: '/static' });
+        const port = await startServer();
+
+        const res = await request(port, { path: '/static/%68ello.txt?v=1' });
+
+        expect(res.status).toBe(200);
+        expect(res.text).toBe('Hello from a file');
+      });
     });
 
     it.each([

@@ -45,7 +45,8 @@ export function withoutArrayGaps<T>(array: T[]): T[] {
  * each object once.
  */
 export function closeArrayGaps(value: unknown): void {
-  const visited = new WeakSet<object>();
+  // A Set, as in `stripProtoKeys()`
+  const visited = new Set<object>();
   const stack = [value];
 
   while (stack.length > 0) {
