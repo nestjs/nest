@@ -82,7 +82,7 @@
     "uuid": "14.0.3"
   },
   "devDependencies": {
-    "@apollo/server": "5.5.4",
+    "@apollo/server": "5.5.5",
     "@as-integrations/express5": "1.1.2",
     "@commitlint/cli": "21.3.0",
     "@commitlint/config-angular": "21.3.0",

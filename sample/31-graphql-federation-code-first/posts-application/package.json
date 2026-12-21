@@ -20,7 +20,7 @@
   "dependencies": {
     "@apollo/federation": "0.38.1",
     "@apollo/gateway": "2.14.5",
-    "@apollo/server": "5.5.4",
+    "@apollo/server": "5.5.5",
     "@apollo/subgraph": "2.17.1",
     "@nestjs/apollo": "14.2.2",
     "@nestjs/common": "12.6.2",

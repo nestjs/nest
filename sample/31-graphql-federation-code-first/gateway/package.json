@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@apollo/gateway": "2.14.5",
-    "@apollo/server": "5.5.4",
+    "@apollo/server": "5.5.5",
     "@nestjs/apollo": "14.2.2",
     "@nestjs/common": "12.6.2",
     "@nestjs/core": "12.6.2",
