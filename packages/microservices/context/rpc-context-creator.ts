@@ -242,10 +242,14 @@ export class RpcContextCreator {
 
       return runHook(0);
     };
-    return this.rpcProxy.create(
-      targetCallback,
-      exceptionHandler,
-      reportUnhandledErrors,
+    // The exception filters run in the scope as well, so they see a store a
+    // guard entered (see runInMessageScope)
+    return runInMessageScope(
+      this.rpcProxy.create(
+        targetCallback,
+        exceptionHandler,
+        reportUnhandledErrors,
+      ),
     );
   }
 
@@ -508,4 +512,24 @@ function bindAsyncScope<T>(source: Observable<T>): Observable<T> {
   return new Observable<T>(subscriber =>
     resource.runInAsyncScope(() => source.subscribe(subscriber)),
   );
+}
+
+/**
+ * Runs a message (pre-request hooks, guards, interceptors, pipes, the handler
+ * and the exception filters) in an async scope of its own. With the
+ * async_hooks-based AsyncLocalStorage (the default before Node.js 24), a store
+ * that a guard enters with `enterWith()` before its first await would
+ * otherwise stay current for the next message on some transports (e.g.
+ * NATS), whichever client sent it. Stores entered before the message (e.g. by
+ * the transport) are still seen in it, and the result is subscribed to in the
+ * scope, so a handler that returns a lazy Observable still sees a store a
+ * guard entered.
+ */
+function runInMessageScope<T extends (...args: any[]) => Promise<any>>(
+  fn: T,
+): T {
+  return ((...args: Parameters<T>) =>
+    new AsyncResource('nest-rpc-message').runInAsyncScope(() =>
+      fn(...args).then(bindAsyncScope),
+    )) as T;
 }
