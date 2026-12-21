@@ -119,12 +119,18 @@ class RouteHandlerObservableNotifier implements HandlerObservableNotifier {
 
 /**
  * What releases a stream the handler produces once its request has settled,
- * by the request's list of handler streams.
+ * kept on the request's list of handler streams. Every request sets it, so it
+ * is not a WeakMap entry: V8's garbage collector pays for each of those.
  */
-const lateHandlerStreams = new WeakMap<
-  HandlerStream[],
-  (stream: HandlerStream) => void
->();
+const LATE_STREAM_RELEASE = Symbol('lateStreamRelease');
+
+/**
+ * The streams a request's handler produced, and, once the request has
+ * settled, what releases any it produces later.
+ */
+type HandlerStreams = HandlerStream[] & {
+  [LATE_STREAM_RELEASE]?: (stream: HandlerStream) => void;
+};
 
 /**
  * The async context a handler returned its streaming body in, by the
@@ -227,7 +233,7 @@ export class RouterExecutionContext {
         res: TResponse,
         next: Function,
         handlerObservable$?: RouteHandlerObservableNotifier,
-        handlerStreams: HandlerStream[] = [],
+        handlerStreams: HandlerStreams = [],
       ) =>
       async () => {
         try {
@@ -295,7 +301,7 @@ export class RouterExecutionContext {
       // The streams the handler produced: an interceptor may still hold one
       // when the client goes away, wrap one in a value it cannot be sent as,
       // or replace one with something else.
-      const handlerStreams: HandlerStream[] = [];
+      const handlerStreams: HandlerStreams = [];
       try {
         const resultOrDeferred = this.interceptorsConsumer.intercept(
           interceptors,
@@ -712,7 +718,7 @@ export class RouterExecutionContext {
       res: TResponse,
       req?: unknown,
       handlerObservable$?: HandlerObservableNotifier,
-      handlerStreams: HandlerStream[] = [],
+      handlerStreams: HandlerStreams = [],
     ) => {
       let disconnected = false;
       try {
@@ -801,10 +807,10 @@ export class RouterExecutionContext {
    * `release` instead of the list.
    */
   private settleHandlerStreams(
-    handlerStreams: HandlerStream[],
+    handlerStreams: HandlerStreams,
     release: (stream: HandlerStream) => void,
   ) {
-    lateHandlerStreams.set(handlerStreams, release);
+    handlerStreams[LATE_STREAM_RELEASE] = release;
   }
 
   /**
@@ -902,14 +908,14 @@ export class RouterExecutionContext {
     }
   }
 
-  private trackHandlerStream(value: unknown, handlerStreams: HandlerStream[]) {
+  private trackHandlerStream(value: unknown, handlerStreams: HandlerStreams) {
     if (!(value instanceof StreamableFile) && !isStreamingBody(value)) {
       return;
     }
     // An 'error' emitted while an interceptor awaits, before anything
     // listens, would bring the process down.
     listenForStreamError(value);
-    const release = lateHandlerStreams.get(handlerStreams);
+    const release = handlerStreams[LATE_STREAM_RELEASE];
     if (release) {
       release(value);
       return;
@@ -920,7 +926,7 @@ export class RouterExecutionContext {
   private observeHandlerResult(
     result: unknown,
     handlerObservable$: RouteHandlerObservableNotifier,
-    handlerStreams: HandlerStream[],
+    handlerStreams: HandlerStreams,
   ) {
     if (isObservable(result)) {
       handlerObservable$.next();
