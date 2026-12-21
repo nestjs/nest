@@ -56,11 +56,15 @@ export class RouterModule {
 
   private initialize() {
     const flattenedRoutes = flattenRoutePaths(this.routes);
+    const targets = new Set<Type<unknown>>();
     flattenedRoutes.forEach(route => {
       const modulePath = normalizePath(route.path);
       this.registerModulePathMetadata(route.module, modulePath);
-      this.updateTargetModulesCache(route.module);
+      targets.add(route.module);
     });
+    if (targets.size) {
+      this.updateTargetModulesCache(targets);
+    }
   }
 
   private registerModulePathMetadata(
@@ -74,7 +78,7 @@ export class RouterModule {
     );
   }
 
-  private updateTargetModulesCache(moduleCtor: Type<unknown>) {
+  private updateTargetModulesCache(targets: Set<Type<unknown>>) {
     let moduleClassSet: WeakSet<ModuleClass>;
     if (targetModulesByContainer.has(this.modulesContainer)) {
       moduleClassSet = targetModulesByContainer.get(this.modulesContainer)!;
@@ -82,12 +86,25 @@ export class RouterModule {
       moduleClassSet = new WeakSet<ModuleClass>();
       targetModulesByContainer.set(this.modulesContainer, moduleClassSet);
     }
-    const moduleRef = Array.from(this.modulesContainer.values()).find(
-      item => item?.metatype === moduleCtor,
-    );
-    if (!moduleRef) {
+    if (targets.size === 1) {
+      const [target] = targets;
+      for (const moduleRef of this.modulesContainer.values()) {
+        if (moduleRef?.metatype === target) {
+          moduleClassSet.add(moduleRef);
+          break;
+        }
+      }
       return;
     }
-    moduleClassSet.add(moduleRef);
+    // Several dynamic modules can share a metatype. Keep only the first
+    // match for each route target, in container order.
+    for (const moduleRef of this.modulesContainer.values()) {
+      if (moduleRef && targets.delete(moduleRef.metatype)) {
+        moduleClassSet.add(moduleRef);
+        if (!targets.size) {
+          break;
+        }
+      }
+    }
   }
 }
