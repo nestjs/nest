@@ -15,6 +15,7 @@ import {
   callModuleDestroyHook,
   callModuleInitHook,
 } from './hooks/index.js';
+import { getInstancesSharedWithPreviousModules } from './hooks/utils/get-instances-shared-with-previous-modules.js';
 import { AbstractInstanceResolver } from './injector/abstract-instance-resolver.js';
 import { ModuleCompiler } from './injector/compiler.js';
 import { NestContainer } from './injector/container.js';
@@ -468,13 +469,13 @@ export class NestApplicationContext<
    * modules and its children.
    */
   protected async callDestroyHook(): Promise<void> {
-    const modulesSortedByDistance = [
-      ...this.getModulesToTriggerHooksOn(),
-    ].reverse();
-    const calledInstances = new Set<unknown>();
+    const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const sharedInstances = getInstancesSharedWithPreviousModules(
+      modulesSortedByDistance,
+    );
 
-    for (const module of modulesSortedByDistance) {
-      await callModuleDestroyHook(module, calledInstances);
+    for (const module of [...modulesSortedByDistance].reverse()) {
+      await callModuleDestroyHook(module, sharedInstances.get(module));
     }
   }
 
@@ -495,13 +496,13 @@ export class NestApplicationContext<
    * modules and children.
    */
   protected async callShutdownHook(signal?: string): Promise<void> {
-    const modulesSortedByDistance = [
-      ...this.getModulesToTriggerHooksOn(),
-    ].reverse();
-    const calledInstances = new Set<unknown>();
+    const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const sharedInstances = getInstancesSharedWithPreviousModules(
+      modulesSortedByDistance,
+    );
 
-    for (const module of modulesSortedByDistance) {
-      await callAppShutdownHook(module, signal, calledInstances);
+    for (const module of [...modulesSortedByDistance].reverse()) {
+      await callAppShutdownHook(module, signal, sharedInstances.get(module));
     }
   }
 
@@ -510,13 +511,17 @@ export class NestApplicationContext<
    * modules and children.
    */
   protected async callBeforeShutdownHook(signal?: string): Promise<void> {
-    const modulesSortedByDistance = [
-      ...this.getModulesToTriggerHooksOn(),
-    ].reverse();
-    const calledInstances = new Set<unknown>();
+    const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const sharedInstances = getInstancesSharedWithPreviousModules(
+      modulesSortedByDistance,
+    );
 
-    for (const module of modulesSortedByDistance) {
-      await callBeforeAppShutdownHook(module, signal, calledInstances);
+    for (const module of [...modulesSortedByDistance].reverse()) {
+      await callBeforeAppShutdownHook(
+        module,
+        signal,
+        sharedInstances.get(module),
+      );
     }
   }
 

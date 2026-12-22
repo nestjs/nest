@@ -50,10 +50,10 @@ describe('OnModuleDestroy', () => {
         useValue: sampleProvider,
       });
       const hookSpy = vi.spyOn(sampleProvider, 'onModuleDestroy');
-      const calledInstances = new Set<unknown>();
+      const skippedInstances = new Set<unknown>();
 
-      await callModuleDestroyHook(moduleRef, calledInstances);
-      await callModuleDestroyHook(otherModuleRef, calledInstances);
+      await callModuleDestroyHook(moduleRef, skippedInstances);
+      await callModuleDestroyHook(otherModuleRef, skippedInstances);
 
       expect(hookSpy).toHaveBeenCalledTimes(1);
     });

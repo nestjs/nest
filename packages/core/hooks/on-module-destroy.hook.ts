@@ -35,10 +35,12 @@ function callOperator(instances: unknown[]): Promise<any>[] {
  * (providers / controllers).
  *
  * @param moduleRef The module which will be initialized
+ * @param skippedInstances The instances whose hook is not called here, e.g.
+ * as it is called along with another module
  */
 export async function callModuleDestroyHook(
   moduleRef: Module,
-  calledInstances: Set<unknown> = new Set(),
+  skippedInstances: Set<unknown> = new Set(),
 ): Promise<any> {
   const providers = moduleRef.getNonAliasProviders();
   // Module (class) instance is the first element of the providers array
@@ -55,9 +57,9 @@ export async function callModuleDestroyHook(
   for (const level of levels) {
     const instances = groupedInstances
       .get(level)!
-      .filter(instance => !calledInstances.has(instance));
+      .filter(instance => !skippedInstances.has(instance));
     for (const instance of instances) {
-      calledInstances.add(instance);
+      skippedInstances.add(instance);
     }
     const results = await Promise.allSettled(callOperator(instances));
     results
@@ -76,9 +78,9 @@ export async function callModuleDestroyHook(
     moduleClassInstance &&
     hasOnModuleDestroyHook(moduleClassInstance) &&
     moduleClassHost.isDependencyTreeStatic() &&
-    !calledInstances.has(moduleClassInstance)
+    !skippedInstances.has(moduleClassInstance)
   ) {
-    calledInstances.add(moduleClassInstance);
+    skippedInstances.add(moduleClassInstance);
     try {
       await moduleClassInstance.onModuleDestroy();
     } catch (err) {

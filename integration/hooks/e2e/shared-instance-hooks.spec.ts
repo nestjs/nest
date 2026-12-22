@@ -61,4 +61,43 @@ describe('Lifecycle hooks of a shared instance', () => {
     expect(sharedService.beforeApplicationShutdown).toHaveBeenCalledTimes(1);
     expect(sharedService.onApplicationShutdown).toHaveBeenCalledTimes(1);
   });
+
+  it('should shut the instance down after the modules that import its module', async () => {
+    @Injectable()
+    class DependentService
+      implements
+        OnModuleDestroy,
+        BeforeApplicationShutdown,
+        OnApplicationShutdown
+    {
+      constructor(readonly sharedService: SharedService) {}
+
+      onModuleDestroy = vi.fn();
+      beforeApplicationShutdown = vi.fn();
+      onApplicationShutdown = vi.fn();
+    }
+
+    @Module({ imports: [SharedModule], providers: [DependentService] })
+    class DependentModule {}
+
+    // Modules are shut down in the reverse order, "ConsumerModule" first
+    const module = await Test.createTestingModule({
+      imports: [DependentModule, ConsumerModule],
+    }).compile();
+
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    const sharedService = module.get(SharedService, { strict: false });
+    const dependentService = module.get(DependentService, { strict: false });
+    for (const hook of [
+      'onModuleDestroy',
+      'beforeApplicationShutdown',
+      'onApplicationShutdown',
+    ] as const) {
+      expect(sharedService[hook]).toHaveBeenCalledTimes(1);
+      expect(sharedService[hook]).toHaveBeenCalledAfter(dependentService[hook]);
+    }
+  });
 });

@@ -36,11 +36,13 @@ function callOperator(instances: unknown[], signal?: string): Promise<any>[] {
  *
  * @param moduleRef The module which will be initialized
  * @param signal
+ * @param skippedInstances The instances whose hook is not called here, e.g.
+ * as it is called along with another module
  */
 export async function callAppShutdownHook(
   moduleRef: Module,
   signal?: string,
-  calledInstances: Set<unknown> = new Set(),
+  skippedInstances: Set<unknown> = new Set(),
 ): Promise<any> {
   const providers = moduleRef.getNonAliasProviders();
   // Module (class) instance is the first element of the providers array
@@ -57,9 +59,9 @@ export async function callAppShutdownHook(
   for (const level of levels) {
     const instances = groupedInstances
       .get(level)!
-      .filter(instance => !calledInstances.has(instance));
+      .filter(instance => !skippedInstances.has(instance));
     for (const instance of instances) {
-      calledInstances.add(instance);
+      skippedInstances.add(instance);
     }
     const results = await Promise.allSettled(callOperator(instances, signal));
     results
@@ -77,9 +79,9 @@ export async function callAppShutdownHook(
     moduleClassInstance &&
     hasOnAppShutdownHook(moduleClassInstance) &&
     moduleClassHost.isDependencyTreeStatic() &&
-    !calledInstances.has(moduleClassInstance)
+    !skippedInstances.has(moduleClassInstance)
   ) {
-    calledInstances.add(moduleClassInstance);
+    skippedInstances.add(moduleClassInstance);
     try {
       await moduleClassInstance.onApplicationShutdown(signal);
     } catch (err) {

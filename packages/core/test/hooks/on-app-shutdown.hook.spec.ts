@@ -50,10 +50,10 @@ describe('OnApplicationShutdown', () => {
         useValue: sampleProvider,
       });
       const hookSpy = vi.spyOn(sampleProvider, 'onApplicationShutdown');
-      const calledInstances = new Set<unknown>();
+      const skippedInstances = new Set<unknown>();
 
-      await callAppShutdownHook(moduleRef, undefined, calledInstances);
-      await callAppShutdownHook(otherModuleRef, undefined, calledInstances);
+      await callAppShutdownHook(moduleRef, undefined, skippedInstances);
+      await callAppShutdownHook(otherModuleRef, undefined, skippedInstances);
 
       expect(hookSpy).toHaveBeenCalledTimes(1);
     });
