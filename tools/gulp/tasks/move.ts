@@ -3,17 +3,19 @@ import { join } from 'node:path';
 import { samplePath } from '../config.js';
 import { containsPackageJson, getDirs } from '../util/task-helpers.js';
 
-const distFiles = src([
-  'packages/**/*.js',
-  'packages/**/*.d.ts',
-  'packages/**/package.json',
-]);
+function getDistFiles() {
+  return src([
+    'packages/**/*.js',
+    'packages/**/*.d.ts',
+    'packages/**/package.json',
+  ]);
+}
 
 /**
  * Moves the compiled nest files into "node_module" folder.
  */
 function moveToNodeModules() {
-  return distFiles.pipe(dest('node_modules/@nestjs'));
+  return getDistFiles().pipe(dest('node_modules/@nestjs'));
 }
 
 /**
@@ -39,7 +41,7 @@ function moveToSamples() {
 
   return flattenedSampleDirs.reduce(
     (distFile, dir) => distFile.pipe(dest(join(dir, '/node_modules/@nestjs'))),
-    distFiles,
+    getDistFiles(),
   );
 }
 

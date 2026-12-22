@@ -1,6 +1,7 @@
 import deleteEmpty from 'delete-empty';
 import { series, src, task } from 'gulp';
 import clean from 'gulp-clean';
+import { resolve } from 'node:path';
 import { source } from '../config.js';
 
 /**
@@ -13,6 +14,7 @@ function cleanOutput() {
       `${source}/**/*.d.ts`,
       `${source}/**/*.js.map`,
       `${source}/**/*.d.ts.map`,
+      `!${source}/**/node_modules/**`,
     ],
     {
       read: false,
@@ -24,7 +26,8 @@ function cleanOutput() {
  * Cleans empty dirs
  */
 function cleanDirs(done: () => void) {
-  deleteEmpty.sync(`${source}/`);
+  // delete-empty requires an absolute path without a trailing slash.
+  deleteEmpty.sync(resolve(source));
   done();
 }
 
