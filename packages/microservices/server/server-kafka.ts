@@ -480,7 +480,17 @@ export class ServerKafka extends Server<never, KafkaStatus> {
       return;
     }
 
-    const packet = await this.deserializer.deserialize(rawMessage, { channel });
+    let packet: ReadPacket;
+    let pattern: string;
+    try {
+      packet = await this.deserializer.deserialize(rawMessage, { channel });
+      pattern = this.getPatternAsString(packet.pattern);
+    } catch (err) {
+      // A rejection would make kafkajs redeliver the message forever
+      return this.logger.error(
+        `Message skipped (topic "${channel}", partition ${payload.partition}, offset ${payload.message.offset}): ${err.message}`,
+      );
+    }
     const kafkaContext = new KafkaContext([
       rawMessage,
       payload.partition,
@@ -490,11 +500,11 @@ export class ServerKafka extends Server<never, KafkaStatus> {
       this.producer!,
       this.readMetadata(payload.message.headers),
     ]);
-    const handler = this.getHandlerByPattern(packet.pattern);
+    const handler = this.getHandlerByPattern(pattern);
     // if the correlation id or reply topic is not set
     // then this is an event (events could still have correlation id)
     if (handler?.isEventHandler || !correlationId || !replyTopic) {
-      return this.handleEvent(packet.pattern, packet, kafkaContext);
+      return this.handleEvent(pattern, packet, kafkaContext);
     }
     // The sender picks the correlation id too, and every reply carries a copy
     // of it, so it is held to the limit the other transports put on an id
@@ -503,7 +513,7 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     } catch (err) {
       // A rejection would make kafkajs redeliver the message forever
       return this.logger.error(
-        `The correlation id of the message is not valid (${err.message}), so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
+        `The correlation id of the message is not valid (${err.message}), so it cannot be answered and has been dropped. Message pattern: ${pattern}`,
       );
     }
     // The sender picks the reply topic. kafkajs keeps every topic a producer
@@ -511,12 +521,12 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     // than a Kafka string) would fail every later reply of the producer too.
     if (!isString(replyTopic) || !KAFKA_TOPIC_NAME_REGEX.test(replyTopic)) {
       return this.logger.error(
-        `The reply topic of the message is not a valid topic name, so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
+        `The reply topic of the message is not a valid topic name, so it cannot be answered and has been dropped. Message pattern: ${pattern}`,
       );
     }
     if (!this.canReplyOn(replyTopic, correlationId)) {
       return this.logger.error(
-        `The reply topic of the message is one this server does not reply on, so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
+        `The reply topic of the message is one this server does not reply on, so it cannot be answered and has been dropped. Message pattern: ${pattern}`,
       );
     }
 

@@ -1315,6 +1315,40 @@ describe('ServerKafka', () => {
       expect(handler).not.toHaveBeenCalled();
       expect(getPublisherSpy).not.toHaveBeenCalled();
     });
+
+    describe('when the deserializer fails', () => {
+      it.each([
+        [
+          'throws',
+          () => {
+            throw new Error('Invalid message');
+          },
+        ],
+        ['rejects', () => Promise.reject(new Error('Invalid message'))],
+        ['returns nothing', () => undefined as any],
+      ])(
+        'should log and skip a message the deserializer %s on',
+        async (_, deserialize) => {
+          untypedServer.deserializer = { deserialize };
+          const handler = vi.fn();
+          untypedServer.messageHandlers = objectToMap({
+            [topic]: handler,
+          });
+          const loggerErrorSpy = vi
+            .spyOn(untypedServer.logger, 'error')
+            .mockImplementation(() => {});
+
+          // A rejection would make kafkajs redeliver the message forever
+          await expect(
+            server.getMessageHandler()(eventPayload),
+          ).resolves.toBeUndefined();
+
+          expect(loggerErrorSpy).toHaveBeenCalledOnce();
+          expect(handler).not.toHaveBeenCalled();
+          expect(getPublisherSpy).not.toHaveBeenCalled();
+        },
+      );
+    });
   });
 
   function bindHandler(
