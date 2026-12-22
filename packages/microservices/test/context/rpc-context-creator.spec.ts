@@ -161,6 +161,127 @@ describe('RpcContextCreator', () => {
 
         expect(tryActivateSpy).toHaveBeenCalled();
       });
+
+      describe('when a guard enters an AsyncLocalStorage store', () => {
+        const storage = new AsyncLocalStorage<string>();
+
+        beforeEach(() => {
+          vi.spyOn(guardsContextCreator, 'create').mockImplementation(
+            () =>
+              [
+                {
+                  canActivate: () => {
+                    storage.enterWith('alice');
+                    return true;
+                  },
+                },
+              ] as any,
+          );
+        });
+
+        it('should keep the store from the code that called the handler', async () => {
+          const seen: Array<string | undefined> = [];
+          const handler = async () => {
+            await Promise.resolve();
+            seen.push(storage.getStore());
+          };
+          const proxy = contextCreator.create(
+            instance,
+            handler as any,
+            module,
+            'test',
+          );
+          await storage.run('outer', async () => {
+            const pending = proxy('data');
+            seen.push(storage.getStore());
+            await pending;
+          });
+
+          expect(seen).toEqual(['outer', 'alice']);
+        });
+
+        it('should still see a store entered before the message', async () => {
+          vi.spyOn(guardsContextCreator, 'create').mockReturnValue([]);
+          const handler = () => storage.getStore();
+          const proxy = contextCreator.create(
+            instance,
+            handler as any,
+            module,
+            'test',
+          );
+
+          await expect(storage.run('outer', () => proxy('data'))).resolves.toBe(
+            'outer',
+          );
+        });
+
+        it('should subscribe to the result in the store the guard entered', async () => {
+          const handler = () => defer(() => of(storage.getStore()));
+          const proxy = contextCreator.create(
+            instance,
+            handler as any,
+            module,
+            'test',
+          );
+          const result$ = await storage.run('outer', () => proxy('data'));
+
+          await expect(
+            storage.run('transport', () =>
+              firstValueFrom(result$ as Observable<unknown>),
+            ),
+          ).resolves.toBe('alice');
+        });
+
+        it('should run the exception filters in the store the guard entered', async () => {
+          let seenByFilter: string | undefined;
+          (rpcProxy.create as any).mockRestore();
+          vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue({
+            handle: () => {
+              seenByFilter = storage.getStore();
+              return throwError(() => new Error('filtered'));
+            },
+          } as any);
+          const handler = () => {
+            throw new Error('failed');
+          };
+          const proxy = contextCreator.create(
+            instance,
+            handler as any,
+            module,
+            'test',
+          );
+          await storage.run('outer', () => proxy('data'));
+
+          expect(seenByFilter).toBe('alice');
+        });
+
+        it('should run the exception filters of a failing stream in the store the guard entered', async () => {
+          let seenByFilter: string | undefined;
+          (rpcProxy.create as any).mockRestore();
+          vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue({
+            handle: () => {
+              seenByFilter = storage.getStore();
+              return of('handled');
+            },
+          } as any);
+          const handler = () =>
+            defer(() => throwError(() => new Error('failed')));
+          const proxy = contextCreator.create(
+            instance,
+            handler as any,
+            module,
+            'test',
+          );
+          const result$ = await storage.run('outer', () => proxy('data'));
+
+          await expect(
+            storage.run('transport', () =>
+              firstValueFrom(result$ as Observable<unknown>),
+            ),
+          ).resolves.toBe('handled');
+          expect(seenByFilter).toBe('alice');
+        });
+      });
       describe('when can not activate', () => {
         it('should throw forbidden exception', async () => {
           vi.spyOn(guardsConsumer, 'tryActivate').mockImplementation(
