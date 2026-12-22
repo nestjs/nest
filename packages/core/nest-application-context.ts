@@ -15,6 +15,7 @@ import {
   callModuleDestroyHook,
   callModuleInitHook,
 } from './hooks/index.js';
+import { getInstancesSharedWithPreviousModules } from './hooks/utils/get-instances-shared-with-previous-modules.js';
 import { AbstractInstanceResolver } from './injector/abstract-instance-resolver.js';
 import { ModuleCompiler } from './injector/compiler.js';
 import { NestContainer } from './injector/container.js';
@@ -457,8 +458,9 @@ export class NestApplicationContext<
    */
   protected async callInitHook(): Promise<void> {
     const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const calledInstances = new Set<unknown>();
     for (const module of modulesSortedByDistance) {
-      await callModuleInitHook(module);
+      await callModuleInitHook(module, calledInstances);
     }
   }
 
@@ -467,12 +469,13 @@ export class NestApplicationContext<
    * modules and its children.
    */
   protected async callDestroyHook(): Promise<void> {
-    const modulesSortedByDistance = [
-      ...this.getModulesToTriggerHooksOn(),
-    ].reverse();
+    const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const sharedInstances = getInstancesSharedWithPreviousModules(
+      modulesSortedByDistance,
+    );
 
-    for (const module of modulesSortedByDistance) {
-      await callModuleDestroyHook(module);
+    for (const module of [...modulesSortedByDistance].reverse()) {
+      await callModuleDestroyHook(module, sharedInstances.get(module));
     }
   }
 
@@ -482,8 +485,9 @@ export class NestApplicationContext<
    */
   protected async callBootstrapHook(): Promise<void> {
     const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const calledInstances = new Set<unknown>();
     for (const module of modulesSortedByDistance) {
-      await callModuleBootstrapHook(module);
+      await callModuleBootstrapHook(module, calledInstances);
     }
   }
 
@@ -492,12 +496,13 @@ export class NestApplicationContext<
    * modules and children.
    */
   protected async callShutdownHook(signal?: string): Promise<void> {
-    const modulesSortedByDistance = [
-      ...this.getModulesToTriggerHooksOn(),
-    ].reverse();
+    const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const sharedInstances = getInstancesSharedWithPreviousModules(
+      modulesSortedByDistance,
+    );
 
-    for (const module of modulesSortedByDistance) {
-      await callAppShutdownHook(module, signal);
+    for (const module of [...modulesSortedByDistance].reverse()) {
+      await callAppShutdownHook(module, signal, sharedInstances.get(module));
     }
   }
 
@@ -506,12 +511,17 @@ export class NestApplicationContext<
    * modules and children.
    */
   protected async callBeforeShutdownHook(signal?: string): Promise<void> {
-    const modulesSortedByDistance = [
-      ...this.getModulesToTriggerHooksOn(),
-    ].reverse();
+    const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const sharedInstances = getInstancesSharedWithPreviousModules(
+      modulesSortedByDistance,
+    );
 
-    for (const module of modulesSortedByDistance) {
-      await callBeforeAppShutdownHook(module, signal);
+    for (const module of [...modulesSortedByDistance].reverse()) {
+      await callBeforeAppShutdownHook(
+        module,
+        signal,
+        sharedInstances.get(module),
+      );
     }
   }
 

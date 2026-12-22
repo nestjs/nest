@@ -42,6 +42,22 @@ describe('OnModuleDestroy', () => {
       expect(hookSpy).toHaveBeenCalled();
     });
 
+    it('should call "onModuleDestroy" once for an instance shared by several modules', async () => {
+      class OtherSampleModule {}
+      const otherModuleRef = new Module(OtherSampleModule, new NestContainer());
+      otherModuleRef.addProvider({
+        provide: 'SHARED_PROVIDER',
+        useValue: sampleProvider,
+      });
+      const hookSpy = vi.spyOn(sampleProvider, 'onModuleDestroy');
+      const skippedInstances = new Set<unknown>();
+
+      await callModuleDestroyHook(moduleRef, skippedInstances);
+      await callModuleDestroyHook(otherModuleRef, skippedInstances);
+
+      expect(hookSpy).toHaveBeenCalledTimes(1);
+    });
+
     it('should call "onModuleDestroy" once for an instance given to several providers', async () => {
       moduleRef.addProvider({
         provide: 'SAMPLE_PROVIDER_ALIAS',

@@ -42,6 +42,22 @@ describe('OnApplicationShutdown', () => {
       expect(hookSpy).toHaveBeenCalled();
     });
 
+    it('should call "onApplicationShutdown" once for an instance shared by several modules', async () => {
+      class OtherSampleModule {}
+      const otherModuleRef = new Module(OtherSampleModule, new NestContainer());
+      otherModuleRef.addProvider({
+        provide: 'SHARED_PROVIDER',
+        useValue: sampleProvider,
+      });
+      const hookSpy = vi.spyOn(sampleProvider, 'onApplicationShutdown');
+      const skippedInstances = new Set<unknown>();
+
+      await callAppShutdownHook(moduleRef, undefined, skippedInstances);
+      await callAppShutdownHook(otherModuleRef, undefined, skippedInstances);
+
+      expect(hookSpy).toHaveBeenCalledTimes(1);
+    });
+
     it('should not throw when a provider onApplicationShutdown rejects', async () => {
       class RejectingProvider implements OnApplicationShutdown {
         async onApplicationShutdown() {

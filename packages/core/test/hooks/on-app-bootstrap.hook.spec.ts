@@ -41,5 +41,21 @@ describe('OnApplicationBootstrap', () => {
 
       expect(hookSpy).toHaveBeenCalled();
     });
+
+    it('should call "onApplicationBootstrap" once for an instance shared by several modules', async () => {
+      class OtherSampleModule {}
+      const otherModuleRef = new Module(OtherSampleModule, new NestContainer());
+      otherModuleRef.addProvider({
+        provide: 'SHARED_PROVIDER',
+        useValue: sampleProvider,
+      });
+      const hookSpy = vi.spyOn(sampleProvider, 'onApplicationBootstrap');
+      const calledInstances = new Set<unknown>();
+
+      await callModuleBootstrapHook(moduleRef, calledInstances);
+      await callModuleBootstrapHook(otherModuleRef, calledInstances);
+
+      expect(hookSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

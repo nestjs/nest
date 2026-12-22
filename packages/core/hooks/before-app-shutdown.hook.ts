@@ -40,10 +40,13 @@ function callOperator(instances: unknown[], signal?: string): Promise<any>[] {
  *
  * @param moduleRef The module which will be initialized
  * @param signal The signal which caused the shutdown
+ * @param skippedInstances The instances whose hook is not called here, e.g.
+ * as it is called along with another module
  */
 export async function callBeforeAppShutdownHook(
   moduleRef: Module,
   signal?: string,
+  skippedInstances: Set<unknown> = new Set(),
 ): Promise<void> {
   const providers = moduleRef.getNonAliasProviders();
   const [_, moduleClassHost] = providers.shift()!;
@@ -56,9 +59,13 @@ export async function callBeforeAppShutdownHook(
 
   const levels = getSortedHierarchyLevels(groupedInstances, 'DESC');
   for (const level of levels) {
-    const results = await Promise.allSettled(
-      callOperator(groupedInstances.get(level)!, signal),
-    );
+    const instances = groupedInstances
+      .get(level)!
+      .filter(instance => !skippedInstances.has(instance));
+    for (const instance of instances) {
+      skippedInstances.add(instance);
+    }
+    const results = await Promise.allSettled(callOperator(instances, signal));
     results
       .filter(
         (result): result is PromiseRejectedResult =>
@@ -72,8 +79,10 @@ export async function callBeforeAppShutdownHook(
   if (
     moduleClassInstance &&
     hasBeforeApplicationShutdownHook(moduleClassInstance) &&
-    moduleClassHost.isDependencyTreeStatic()
+    moduleClassHost.isDependencyTreeStatic() &&
+    !skippedInstances.has(moduleClassInstance)
   ) {
+    skippedInstances.add(moduleClassInstance);
     try {
       await moduleClassInstance.beforeApplicationShutdown(signal);
     } catch (err) {
