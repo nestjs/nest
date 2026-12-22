@@ -1,6 +1,6 @@
 {
   "name": "@nestjs/common",
-  "version": "12.7.4",
+  "version": "12.7.5",
   "description": "Decorators, pipes, exceptions and utilities for NestJS applications: @Controller(), @Injectable(), @Body(), ValidationPipe, HttpException and more.",
   "keywords": [
     "nestjs",
