@@ -2963,6 +2963,25 @@ describe('FastifyAdapter', () => {
       },
     );
 
+    it.each([true, false])(
+      'should parse text/plain to a string, as Fastify does, when no custom parser is given (rawBody: %s)',
+      async rawBody => {
+        fastifyAdapter.useBodyParser('text/plain', rawBody, {
+          bodyLimit: 10_485_760,
+        });
+        fastifyAdapter.registerParserMiddleware(undefined, rawBody);
+        registerEchoRoute();
+
+        const res = await post('text/plain', 'hello');
+
+        expect(res.statusCode).toBe(200);
+        expect(JSON.parse(res.body)).toEqual({
+          body: 'hello',
+          ...(rawBody ? { rawBody: 'hello' } : {}),
+        });
+      },
+    );
+
     it('should parse each content type of an array with its default parser', async () => {
       fastifyAdapter.useBodyParser(['application/json', 'text/plain'], true, {
         bodyLimit: 10_485_760,
@@ -2979,7 +2998,10 @@ describe('FastifyAdapter', () => {
 
       const text = await post('text/plain', 'hello');
       expect(text.statusCode).toBe(200);
-      expect(JSON.parse(text.body).rawBody).toBe('hello');
+      expect(JSON.parse(text.body)).toEqual({
+        body: 'hello',
+        rawBody: 'hello',
+      });
     });
 
     describe('with a "__proto__" key in a urlencoded body', () => {

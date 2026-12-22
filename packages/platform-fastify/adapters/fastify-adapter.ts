@@ -2253,6 +2253,8 @@ export class FastifyAdapter<
           }
           done(null, parsedBody);
         };
+      case 'text/plain':
+        return (_req, body, done) => done(null, body.toString());
     }
   }
 
