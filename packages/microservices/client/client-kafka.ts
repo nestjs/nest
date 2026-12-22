@@ -305,11 +305,13 @@ export class ClientKafka
       this._consumer = consumer;
       this.registerConsumerEventListeners();
 
-      // Set member assignments on join and rebalance
-      consumer.on(
-        consumer.events.GROUP_JOIN,
-        this.setConsumerAssignments.bind(this),
-      );
+      consumer.on(consumer.events.GROUP_JOIN, event => {
+        // A rebalance can finish while close() disconnects this consumer.
+        // Its assignment must not evict requests of a newer connection.
+        if (consumer === this._consumer) {
+          this.setConsumerAssignments(event);
+        }
+      });
       await consumer.connect();
       // `close()` disconnects the consumer while it connects; the attempt has
       // to stop instead of binding topics to the closed consumer.
