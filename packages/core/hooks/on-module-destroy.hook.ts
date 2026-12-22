@@ -36,7 +36,10 @@ function callOperator(instances: unknown[]): Promise<any>[] {
  *
  * @param moduleRef The module which will be initialized
  */
-export async function callModuleDestroyHook(moduleRef: Module): Promise<any> {
+export async function callModuleDestroyHook(
+  moduleRef: Module,
+  calledInstances: Set<unknown> = new Set(),
+): Promise<any> {
   const providers = moduleRef.getNonAliasProviders();
   // Module (class) instance is the first element of the providers array
   // Lifecycle hook has to be called once all classes are properly destroyed
@@ -50,9 +53,13 @@ export async function callModuleDestroyHook(moduleRef: Module): Promise<any> {
 
   const levels = getSortedHierarchyLevels(groupedInstances, 'DESC');
   for (const level of levels) {
-    const results = await Promise.allSettled(
-      callOperator(groupedInstances.get(level)!),
-    );
+    const instances = groupedInstances
+      .get(level)!
+      .filter(instance => !calledInstances.has(instance));
+    for (const instance of instances) {
+      calledInstances.add(instance);
+    }
+    const results = await Promise.allSettled(callOperator(instances));
     results
       .filter(
         (result): result is PromiseRejectedResult =>
@@ -68,8 +75,10 @@ export async function callModuleDestroyHook(moduleRef: Module): Promise<any> {
   if (
     moduleClassInstance &&
     hasOnModuleDestroyHook(moduleClassInstance) &&
-    moduleClassHost.isDependencyTreeStatic()
+    moduleClassHost.isDependencyTreeStatic() &&
+    !calledInstances.has(moduleClassInstance)
   ) {
+    calledInstances.add(moduleClassInstance);
     try {
       await moduleClassInstance.onModuleDestroy();
     } catch (err) {

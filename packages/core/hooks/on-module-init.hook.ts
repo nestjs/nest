@@ -31,7 +31,10 @@ function callOperator(instances: unknown[]): Promise<any>[] {
  *
  * @param moduleRef The module which will be initialized
  */
-export async function callModuleInitHook(moduleRef: Module): Promise<void> {
+export async function callModuleInitHook(
+  moduleRef: Module,
+  calledInstances: Set<unknown> = new Set(),
+): Promise<void> {
   const providers = moduleRef.getNonAliasProviders();
   // Module (class) instance is the first element of the providers array
   // Lifecycle hook has to be called once all classes are properly initialized
@@ -46,7 +49,13 @@ export async function callModuleInitHook(moduleRef: Module): Promise<void> {
 
   const levels = getSortedHierarchyLevels(groupedInstances);
   for (const level of levels) {
-    await Promise.all(callOperator(groupedInstances.get(level)!));
+    const instances = groupedInstances
+      .get(level)!
+      .filter(instance => !calledInstances.has(instance));
+    for (const instance of instances) {
+      calledInstances.add(instance);
+    }
+    await Promise.all(callOperator(instances));
   }
 
   // Call the instance itself
@@ -54,8 +63,10 @@ export async function callModuleInitHook(moduleRef: Module): Promise<void> {
   if (
     moduleClassInstance &&
     hasOnModuleInitHook(moduleClassInstance) &&
-    moduleClassHost.isDependencyTreeStatic()
+    moduleClassHost.isDependencyTreeStatic() &&
+    !calledInstances.has(moduleClassInstance)
   ) {
+    calledInstances.add(moduleClassInstance);
     await moduleClassInstance.onModuleInit();
   }
 }

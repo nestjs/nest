@@ -457,8 +457,9 @@ export class NestApplicationContext<
    */
   protected async callInitHook(): Promise<void> {
     const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const calledInstances = new Set<unknown>();
     for (const module of modulesSortedByDistance) {
-      await callModuleInitHook(module);
+      await callModuleInitHook(module, calledInstances);
     }
   }
 
@@ -470,9 +471,10 @@ export class NestApplicationContext<
     const modulesSortedByDistance = [
       ...this.getModulesToTriggerHooksOn(),
     ].reverse();
+    const calledInstances = new Set<unknown>();
 
     for (const module of modulesSortedByDistance) {
-      await callModuleDestroyHook(module);
+      await callModuleDestroyHook(module, calledInstances);
     }
   }
 
@@ -482,8 +484,9 @@ export class NestApplicationContext<
    */
   protected async callBootstrapHook(): Promise<void> {
     const modulesSortedByDistance = this.getModulesToTriggerHooksOn();
+    const calledInstances = new Set<unknown>();
     for (const module of modulesSortedByDistance) {
-      await callModuleBootstrapHook(module);
+      await callModuleBootstrapHook(module, calledInstances);
     }
   }
 
@@ -495,9 +498,10 @@ export class NestApplicationContext<
     const modulesSortedByDistance = [
       ...this.getModulesToTriggerHooksOn(),
     ].reverse();
+    const calledInstances = new Set<unknown>();
 
     for (const module of modulesSortedByDistance) {
-      await callAppShutdownHook(module, signal);
+      await callAppShutdownHook(module, signal, calledInstances);
     }
   }
 
@@ -509,9 +513,10 @@ export class NestApplicationContext<
     const modulesSortedByDistance = [
       ...this.getModulesToTriggerHooksOn(),
     ].reverse();
+    const calledInstances = new Set<unknown>();
 
     for (const module of modulesSortedByDistance) {
-      await callBeforeAppShutdownHook(module, signal);
+      await callBeforeAppShutdownHook(module, signal, calledInstances);
     }
   }
 

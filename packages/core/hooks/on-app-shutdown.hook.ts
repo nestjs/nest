@@ -40,6 +40,7 @@ function callOperator(instances: unknown[], signal?: string): Promise<any>[] {
 export async function callAppShutdownHook(
   moduleRef: Module,
   signal?: string,
+  calledInstances: Set<unknown> = new Set(),
 ): Promise<any> {
   const providers = moduleRef.getNonAliasProviders();
   // Module (class) instance is the first element of the providers array
@@ -54,9 +55,13 @@ export async function callAppShutdownHook(
 
   const levels = getSortedHierarchyLevels(groupedInstances, 'DESC');
   for (const level of levels) {
-    const results = await Promise.allSettled(
-      callOperator(groupedInstances.get(level)!, signal),
-    );
+    const instances = groupedInstances
+      .get(level)!
+      .filter(instance => !calledInstances.has(instance));
+    for (const instance of instances) {
+      calledInstances.add(instance);
+    }
+    const results = await Promise.allSettled(callOperator(instances, signal));
     results
       .filter(
         (result): result is PromiseRejectedResult =>
@@ -71,8 +76,10 @@ export async function callAppShutdownHook(
   if (
     moduleClassInstance &&
     hasOnAppShutdownHook(moduleClassInstance) &&
-    moduleClassHost.isDependencyTreeStatic()
+    moduleClassHost.isDependencyTreeStatic() &&
+    !calledInstances.has(moduleClassInstance)
   ) {
+    calledInstances.add(moduleClassInstance);
     try {
       await moduleClassInstance.onApplicationShutdown(signal);
     } catch (err) {
