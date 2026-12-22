@@ -75,6 +75,40 @@ describe('RpcProxy', () => {
     });
   });
 
+  describe('when an async filter resolves to undefined', () => {
+    beforeEach(() => {
+      handler.setCustomFilters([
+        {
+          exceptionMetatypes: [RpcException],
+          func: (async () => undefined) as any,
+        },
+      ]);
+    });
+
+    it('should fall back to the default error for a handler that rejects', async () => {
+      const proxy = routerProxy.create(async () => {
+        throw new RpcException('test');
+      }, handler);
+
+      await expect(lastValueFrom(await proxy(null))).rejects.toEqual({
+        status: 'error',
+        message: 'test',
+      });
+    });
+
+    it('should fall back to the default error for a stream that errors', async () => {
+      const proxy = routerProxy.create(
+        async () => throwError(() => new RpcException('test')),
+        handler,
+      );
+
+      await expect(lastValueFrom(await proxy(null))).rejects.toEqual({
+        status: 'error',
+        message: 'test',
+      });
+    });
+  });
+
   describe('when a filter fails while handling the error of a stream', () => {
     const filterError = new Error('filter failed');
     let loggerErrorSpy: MockInstance;

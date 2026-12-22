@@ -118,6 +118,44 @@ describe('RpcExceptionsHandler', () => {
           lastValueFrom(handler.handle(new TestException('test'), null!)),
         ).rejects.toEqual({ status: 'error', message: 'test' });
       });
+      it.each([null, false, 0, ''])(
+        'should emit %j when an async filter resolves to it',
+        async value => {
+          handler.setCustomFilters([
+            {
+              exceptionMetatypes: [TestException],
+              func: (async () => value) as any,
+            },
+          ]);
+          const result$ = await handler.handle(
+            new TestException('test'),
+            null!,
+          );
+          expect(await lastValueFrom(result$)).toBe(value);
+        },
+      );
+      it('should handle the exception itself when an async filter resolves to undefined', async () => {
+        const loggerErrorSpy = vi
+          .spyOn((RpcExceptionsHandler as any).logger, 'error')
+          .mockImplementation(() => undefined);
+        try {
+          handler.setCustomFilters([
+            {
+              exceptionMetatypes: [TestException],
+              func: (async () => undefined) as any,
+            },
+          ]);
+          const exception = new TestException('test');
+          const result$ = await handler.handle(exception, null!, true);
+          await expect(lastValueFrom(result$)).rejects.toEqual({
+            status: 'error',
+            message: 'test',
+          });
+          expect(loggerErrorSpy).toHaveBeenCalledWith(exception);
+        } finally {
+          loggerErrorSpy.mockRestore();
+        }
+      });
     });
     describe('when a filter returns the error to report (as a GraphQL exception filter does)', () => {
       class TestException extends Error {

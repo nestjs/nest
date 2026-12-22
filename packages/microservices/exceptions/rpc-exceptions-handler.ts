@@ -31,16 +31,28 @@ export class RpcExceptionsHandler extends BaseRpcExceptionFilter {
       // What an async filter returns is known once it settles. A filter that
       // rejects is left as it is: the caller answers and logs that.
       return Promise.resolve<unknown>(filterResult$).then(result =>
-        this.isLeftUnanswered(result)
-          ? this.handleUnanswered(exception, host, reportUnhandled)
-          : result,
+        this.resolveFilterResult(result, exception, host, reportUnhandled),
       ) as unknown as Observable<any>;
     }
+    return this.resolveFilterResult(
+      filterResult$,
+      exception,
+      host,
+      reportUnhandled,
+    );
+  }
+
+  private resolveFilterResult(
+    result: unknown,
+    exception: Error | RpcException,
+    host: ArgumentsHost,
+    reportUnhandled: boolean,
+  ): Observable<any> {
     // `undefined` stands for "not handled": no filter caught the exception,
     // or the one that did returned nothing. Any other falsy result is still
     // the response, wrapped as RxJS accepts only streams from `catchError()`.
-    if (!isUndefined(filterResult$) && !this.isLeftUnanswered(filterResult$)) {
-      return filterResult$ || of(filterResult$);
+    if (!isUndefined(result) && !this.isLeftUnanswered(result)) {
+      return (result || of(result)) as Observable<any>;
     }
     return this.handleUnanswered(exception, host, reportUnhandled);
   }
