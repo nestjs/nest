@@ -76,6 +76,7 @@ export class NestApplication
   private isWsModuleRegistered = false;
   private readonly enabledSecurityFeatures = new Set<string>();
   private securityHook?: HttpSecurityHook;
+  private initPromise?: Promise<void>;
 
   constructor(
     container: NestContainer,
@@ -225,10 +226,10 @@ export class NestApplication
       return this;
     }
 
-    this.initializationPromise ??= this.initialize().finally(() => {
-      this.initializationPromise = undefined;
+    this.initPromise ??= this.initialize().finally(() => {
+      this.initPromise = undefined;
     });
-    await this.initializationPromise;
+    await this.initPromise;
     return this;
   }
 

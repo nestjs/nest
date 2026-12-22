@@ -285,97 +285,6 @@ describe('NestApplication', () => {
       expect(socketModule.acceptClients).not.toHaveBeenCalled();
     });
 
-    it('should defer close() until init() completes', async () => {
-      const instance = createInstance();
-      const calls: string[] = [];
-      let initStarted!: () => void;
-      const initStartedPromise = new Promise<void>(resolve => {
-        initStarted = resolve;
-      });
-      let resolveInit!: () => void;
-      vi.spyOn(instance as any, 'callInitHook').mockImplementation(
-        () =>
-          new Promise<void>(resolve => {
-            calls.push('callInitHook:start');
-            resolveInit = () => {
-              calls.push('callInitHook:end');
-              resolve();
-            };
-            initStarted();
-          }),
-      );
-      vi.spyOn(instance as any, 'callBootstrapHook').mockImplementation(
-        async () => void calls.push('callBootstrapHook'),
-      );
-      const destroySpy = vi
-        .spyOn(instance as any, 'callDestroyHook')
-        .mockImplementation(async () => void calls.push('callDestroyHook'));
-      const shutdownSpy = vi
-        .spyOn(instance as any, 'callShutdownHook')
-        .mockImplementation(async () => void calls.push('callShutdownHook'));
-
-      const initPromise = instance.init();
-      await initStartedPromise;
-
-      const closePromise = instance.close();
-      await new Promise(resolve => setImmediate(resolve));
-
-      expect(destroySpy).not.toHaveBeenCalled();
-      expect(shutdownSpy).not.toHaveBeenCalled();
-
-      resolveInit();
-      await Promise.all([initPromise, closePromise]);
-
-      expect(calls).toEqual([
-        'callInitHook:start',
-        'callInitHook:end',
-        'callBootstrapHook',
-        'callDestroyHook',
-        'callShutdownHook',
-      ]);
-    });
-
-    it('should defer close() until a failing init() settles, then run teardown hooks', async () => {
-      const instance = createInstance();
-      let initStarted!: () => void;
-      const initStartedPromise = new Promise<void>(resolve => {
-        initStarted = resolve;
-      });
-      let rejectInit!: (err: Error) => void;
-      vi.spyOn(instance as any, 'callInitHook').mockImplementation(
-        () =>
-          new Promise<void>((_resolve, reject) => {
-            rejectInit = reject;
-            initStarted();
-          }),
-      );
-      const destroySpy = vi
-        .spyOn(instance as any, 'callDestroyHook')
-        .mockResolvedValue(undefined);
-      const shutdownSpy = vi
-        .spyOn(instance as any, 'callShutdownHook')
-        .mockResolvedValue(undefined);
-
-      const initError = instance.init().then(
-        () => undefined,
-        (err: Error) => err,
-      );
-      await initStartedPromise;
-
-      const closePromise = instance.close();
-      await new Promise(resolve => setImmediate(resolve));
-
-      expect(destroySpy).not.toHaveBeenCalled();
-      expect(shutdownSpy).not.toHaveBeenCalled();
-
-      rejectInit(new Error('init failed'));
-      await closePromise;
-
-      expect((await initError)?.message).toBe('init failed');
-      expect(destroySpy).toHaveBeenCalledOnce();
-      expect(shutdownSpy).toHaveBeenCalledOnce();
-    });
-
     it('should initialize only once when init() is called concurrently', async () => {
       const instance = createInstance();
       const httpAdapter = (instance as any).httpAdapter;
@@ -394,6 +303,27 @@ describe('NestApplication', () => {
       expect(httpAdapter.init).toHaveBeenCalledOnce();
       expect(initHookSpy).toHaveBeenCalledOnce();
       expect(bootstrapHookSpy).toHaveBeenCalledOnce();
+    });
+
+    it('should not deadlock when an init hook awaits close()', async () => {
+      const instance = createInstance();
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(() =>
+        instance.close(),
+      );
+
+      await expect(instance.init()).resolves.toBe(instance);
+    });
+
+    it('should allow retrying init() after a failed initialization', async () => {
+      const instance = createInstance();
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockRejectedValueOnce(new Error('transient init error'))
+        .mockResolvedValueOnce(undefined);
+
+      await expect(instance.init()).rejects.toThrow('transient init error');
+      await expect(instance.init()).resolves.toBe(instance);
+      expect(initHookSpy).toHaveBeenCalledTimes(2);
     });
   });
   describe('close', () => {
