@@ -20,6 +20,7 @@ import {
   ValidateNested,
   ValidatorConstraint,
 } from 'class-validator';
+import { Observable, of } from 'rxjs';
 import { HttpStatus } from '../../enums/index.js';
 import { UnprocessableEntityException } from '../../exceptions/index.js';
 import { ArgumentMetadata } from '../../interfaces/index.js';
@@ -382,6 +383,36 @@ describe('ValidationPipe', () => {
         expect(
           await target.transform(testObj, metadata as any),
         ).not.toBeInstanceOf(TestModel);
+      });
+    });
+    describe('when the value is a stream of messages', () => {
+      it.each([{ transform: true }, { whitelist: true }])(
+        'should return it as it is with %o',
+        async options => {
+          const messages = of({ prop1: 'value1' });
+
+          expect(
+            await new ValidationPipe(options).transform(messages, {
+              type: 'body',
+              metatype: Observable,
+            }),
+          ).toBe(messages);
+        },
+      );
+      it('should return it as it is when the type comes from another copy of rxjs', async () => {
+        // Not the "Observable" class known to the pipe
+        class ForeignObservable {
+          lift() {}
+          subscribe() {}
+        }
+        const messages = of({ prop1: 'value1' });
+
+        expect(
+          await new ValidationPipe({ transform: true }).transform(messages, {
+            type: 'body',
+            metatype: ForeignObservable,
+          }),
+        ).toBe(messages);
       });
     });
     describe('when validation fails', () => {
