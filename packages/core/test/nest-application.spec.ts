@@ -284,6 +284,117 @@ describe('NestApplication', () => {
       expect(socketModule.rejectClients).toHaveBeenCalledOnce();
       expect(socketModule.acceptClients).not.toHaveBeenCalled();
     });
+
+    it('should defer close() until init() completes', async () => {
+      const instance = createInstance();
+      const calls: string[] = [];
+      let initStarted!: () => void;
+      const initStartedPromise = new Promise<void>(resolve => {
+        initStarted = resolve;
+      });
+      let resolveInit!: () => void;
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(
+        () =>
+          new Promise<void>(resolve => {
+            calls.push('callInitHook:start');
+            resolveInit = () => {
+              calls.push('callInitHook:end');
+              resolve();
+            };
+            initStarted();
+          }),
+      );
+      vi.spyOn(instance as any, 'callBootstrapHook').mockImplementation(
+        async () => void calls.push('callBootstrapHook'),
+      );
+      const destroySpy = vi
+        .spyOn(instance as any, 'callDestroyHook')
+        .mockImplementation(async () => void calls.push('callDestroyHook'));
+      const shutdownSpy = vi
+        .spyOn(instance as any, 'callShutdownHook')
+        .mockImplementation(async () => void calls.push('callShutdownHook'));
+
+      const initPromise = instance.init();
+      await initStartedPromise;
+
+      const closePromise = instance.close();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(destroySpy).not.toHaveBeenCalled();
+      expect(shutdownSpy).not.toHaveBeenCalled();
+
+      resolveInit();
+      await Promise.all([initPromise, closePromise]);
+
+      expect(calls).toEqual([
+        'callInitHook:start',
+        'callInitHook:end',
+        'callBootstrapHook',
+        'callDestroyHook',
+        'callShutdownHook',
+      ]);
+    });
+
+    it('should defer close() until a failing init() settles, then run teardown hooks', async () => {
+      const instance = createInstance();
+      let initStarted!: () => void;
+      const initStartedPromise = new Promise<void>(resolve => {
+        initStarted = resolve;
+      });
+      let rejectInit!: (err: Error) => void;
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectInit = reject;
+            initStarted();
+          }),
+      );
+      const destroySpy = vi
+        .spyOn(instance as any, 'callDestroyHook')
+        .mockResolvedValue(undefined);
+      const shutdownSpy = vi
+        .spyOn(instance as any, 'callShutdownHook')
+        .mockResolvedValue(undefined);
+
+      const initError = instance.init().then(
+        () => undefined,
+        (err: Error) => err,
+      );
+      await initStartedPromise;
+
+      const closePromise = instance.close();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(destroySpy).not.toHaveBeenCalled();
+      expect(shutdownSpy).not.toHaveBeenCalled();
+
+      rejectInit(new Error('init failed'));
+      await closePromise;
+
+      expect((await initError)?.message).toBe('init failed');
+      expect(destroySpy).toHaveBeenCalledOnce();
+      expect(shutdownSpy).toHaveBeenCalledOnce();
+    });
+
+    it('should initialize only once when init() is called concurrently', async () => {
+      const instance = createInstance();
+      const httpAdapter = (instance as any).httpAdapter;
+      httpAdapter.init = vi.fn(
+        () => new Promise<void>(resolve => setImmediate(resolve)),
+      );
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockResolvedValue(undefined);
+      const bootstrapHookSpy = vi
+        .spyOn(instance as any, 'callBootstrapHook')
+        .mockResolvedValue(undefined);
+
+      await Promise.all([instance.init(), instance.init()]);
+
+      expect(httpAdapter.init).toHaveBeenCalledOnce();
+      expect(initHookSpy).toHaveBeenCalledOnce();
+      expect(bootstrapHookSpy).toHaveBeenCalledOnce();
+    });
   });
   describe('close', () => {
     it('should close the connected microservices while the HTTP server waits for its requests', async () => {

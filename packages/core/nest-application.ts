@@ -225,6 +225,14 @@ export class NestApplication
       return this;
     }
 
+    this.initializationPromise ??= this.initialize().finally(() => {
+      this.initializationPromise = undefined;
+    });
+    await this.initializationPromise;
+    return this;
+  }
+
+  private async initialize(): Promise<void> {
     try {
       // Lazy-load optional modules (ESM-compatible)
       await Promise.all([
@@ -254,7 +262,6 @@ export class NestApplication
       // one that fails to initialize would never print them.
       this.flushLogsIfAutoFlushEnabled();
     }
-    return this;
   }
 
   public registerParserMiddleware() {
