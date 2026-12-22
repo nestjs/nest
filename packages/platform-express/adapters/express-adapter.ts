@@ -73,7 +73,9 @@ function isJsonContentType(contentType: string): boolean {
  * @publicApi
  */
 export class ExpressAdapter extends AbstractHttpAdapter<
-  http.Server | https.Server
+  http.Server | https.Server,
+  express.Request,
+  express.Response
 > {
   declare protected readonly __nestApplicationType: NestExpressApplication;
   private readonly routerMethodFactory = new RouterMethodFactory();
