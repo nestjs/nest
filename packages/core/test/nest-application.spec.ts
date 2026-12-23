@@ -305,6 +305,24 @@ describe('NestApplication', () => {
       expect(bootstrapHookSpy).toHaveBeenCalledOnce();
     });
 
+    it('should reject every concurrent init() call when initialization fails', async () => {
+      const instance = createInstance();
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockRejectedValue(new Error('init failed'));
+
+      const results = await Promise.allSettled([
+        instance.init(),
+        instance.init(),
+      ]);
+
+      expect(results.map(({ status }) => status)).toEqual([
+        'rejected',
+        'rejected',
+      ]);
+      expect(initHookSpy).toHaveBeenCalledOnce();
+    });
+
     it('should not deadlock when an init hook awaits close()', async () => {
       const instance = createInstance();
       vi.spyOn(instance as any, 'callInitHook').mockImplementation(() =>
