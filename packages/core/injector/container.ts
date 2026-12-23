@@ -187,8 +187,10 @@ export class NestContainer {
     if (this.isGlobalModule(type, dynamicMetadata)) {
       moduleRef.isGlobal = true;
 
-      // Set global module distance to MAX_VALUE to ensure their lifecycle hooks
-      // are always executed first (when initializing the application)
+      // Default distance for global modules not reached from the root
+      // (InternalCoreModule). Modules in the app graph get a topology-based
+      // distance in `calculateModulesDistance()`, with an offset so they still
+      // initialize before regular consumers of their exports.
       moduleRef.distance = Number.MAX_VALUE;
       this.addGlobalModule(moduleRef);
     }

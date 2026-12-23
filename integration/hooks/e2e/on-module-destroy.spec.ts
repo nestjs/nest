@@ -1,4 +1,4 @@
-import { Injectable, Module, OnModuleDestroy } from '@nestjs/common';
+import { Global, Injectable, Module, OnModuleDestroy } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 @Injectable()
 class TestInjectable implements OnModuleDestroy {
@@ -165,5 +165,49 @@ describe('OnModuleDestroy', () => {
     expect(parent.onModuleDestroy).toHaveBeenCalledBefore(
       child.onModuleDestroy,
     );
+  });
+
+  it('should destroy a @Global() module before a module it imports (#19015)', async () => {
+    @Injectable()
+    class Db implements OnModuleDestroy {
+      connected = true;
+      onModuleDestroy() {
+        this.connected = false;
+      }
+    }
+
+    @Module({
+      providers: [Db],
+      exports: [Db],
+    })
+    class DbModule {}
+
+    @Injectable()
+    class Config implements OnModuleDestroy {
+      constructor(private readonly db: Db) {}
+      onModuleDestroy() {
+        expect(this.db.connected).toBe(true);
+      }
+    }
+
+    @Global()
+    @Module({
+      imports: [DbModule],
+      providers: [Config],
+      exports: [Config],
+    })
+    class ConfigModule {}
+
+    @Module({ imports: [ConfigModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+    expect(module.get(Db).connected).toBe(false);
   });
 });

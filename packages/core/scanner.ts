@@ -89,6 +89,15 @@ const ENHANCER_KIND_BY_TOKEN: Record<string, EnhancerKind> = {
   [APP_PIPE]: 'pipe',
 };
 
+/**
+ * Added to the topology depth of `@Global()` modules and the modules they
+ * import so those hooks still run before regular consumers (#14110) while
+ * remaining strictly ordered among themselves (#19015). Must be larger than
+ * any realistic module graph depth, and finite so imports can sit above the
+ * global module (`Number.MAX_VALUE + 1 === Number.MAX_VALUE`).
+ */
+const GLOBAL_MODULE_DISTANCE_OFFSET = 1e9;
+
 export class DependenciesScanner {
   private readonly logger = new Logger(DependenciesScanner.name, {
     timestamp: true,
@@ -124,7 +133,6 @@ export class DependenciesScanner {
 
     // Modules distance calculation should be done after all modules are scanned
     // but before global modules are registered (linked to all modules).
-    // Global modules have their distance set to MAX anyway.
     this.calculateModulesDistance();
 
     this.container.bindGlobalScope();
@@ -504,11 +512,38 @@ export class DependenciesScanner {
     // Convert modules to an acyclic connected graph
     const tree = new TopologyTree(rootModule);
     tree.walk((moduleRef, depth) => {
-      if (moduleRef.isGlobal) {
-        return;
-      }
       moduleRef.distance = depth;
     });
+    this.boostGlobalModuleSubtreeDistance();
+  }
+
+  /**
+   * `@Global()` modules keep a higher distance than regular consumers of their
+   * exports, while modules they import stay strictly above them. Walking
+   * imports here is safe because `bindGlobalScope()` has not yet linked every
+   * global module into every other module.
+   */
+  private boostGlobalModuleSubtreeDistance() {
+    const visited = new Set<Module>();
+
+    const visit = (moduleRef: Module) => {
+      if (visited.has(moduleRef)) {
+        return;
+      }
+      visited.add(moduleRef);
+      moduleRef.distance += GLOBAL_MODULE_DISTANCE_OFFSET;
+      moduleRef.imports.forEach(importedModuleRef => {
+        if (importedModuleRef) {
+          visit(importedModuleRef);
+        }
+      });
+    };
+
+    for (const moduleRef of this.container.getModules().values()) {
+      if (moduleRef.isGlobal) {
+        visit(moduleRef);
+      }
+    }
   }
 
   public async insertImport(related: any, token: string, context: string) {

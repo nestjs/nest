@@ -1,4 +1,10 @@
-import { Inject, Injectable, Module, OnModuleInit } from '@nestjs/common';
+import {
+  Global,
+  Inject,
+  Injectable,
+  Module,
+  OnModuleInit,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 @Injectable()
 class TestInjectable implements OnModuleInit {
@@ -257,5 +263,49 @@ describe('OnModuleInit', () => {
     await app.close();
 
     expect(calls).toEqual(['database', 'users']);
+  });
+
+  it('should init a module imported by @Global() before the global module (#19015)', async () => {
+    @Injectable()
+    class Db implements OnModuleInit {
+      connected = false;
+      onModuleInit() {
+        this.connected = true;
+      }
+    }
+
+    @Module({
+      providers: [Db],
+      exports: [Db],
+    })
+    class DbModule {}
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      constructor(private readonly db: Db) {}
+      onModuleInit() {
+        expect(this.db.connected).toBe(true);
+      }
+    }
+
+    @Global()
+    @Module({
+      imports: [DbModule],
+      providers: [Config],
+      exports: [Config],
+    })
+    class ConfigModule {}
+
+    @Module({ imports: [ConfigModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+
+    const app = module.createNestApplication();
+    await app.init();
+    expect(module.get(Db).connected).toBe(true);
+    await app.close();
   });
 });
