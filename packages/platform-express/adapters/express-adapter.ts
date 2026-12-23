@@ -14,6 +14,7 @@ import express from 'express';
 import type { Server } from 'http';
 import * as http from 'http';
 import * as https from 'https';
+import { isAnyArrayBuffer } from 'util/types';
 import { pathToRegexp } from 'path-to-regexp';
 import { Duplex, finished, Writable } from 'stream';
 import {
@@ -226,6 +227,10 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         "Content-Type doesn't match Reply body, you might need a custom ExceptionFilter for non-JSON responses",
       );
       response.setHeader('Content-Type', 'application/json');
+    }
+    if (isAnyArrayBuffer(body)) {
+      // Not a view, so express would serialize it to `{}` and lose its bytes
+      body = Buffer.from(body);
     }
     if (ArrayBuffer.isView(body)) {
       // Binary payloads (Buffer, Uint8Array, ...) are objects, so `response.json()`

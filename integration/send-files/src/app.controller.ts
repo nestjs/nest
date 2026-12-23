@@ -32,6 +32,11 @@ export class AppController {
     return this.appService.getRawUint8Array();
   }
 
+  @Get('raw/arraybuffer')
+  getRawArrayBuffer(): ArrayBufferLike {
+    return this.appService.getRawArrayBuffer();
+  }
+
   @Get('file/rxjs/stream')
   getRxJSFile(): Observable<StreamableFile> {
     return this.appService.getRxJSFile();

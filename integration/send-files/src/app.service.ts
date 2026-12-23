@@ -33,6 +33,10 @@ export class AppService {
     return new Uint8Array(this.getRawBuffer());
   }
 
+  getRawArrayBuffer(): ArrayBufferLike {
+    return this.getRawUint8Array().buffer;
+  }
+
   getRxJSFile(): Observable<StreamableFile> {
     return of(this.getReadStream());
   }

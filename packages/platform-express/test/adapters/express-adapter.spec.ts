@@ -522,14 +522,17 @@ describe('ExpressAdapter', () => {
       expect(response.json).not.toHaveBeenCalled();
     });
 
-    it('should still send a raw ArrayBuffer as JSON, the way express does', () => {
+    it.each([
+      ['an ArrayBuffer', new ArrayBuffer(2)],
+      ['a SharedArrayBuffer', new SharedArrayBuffer(2)],
+    ])('should send the bytes of %s', (_, body) => {
       const response = createResponse();
-      const body = new Uint8Array([104, 101]).buffer;
+      new Uint8Array(body).set([104, 255]);
 
       expressAdapter.reply(response, body);
 
-      expect(response.json).toHaveBeenCalledWith(body);
-      expect(response.send).not.toHaveBeenCalled();
+      expect(response.send).toHaveBeenCalledWith(Buffer.from([104, 255]));
+      expect(response.json).not.toHaveBeenCalled();
     });
   });
 

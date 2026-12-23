@@ -69,6 +69,15 @@ describe('Express FileSend', () => {
         expect(res.body.toString()).toBe(readmeString);
       });
   });
+  it('should return a raw ArrayBuffer as binary, not as an empty JSON object', async () => {
+    return request(app.getHttpServer())
+      .get('/raw/arraybuffer')
+      .expect(200)
+      .expect('Content-Type', 'application/octet-stream')
+      .expect(res => {
+        expect(res.body.toString()).toBe(readmeString);
+      });
+  });
   it('should return a file from an RxJS stream', async () => {
     return request(app.getHttpServer())
       .get('/file/rxjs/stream/')
