@@ -1,5 +1,6 @@
 import { Readable } from 'stream';
 import { IFile } from '../../../../common/pipes/file/interfaces/index.js';
+import { PayloadTooLargeException } from '../../../exceptions/index.js';
 import { FileTypeValidator } from '../../../pipes/index.js';
 
 const pngBuffer = Buffer.from([
@@ -140,6 +141,49 @@ describe('FileTypeValidator', () => {
           })(),
         ).rejects.toThrow(err);
       });
+
+      describe.each([{}, { fallbackToMimetype: true }])(
+        'when the stream fails with %o',
+        options => {
+          const tooLarge = new PayloadTooLargeException('File too large');
+
+          const createFile = (stream: Readable): IFile => ({
+            mimetype: 'image/png',
+            size: pngBuffer.length,
+            stream: stream.on('error', () => {}),
+          });
+
+          it('should throw the error of a stream that failed before the validation', async () => {
+            const source = new Readable({ read() {} });
+            source.push(pngBuffer);
+            const requestFile = createFile(source);
+            source.destroy(tooLarge);
+
+            await expect(
+              new FileTypeValidator({
+                fileType: 'image/png',
+                ...options,
+              }).isValid(requestFile),
+            ).rejects.toBe(tooLarge);
+          });
+
+          it('should throw the error of a stream that fails during the validation', async () => {
+            const source = new Readable({
+              read() {
+                this.push(pngBuffer);
+                this.destroy(tooLarge);
+              },
+            });
+
+            await expect(
+              new FileTypeValidator({
+                fileType: 'image/png',
+                ...options,
+              }).isValid(createFile(source)),
+            ).rejects.toBe(tooLarge);
+          });
+        },
+      );
     });
 
     it('should return true when the file buffer matches the specified file extension', async () => {
