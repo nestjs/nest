@@ -394,4 +394,83 @@ describe('OnModuleInit', () => {
 
     expect(calls).toEqual(['inner', 'g2', 'g1', 'feature']);
   });
+
+  it('should init a global module before imports of another one that use it', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+    @Global()
+    @Module({ providers: [Config], exports: [Config] })
+    class ConfigModule {}
+
+    @Injectable()
+    class Db implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('db');
+      }
+    }
+    @Module({ providers: [Db], exports: [Db] })
+    class DbModule {}
+
+    @Global()
+    @Module({ imports: [DbModule] })
+    class CoreModule {}
+    @Module({ imports: [ConfigModule, CoreModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'db']);
+  });
+
+  it('should init a global module before a global import of another one that uses it', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+    @Global()
+    @Module({ providers: [Config], exports: [Config] })
+    class ConfigModule {}
+
+    @Injectable()
+    class Db implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('db');
+      }
+    }
+    @Global()
+    @Module({ providers: [Db], exports: [Db] })
+    class DbModule {}
+
+    @Global()
+    @Module({ imports: [DbModule] })
+    class CoreModule {}
+    @Module({ imports: [ConfigModule, CoreModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'db']);
+  });
 });
