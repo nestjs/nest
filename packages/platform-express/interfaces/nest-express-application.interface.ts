@@ -1,5 +1,5 @@
 import type { HttpServer, INestApplication } from '@nestjs/common';
-import type { Express } from 'express';
+import type { Express, Request, Response } from 'express';
 import type { Server as CoreHttpServer } from 'http';
 import type { Server as CoreHttpsServer } from 'https';
 import {
@@ -24,7 +24,7 @@ export interface NestExpressApplication<
    *
    * @returns {HttpServer}
    */
-  getHttpAdapter(): HttpServer<Express.Request, Express.Response, Express>;
+  getHttpAdapter(): HttpServer<Request, Response, Express>;
 
   /**
    * Starts the application.
