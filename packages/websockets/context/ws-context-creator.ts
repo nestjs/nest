@@ -26,7 +26,7 @@ import {
   type PipesContextCreator,
   STATIC_CONTEXT,
 } from '@nestjs/core/internal';
-import { isObservable, type Observable } from 'rxjs';
+import { isObservable, Observable } from 'rxjs';
 import { MESSAGE_METADATA, PARAM_ARGS_METADATA } from '../constants.js';
 import { WsException } from '../errors/ws-exception.js';
 import { WsParamsFactory } from '../factories/ws-params-factory.js';
@@ -397,13 +397,32 @@ export class WsContextCreator {
  * AsyncLocalStorage (the default before Node.js 24) a store that a guard
  * enters with `enterWith()` before its first await would otherwise stay
  * current for the next message of that connection. Stores entered before the
- * message (e.g. by a connection hook) are still seen in it.
+ * message (e.g. by a connection hook) are still seen in it. The result is
+ * subscribed to in the scope as well, since a handler behind interceptors only
+ * runs once the adapter subscribes, and so does a lazy Observable a handler
+ * returns: both still see a store a guard entered.
  */
-function runInMessageScope<T extends (...args: any[]) => any>(fn: T): T {
+function runInMessageScope<T extends (...args: any[]) => Promise<any>>(
+  fn: T,
+): T {
   return ((...args: Parameters<T>) =>
-    new AsyncResource('nest-ws-message').runInAsyncScope(
-      fn,
-      undefined,
-      ...args,
+    new AsyncResource('nest-ws-message').runInAsyncScope(() =>
+      fn(...args).then(bindAsyncScope),
     )) as T;
+}
+
+/**
+ * Subscribes to the source within the async context (with every
+ * AsyncLocalStorage store) that is current when this function is called. The
+ * adapters subscribe to the result later, in the context of the connection. A
+ * result that is not an Observable is handed back untouched.
+ */
+function bindAsyncScope<T>(source: T): T {
+  if (!isObservable(source)) {
+    return source;
+  }
+  const resource = new AsyncResource('nest-ws-message-result');
+  return new Observable(subscriber =>
+    resource.runInAsyncScope(() => source.subscribe(subscriber)),
+  ) as T;
 }
