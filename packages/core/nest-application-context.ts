@@ -538,8 +538,8 @@ export class NestApplicationContext<
       return this._moduleRefsForHooksByDistance;
     }
     const modulesContainer = this.container.getModules();
-    const modules = this.prioritizeGlobalModules(modulesContainer);
-    const modulesSortedByDistance = modules.sort(
+    this.prioritizeGlobalModules(modulesContainer);
+    const modulesSortedByDistance = Array.from(modulesContainer.values()).sort(
       (a, b) => b.hooksPriority - a.hooksPriority || b.distance - a.distance,
     );
 
@@ -549,37 +549,68 @@ export class NestApplicationContext<
     return this._moduleRefsForHooksByDistance;
   }
 
-  private prioritizeGlobalModules(modules: Map<string, Module>): Module[] {
-    const sorted: Module[] = [];
-    const visited = new Set<Module>();
-    const visit = (moduleRef?: Module) => {
-      if (!moduleRef || visited.has(moduleRef)) {
+  /**
+   * Hooks of global modules run before those of other modules, in order of
+   * registration, each one after the modules its providers inject from. The
+   * imports are not followed, as they do not tell which module needs which: a
+   * global module can be used without being imported. Modules that inject from
+   * each other keep their order, as neither can come first for both.
+   */
+  private prioritizeGlobalModules(modules: Map<string, Module>) {
+    const dependencies = new Map<Module, Set<Module>>();
+    const getDependencies = (moduleRef: Module) => {
+      let hosts = dependencies.get(moduleRef);
+      if (!hosts) {
+        hosts = this.getModulesInjectedInto(moduleRef);
+        dependencies.set(moduleRef, hosts);
+      }
+      return hosts;
+    };
+    const dependsOn = (
+      moduleRef: Module,
+      target: Module,
+      seen = new Set<Module>(),
+    ): boolean =>
+      moduleRef === target ||
+      (!seen.has(moduleRef) &&
+        !!seen.add(moduleRef) &&
+        [...getDependencies(moduleRef)].some(item =>
+          dependsOn(item, target, seen),
+        ));
+
+    const sorted = new Set<Module>();
+    const visit = (moduleRef: Module) => {
+      if (sorted.has(moduleRef)) {
         return;
       }
-      visited.add(moduleRef);
-      moduleRef.imports.forEach(child => !child.isGlobal && visit(child));
-      for (const wrapper of [
-        ...moduleRef.providers.values(),
-        ...moduleRef.controllers.values(),
-        ...moduleRef.injectables.values(),
-      ]) {
-        const dependencies = [
-          ...(wrapper.getCtorMetadata() ?? []),
-          ...(wrapper.getPropertiesMetadata() ?? []).map(item => item.wrapper),
-        ];
-        dependencies.forEach(dependency => {
-          if (dependency?.host?.isGlobal) visit(dependency.host);
-        });
-      }
-      sorted.push(moduleRef);
+      getDependencies(moduleRef).forEach(
+        item => !dependsOn(item, moduleRef) && visit(item),
+      );
+      sorted.add(moduleRef);
     };
-    // Every module imports every global one by now, so global modules are only followed when something is injected from them
     modules.forEach(moduleRef => moduleRef.isGlobal && visit(moduleRef));
-    sorted.forEach((moduleRef, index) => {
-      moduleRef.hooksPriority = sorted.length - index;
-    });
 
-    return Array.from(modules.values());
+    let priority = sorted.size;
+    sorted.forEach(moduleRef => (moduleRef.hooksPriority = priority--));
+  }
+
+  private getModulesInjectedInto(moduleRef: Module): Set<Module> {
+    const hosts = new Set<Module>();
+    for (const wrapper of [
+      ...moduleRef.providers.values(),
+      ...moduleRef.controllers.values(),
+      ...moduleRef.injectables.values(),
+    ]) {
+      for (const dependency of [
+        ...(wrapper.getCtorMetadata() ?? []),
+        ...(wrapper.getPropertiesMetadata() ?? []).map(item => item.wrapper),
+      ]) {
+        if (dependency?.host && dependency.host !== moduleRef) {
+          hosts.add(dependency.host);
+        }
+      }
+    }
+    return hosts;
   }
 
   private printInPreviewModeWarning() {

@@ -516,4 +516,137 @@ describe('OnModuleInit', () => {
 
     expect(calls).toEqual(['config', 'prisma']);
   });
+
+  it('should init a module re-exported by a global module before another global module that uses it', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Prisma implements OnModuleInit {
+      onModuleInit() {
+        calls.push('prisma');
+      }
+    }
+    @Module({ providers: [Prisma], exports: [Prisma] })
+    class PrismaModule {}
+
+    @Global()
+    @Module({ imports: [PrismaModule], exports: [PrismaModule] })
+    class CoreModule {}
+
+    @Injectable()
+    class Cache implements OnModuleInit {
+      constructor(private prisma: Prisma) {}
+      onModuleInit() {
+        calls.push('cache');
+      }
+    }
+    @Global()
+    @Module({ providers: [Cache], exports: [Cache] })
+    class CacheModule {}
+
+    @Module({ imports: [CacheModule, CoreModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['prisma', 'cache']);
+  });
+
+  it('should init a global module before an import of it that uses it through another global module', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+
+    @Injectable()
+    class Prisma implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('prisma');
+      }
+    }
+    @Global()
+    @Module({ providers: [Prisma], exports: [Prisma] })
+    class PrismaModule {}
+
+    @Injectable()
+    class Auth implements OnModuleInit {
+      constructor(private prisma: Prisma) {}
+      onModuleInit() {
+        calls.push('auth');
+      }
+    }
+    @Module({ providers: [Auth] })
+    class AuthModule {}
+
+    @Global()
+    @Module({ imports: [AuthModule], providers: [Config], exports: [Config] })
+    class CoreModule {}
+
+    @Module({ imports: [CoreModule, PrismaModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'prisma', 'auth']);
+  });
+
+  it('should keep the order of global modules that inject from each other', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+
+    @Injectable()
+    class Prisma implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('prisma');
+      }
+    }
+    @Global()
+    @Module({ providers: [Prisma], exports: [Prisma] })
+    class PrismaModule {}
+
+    @Injectable()
+    class Audit implements OnModuleInit {
+      constructor(private prisma: Prisma) {}
+      onModuleInit() {
+        calls.push('audit');
+      }
+    }
+    @Global()
+    @Module({ providers: [Config, Audit], exports: [Config] })
+    class CoreModule {}
+
+    @Module({ imports: [CoreModule, PrismaModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'audit', 'prisma']);
+  });
 });
