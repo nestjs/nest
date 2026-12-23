@@ -161,8 +161,8 @@ export class MiddlewareModule<
       ([moduleA], [moduleB]) => {
         const moduleARef = this.container.getModuleByKey(moduleA)!;
         const moduleBRef = this.container.getModuleByKey(moduleB)!;
-        const isModuleAGlobal = moduleARef.distance === Number.MAX_VALUE;
-        const isModuleBGlobal = moduleBRef.distance === Number.MAX_VALUE;
+        const isModuleAGlobal = moduleARef.isGlobal;
+        const isModuleBGlobal = moduleBRef.isGlobal;
         if (isModuleAGlobal && isModuleBGlobal) {
           return 0;
         }

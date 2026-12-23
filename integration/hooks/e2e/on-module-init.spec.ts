@@ -1,4 +1,11 @@
-import { Inject, Injectable, Module, OnModuleInit } from '@nestjs/common';
+import {
+  Global,
+  Inject,
+  Injectable,
+  Module,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 @Injectable()
 class TestInjectable implements OnModuleInit {
@@ -257,5 +264,134 @@ describe('OnModuleInit', () => {
     await app.close();
 
     expect(calls).toEqual(['database', 'users']);
+  });
+
+  it('should order global module hooks after imports and before feature modules', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Inner implements OnModuleInit, OnModuleDestroy {
+      onModuleInit() {
+        calls.push('init:inner');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:inner');
+      }
+    }
+    @Module({ providers: [Inner], exports: [Inner] })
+    class InnerModule {}
+
+    @Injectable()
+    class GlobalService implements OnModuleInit, OnModuleDestroy {
+      constructor(private inner: Inner) {}
+      onModuleInit() {
+        calls.push('init:global');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:global');
+      }
+    }
+    @Global()
+    @Module({
+      imports: [InnerModule],
+      providers: [GlobalService],
+      exports: [GlobalService],
+    })
+    class GlobalModule {}
+
+    @Injectable()
+    class Feature implements OnModuleInit, OnModuleDestroy {
+      constructor(private globalService: GlobalService) {}
+      onModuleInit() {
+        calls.push('init:feature');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:feature');
+      }
+    }
+    @Module({ providers: [Feature] })
+    class FeatureModule {}
+    @Module({ imports: [FeatureModule, GlobalModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual([
+      'init:inner',
+      'init:global',
+      'init:feature',
+      'destroy:feature',
+      'destroy:global',
+      'destroy:inner',
+    ]);
+  });
+
+  it('should order nested and shared global module hooks by dependencies', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Inner implements OnModuleInit {
+      onModuleInit() {
+        calls.push('inner');
+      }
+    }
+    @Module({ providers: [Inner], exports: [Inner] })
+    class InnerModule {}
+
+    @Injectable()
+    class G2Service implements OnModuleInit {
+      constructor(private inner: Inner) {}
+      onModuleInit() {
+        calls.push('g2');
+      }
+    }
+    @Global()
+    @Module({
+      imports: [InnerModule],
+      providers: [G2Service],
+      exports: [G2Service],
+    })
+    class G2Module {}
+
+    @Injectable()
+    class G1Service implements OnModuleInit {
+      constructor(private g2: G2Service) {}
+      onModuleInit() {
+        calls.push('g1');
+      }
+    }
+    @Global()
+    @Module({
+      imports: [G2Module, InnerModule],
+      providers: [G1Service],
+      exports: [G1Service],
+    })
+    class G1Module {}
+
+    @Injectable()
+    class Feature implements OnModuleInit {
+      constructor(private g1: G1Service) {}
+      onModuleInit() {
+        calls.push('feature');
+      }
+    }
+    @Module({ providers: [Feature] })
+    class FeatureModule {}
+    @Module({ imports: [FeatureModule, G1Module] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['inner', 'g2', 'g1', 'feature']);
   });
 });

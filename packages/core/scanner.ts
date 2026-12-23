@@ -123,8 +123,8 @@ export class DependenciesScanner {
     this.addScopedEnhancersMetadata();
 
     // Modules distance calculation should be done after all modules are scanned
-    // but before global modules are registered (linked to all modules).
-    // Global modules have their distance set to MAX anyway.
+    // but before global modules are registered (linked to all modules), so
+    // distances reflect the declared import graph only.
     this.calculateModulesDistance();
 
     this.container.bindGlobalScope();
@@ -504,9 +504,6 @@ export class DependenciesScanner {
     // Convert modules to an acyclic connected graph
     const tree = new TopologyTree(rootModule);
     tree.walk((moduleRef, depth) => {
-      if (moduleRef.isGlobal) {
-        return;
-      }
       moduleRef.distance = depth;
     });
   }

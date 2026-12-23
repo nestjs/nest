@@ -538,9 +538,29 @@ export class NestApplicationContext<
       return this._moduleRefsForHooksByDistance;
     }
     const modulesContainer = this.container.getModules();
-    const compareFn = (a: Module, b: Module) => b.distance - a.distance;
+    const globalScope = new Set<Module>();
+    const visitGlobalImports = (moduleRef: Module) => {
+      if (globalScope.has(moduleRef)) {
+        return;
+      }
+      globalScope.add(moduleRef);
+      moduleRef.imports.forEach(visitGlobalImports);
+    };
+    modulesContainer.forEach(moduleRef => {
+      if (moduleRef.isGlobal) {
+        visitGlobalImports(moduleRef);
+      }
+    });
+    // Global hooks run after their imports, but before modules outside the global scope.
     const modulesSortedByDistance = Array.from(modulesContainer.values()).sort(
-      compareFn,
+      (a, b) => {
+        const aIsGlobalScope = globalScope.has(a);
+        const bIsGlobalScope = globalScope.has(b);
+        if (aIsGlobalScope !== bIsGlobalScope) {
+          return aIsGlobalScope ? -1 : 1;
+        }
+        return b.distance - a.distance;
+      },
     );
 
     this._moduleRefsForHooksByDistance = this.appOptions?.preview
