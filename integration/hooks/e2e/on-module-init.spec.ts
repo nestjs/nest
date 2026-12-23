@@ -1,4 +1,11 @@
-import { Inject, Injectable, Module, OnModuleInit } from '@nestjs/common';
+import {
+  Global,
+  Inject,
+  Injectable,
+  Module,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 @Injectable()
 class TestInjectable implements OnModuleInit {
@@ -257,5 +264,389 @@ describe('OnModuleInit', () => {
     await app.close();
 
     expect(calls).toEqual(['database', 'users']);
+  });
+
+  it('should order global module hooks after imports and before feature modules', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Inner implements OnModuleInit, OnModuleDestroy {
+      onModuleInit() {
+        calls.push('init:inner');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:inner');
+      }
+    }
+    @Module({ providers: [Inner], exports: [Inner] })
+    class InnerModule {}
+
+    @Injectable()
+    class GlobalService implements OnModuleInit, OnModuleDestroy {
+      constructor(private inner: Inner) {}
+      onModuleInit() {
+        calls.push('init:global');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:global');
+      }
+    }
+    @Global()
+    @Module({
+      imports: [InnerModule],
+      providers: [GlobalService],
+      exports: [GlobalService],
+    })
+    class GlobalModule {}
+
+    @Injectable()
+    class Feature implements OnModuleInit, OnModuleDestroy {
+      constructor(private globalService: GlobalService) {}
+      onModuleInit() {
+        calls.push('init:feature');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:feature');
+      }
+    }
+    @Module({ providers: [Feature] })
+    class FeatureModule {}
+    @Module({ imports: [FeatureModule, GlobalModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual([
+      'init:inner',
+      'init:global',
+      'init:feature',
+      'destroy:feature',
+      'destroy:global',
+      'destroy:inner',
+    ]);
+  });
+
+  it('should order nested and shared global module hooks by dependencies', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Inner implements OnModuleInit {
+      onModuleInit() {
+        calls.push('inner');
+      }
+    }
+    @Module({ providers: [Inner], exports: [Inner] })
+    class InnerModule {}
+
+    @Injectable()
+    class G2Service implements OnModuleInit {
+      constructor(private inner: Inner) {}
+      onModuleInit() {
+        calls.push('g2');
+      }
+    }
+    @Global()
+    @Module({
+      imports: [InnerModule],
+      providers: [G2Service],
+      exports: [G2Service],
+    })
+    class G2Module {}
+
+    @Injectable()
+    class G1Service implements OnModuleInit {
+      constructor(private g2: G2Service) {}
+      onModuleInit() {
+        calls.push('g1');
+      }
+    }
+    @Global()
+    @Module({
+      imports: [G2Module, InnerModule],
+      providers: [G1Service],
+      exports: [G1Service],
+    })
+    class G1Module {}
+
+    @Injectable()
+    class Feature implements OnModuleInit {
+      constructor(private g1: G1Service) {}
+      onModuleInit() {
+        calls.push('feature');
+      }
+    }
+    @Module({ providers: [Feature] })
+    class FeatureModule {}
+    @Module({ imports: [FeatureModule, G1Module] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['inner', 'g2', 'g1', 'feature']);
+  });
+
+  it('should init a global module before imports of another one that use it', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+    @Global()
+    @Module({ providers: [Config], exports: [Config] })
+    class ConfigModule {}
+
+    @Injectable()
+    class Db implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('db');
+      }
+    }
+    @Module({ providers: [Db], exports: [Db] })
+    class DbModule {}
+
+    @Global()
+    @Module({ imports: [DbModule] })
+    class CoreModule {}
+    @Module({ imports: [ConfigModule, CoreModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'db']);
+  });
+
+  it('should init a global module before a global import of another one that uses it', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+    @Global()
+    @Module({ providers: [Config], exports: [Config] })
+    class ConfigModule {}
+
+    @Injectable()
+    class Db implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('db');
+      }
+    }
+    @Global()
+    @Module({ providers: [Db], exports: [Db] })
+    class DbModule {}
+
+    @Global()
+    @Module({ imports: [DbModule] })
+    class CoreModule {}
+    @Module({ imports: [ConfigModule, CoreModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'db']);
+  });
+
+  it('should init a global module with a plain import before another global module that uses it', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Http {}
+    @Module({ providers: [Http], exports: [Http] })
+    class HttpModule {}
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      constructor(private http: Http) {}
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+    @Global()
+    @Module({ imports: [HttpModule], providers: [Config], exports: [Config] })
+    class ConfigModule {}
+
+    @Injectable()
+    class Prisma implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('prisma');
+      }
+    }
+    @Global()
+    @Module({ providers: [Prisma], exports: [Prisma] })
+    class PrismaModule {}
+
+    @Module({ imports: [ConfigModule, PrismaModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'prisma']);
+  });
+
+  it('should init a module re-exported by a global module before another global module that uses it', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Prisma implements OnModuleInit {
+      onModuleInit() {
+        calls.push('prisma');
+      }
+    }
+    @Module({ providers: [Prisma], exports: [Prisma] })
+    class PrismaModule {}
+
+    @Global()
+    @Module({ imports: [PrismaModule], exports: [PrismaModule] })
+    class CoreModule {}
+
+    @Injectable()
+    class Cache implements OnModuleInit {
+      constructor(private prisma: Prisma) {}
+      onModuleInit() {
+        calls.push('cache');
+      }
+    }
+    @Global()
+    @Module({ providers: [Cache], exports: [Cache] })
+    class CacheModule {}
+
+    @Module({ imports: [CacheModule, CoreModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['prisma', 'cache']);
+  });
+
+  it('should init a global module before an import of it that uses it through another global module', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+
+    @Injectable()
+    class Prisma implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('prisma');
+      }
+    }
+    @Global()
+    @Module({ providers: [Prisma], exports: [Prisma] })
+    class PrismaModule {}
+
+    @Injectable()
+    class Auth implements OnModuleInit {
+      constructor(private prisma: Prisma) {}
+      onModuleInit() {
+        calls.push('auth');
+      }
+    }
+    @Module({ providers: [Auth] })
+    class AuthModule {}
+
+    @Global()
+    @Module({ imports: [AuthModule], providers: [Config], exports: [Config] })
+    class CoreModule {}
+
+    @Module({ imports: [CoreModule, PrismaModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'prisma', 'auth']);
+  });
+
+  it('should keep the order of global modules that inject from each other', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+
+    @Injectable()
+    class Prisma implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('prisma');
+      }
+    }
+    @Global()
+    @Module({ providers: [Prisma], exports: [Prisma] })
+    class PrismaModule {}
+
+    @Injectable()
+    class Audit implements OnModuleInit {
+      constructor(private prisma: Prisma) {}
+      onModuleInit() {
+        calls.push('audit');
+      }
+    }
+    @Global()
+    @Module({ providers: [Config, Audit], exports: [Config] })
+    class CoreModule {}
+
+    @Module({ imports: [CoreModule, PrismaModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'audit', 'prisma']);
   });
 });
