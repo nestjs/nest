@@ -551,7 +551,7 @@ export class NestApplicationContext<
 
   /**
    * Hooks of global modules run before those of other modules, in order of
-   * registration, each one after the modules its providers inject from. The
+   * registration, each one after the modules it injects from. The
    * imports are not followed, as they do not tell which module needs which: a
    * global module can be used without being imported. Modules that inject from
    * each other keep their order, as neither can come first for both.
@@ -600,6 +600,7 @@ export class NestApplicationContext<
       ...moduleRef.providers.values(),
       ...moduleRef.controllers.values(),
       ...moduleRef.injectables.values(),
+      ...moduleRef.middlewares.values(),
     ]) {
       for (const dependency of [
         ...(wrapper.getCtorMetadata() ?? []),
