@@ -236,9 +236,11 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       // Binary payloads (Buffer, Uint8Array, ...) are objects, so `response.json()`
       // would run them through `JSON.stringify` and serve a Buffer as
       // `{"type":"Buffer","data":[...]}` with an `application/json` content type.
-      // `response.send()` is what bare express uses for every `ArrayBuffer` view,
-      // and it is what the fastify adapter already ends up doing.
-      return response.send(body);
+      // Express copies other views element by element, which empties a `DataView`
+      // and truncates a `Uint16Array`, so it gets a Buffer over the same bytes.
+      return response.send(
+        Buffer.from(body.buffer, body.byteOffset, body.byteLength),
+      );
     }
     return isObject(body) ? response.json(body) : response.send(String(body));
   }

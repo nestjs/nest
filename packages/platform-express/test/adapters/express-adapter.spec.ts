@@ -510,15 +510,16 @@ describe('ExpressAdapter', () => {
     });
 
     it.each([
-      ['a Buffer', Buffer.from('hello')],
-      ['a Uint8Array', new Uint8Array([104, 101, 108, 108, 111])],
-      ['a DataView', new DataView(new Uint8Array([104, 101]).buffer)],
-    ])('should send %s as-is instead of serializing it to JSON', (_, body) => {
+      ['a Buffer', Buffer.from([104, 255])],
+      ['a Uint8Array', new Uint8Array([0, 104, 255, 0]).subarray(1, 3)],
+      ['a Uint16Array', new Uint16Array(new Uint8Array([104, 255]).buffer)],
+      ['a DataView', new DataView(new Uint8Array([104, 255]).buffer)],
+    ])('should send the bytes of %s instead of its JSON', (_, body) => {
       const response = createResponse();
 
       expressAdapter.reply(response, body);
 
-      expect(response.send).toHaveBeenCalledWith(body);
+      expect(response.send).toHaveBeenCalledWith(Buffer.from([104, 255]));
       expect(response.json).not.toHaveBeenCalled();
     });
 
