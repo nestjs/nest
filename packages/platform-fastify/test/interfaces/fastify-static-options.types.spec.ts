@@ -9,4 +9,16 @@ describe('FastifyStaticOptions', () => {
       PluginOptions['setHeaders']
     >();
   });
+
+  it('should type the options @fastify/static reads like the plugin', () => {
+    type Options =
+      'contentType' | 'globIgnore' | 'logLevel' | 'onFile' | 'suppressWarning';
+    expectTypeOf<Pick<StaticOptions, Options>>().toEqualTypeOf<
+      Pick<PluginOptions, Options>
+    >();
+  });
+
+  it('should accept a directory list without "names", as @fastify/static does', () => {
+    expectTypeOf<PluginOptions['list']>().toExtend<StaticOptions['list']>();
+  });
 });
