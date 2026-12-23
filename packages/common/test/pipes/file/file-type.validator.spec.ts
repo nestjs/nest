@@ -1,3 +1,4 @@
+import { Readable } from 'stream';
 import { IFile } from '../../../../common/pipes/file/interfaces/index.js';
 import { FileTypeValidator } from '../../../pipes/index.js';
 
@@ -94,6 +95,50 @@ describe('FileTypeValidator', () => {
 
       it('should be able to validate a PNG file', () => {
         return testFileByMimeType('image/png', pngBuffer);
+      });
+
+      it('should validate a readable stream without consuming its contents', async () => {
+        const fileTypeValidator = new FileTypeValidator({
+          fileType: 'image/png',
+        });
+        const requestFile: IFile = {
+          mimetype: 'image/png',
+          size: pngBuffer.length,
+          stream: Readable.from([pngBuffer]),
+        };
+
+        expect(await fileTypeValidator.isValid(requestFile)).toBe(true);
+
+        const chunks: Buffer[] = [];
+        for await (const chunk of requestFile.stream!) {
+          chunks.push(chunk);
+        }
+        expect(Buffer.concat(chunks)).toEqual(pngBuffer);
+      });
+
+      it('should leave an error of an unread stream to whoever reads it', async () => {
+        const fileTypeValidator = new FileTypeValidator({
+          fileType: 'image/png',
+        });
+        const source = new Readable({ read() {} });
+        source.push(Buffer.concat([pngBuffer, Buffer.alloc(4100)]));
+        const requestFile: IFile = {
+          mimetype: 'image/png',
+          size: pngBuffer.length,
+          stream: source,
+        };
+
+        expect(await fileTypeValidator.isValid(requestFile)).toBe(true);
+
+        const err = new Error('discarded');
+        source.destroy(err);
+
+        await expect(
+          (async () => {
+            for await (const _ of requestFile.stream!) {
+            }
+          })(),
+        ).rejects.toThrow(err);
       });
     });
 

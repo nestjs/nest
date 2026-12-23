@@ -23,7 +23,7 @@ import { createMultipartStreamInterceptor } from '../multipart/multipart-interce
  *   answers the request.
  * - A file in any other field fails the request with a 400.
  * - The file size is unknown up front, so `MaxFileSizeValidator` does not
- *   apply, and neither does `FileTypeValidator`'s magic-number check.
+ *   apply. `FileTypeValidator`'s magic-number check does apply to streams.
  * - Once `limits.fileSize` is exceeded, the stream errors with a
  *   `PayloadTooLargeException`.
  *
