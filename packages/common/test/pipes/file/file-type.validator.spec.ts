@@ -131,7 +131,11 @@ describe('FileTypeValidator', () => {
         expect(await fileTypeValidator.isValid(requestFile)).toBe(true);
 
         const err = new Error('discarded');
+        const closed = new Promise(resolve =>
+          requestFile.stream!.once('close', resolve),
+        );
         source.destroy(err);
+        await closed;
 
         await expect(
           (async () => {
