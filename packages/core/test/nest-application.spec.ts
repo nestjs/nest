@@ -284,6 +284,65 @@ describe('NestApplication', () => {
       expect(socketModule.rejectClients).toHaveBeenCalledOnce();
       expect(socketModule.acceptClients).not.toHaveBeenCalled();
     });
+
+    it('should initialize only once when init() is called concurrently', async () => {
+      const instance = createInstance();
+      const httpAdapter = (instance as any).httpAdapter;
+      httpAdapter.init = vi.fn(
+        () => new Promise<void>(resolve => setImmediate(resolve)),
+      );
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockResolvedValue(undefined);
+      const bootstrapHookSpy = vi
+        .spyOn(instance as any, 'callBootstrapHook')
+        .mockResolvedValue(undefined);
+
+      await Promise.all([instance.init(), instance.init()]);
+
+      expect(httpAdapter.init).toHaveBeenCalledOnce();
+      expect(initHookSpy).toHaveBeenCalledOnce();
+      expect(bootstrapHookSpy).toHaveBeenCalledOnce();
+    });
+
+    it('should reject every concurrent init() call when initialization fails', async () => {
+      const instance = createInstance();
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockRejectedValue(new Error('init failed'));
+
+      const results = await Promise.allSettled([
+        instance.init(),
+        instance.init(),
+      ]);
+
+      expect(results.map(({ status }) => status)).toEqual([
+        'rejected',
+        'rejected',
+      ]);
+      expect(initHookSpy).toHaveBeenCalledOnce();
+    });
+
+    it('should not deadlock when an init hook awaits close()', async () => {
+      const instance = createInstance();
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(() =>
+        instance.close(),
+      );
+
+      await expect(instance.init()).resolves.toBe(instance);
+    });
+
+    it('should allow retrying init() after a failed initialization', async () => {
+      const instance = createInstance();
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockRejectedValueOnce(new Error('transient init error'))
+        .mockResolvedValueOnce(undefined);
+
+      await expect(instance.init()).rejects.toThrow('transient init error');
+      await expect(instance.init()).resolves.toBe(instance);
+      expect(initHookSpy).toHaveBeenCalledTimes(2);
+    });
   });
   describe('close', () => {
     it('should close the connected microservices while the HTTP server waits for its requests', async () => {

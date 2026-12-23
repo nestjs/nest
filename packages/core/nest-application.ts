@@ -76,6 +76,7 @@ export class NestApplication
   private isWsModuleRegistered = false;
   private readonly enabledSecurityFeatures = new Set<string>();
   private securityHook?: HttpSecurityHook;
+  private initPromise?: Promise<void>;
 
   constructor(
     container: NestContainer,
@@ -225,6 +226,14 @@ export class NestApplication
       return this;
     }
 
+    this.initPromise ??= this.initialize().finally(() => {
+      this.initPromise = undefined;
+    });
+    await this.initPromise;
+    return this;
+  }
+
+  private async initialize(): Promise<void> {
     try {
       // Lazy-load optional modules (ESM-compatible)
       await Promise.all([
@@ -254,7 +263,6 @@ export class NestApplication
       // one that fails to initialize would never print them.
       this.flushLogsIfAutoFlushEnabled();
     }
-    return this;
   }
 
   public registerParserMiddleware() {
