@@ -987,6 +987,17 @@ export class FastifyAdapter<
     if (!isNil(statusCode)) {
       fastifyReply.status(statusCode);
     }
+    // Fastify sends Buffers and the other views as they are, but a bare
+    // ArrayBuffer is not a view: JSON.stringify would send `{}` and lose its
+    // bytes. Send it as bytes, as the node adapter does.
+    if (types.isAnyArrayBuffer(body)) {
+      body = new Uint8Array(body);
+      // Fastify sends a view as binary only when its buffer is an ArrayBuffer,
+      // so a SharedArrayBuffer has to be copied into one.
+      if (!(body.buffer instanceof ArrayBuffer)) {
+        body = Buffer.from(body);
+      }
+    }
     // Over HTTP/1, Node sends a "Trailer" header only with a chunked body, and
     // throws when it commits the headers of any other response (e.g. an error
     // reply on a route that declares trailers, or a HEAD response). Of the
