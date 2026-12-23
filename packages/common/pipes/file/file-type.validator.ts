@@ -1,3 +1,4 @@
+import { Readable } from 'stream';
 import { Logger } from '../../services/logger.service.js';
 import { FileValidatorContext } from './file-validator-context.interface.js';
 import { FileValidator } from './file-validator.interface.js';
@@ -99,14 +100,15 @@ export class FileTypeValidator extends FileValidator<
     }
 
     /**
-     * If the file buffer is not available, and fallbackToMimetype is not enabled,
-     * we cannot perform magic number validation,
+     * If neither buffered nor streamed file content is available, and
+     * fallbackToMimetype is not enabled, we cannot perform magic number validation,
      * so we return a specific error message indicating
-     * that validation could not be performed due to missing buffer.
+     * that validation could not be performed due to missing content.
      */
     if (
       file?.mimetype &&
       !file.buffer &&
+      !file.stream &&
       !this.validationOptions?.fallbackToMimetype &&
       !this.validationOptions?.skipMagicNumbersValidation
     ) {
@@ -161,7 +163,7 @@ export class FileTypeValidator extends FileValidator<
 
     if (!isFileValid) return false;
 
-    if (!file.buffer) {
+    if (!file.buffer && !file.stream) {
       if (this.validationOptions.fallbackToMimetype) {
         return this.matchesFileType(file.mimetype);
       }
@@ -169,8 +171,17 @@ export class FileTypeValidator extends FileValidator<
     }
 
     try {
-      const { fileTypeFromBuffer } = await import('file-type');
-      const fileType = await fileTypeFromBuffer(file.buffer);
+      const { fileTypeFromBuffer, fileTypeStream } = await import('file-type');
+      let fileType: Awaited<ReturnType<typeof fileTypeFromBuffer>>;
+      if (file.buffer) {
+        fileType = await fileTypeFromBuffer(file.buffer);
+      } else {
+        const stream = await fileTypeStream(Readable.toWeb(file.stream!));
+        file.stream = Readable.fromWeb(
+          stream as unknown as Parameters<typeof Readable.fromWeb>[0],
+        );
+        fileType = stream.fileType;
+      }
       this.detectedMimeTypes.set(file, fileType?.mime ?? null);
 
       if (fileType) {
