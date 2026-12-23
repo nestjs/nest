@@ -2,6 +2,7 @@ import { Logger, RequestMethod } from '@nestjs/common';
 import { loadPackage } from '@nestjs/common/utils/load-package.util.js';
 import * as microservicesPackage from '@nestjs/microservices';
 import { MicroserviceOptions } from '@nestjs/microservices';
+import { once } from 'events';
 import { createServer } from 'http';
 import { ApplicationConfig } from '../application-config.js';
 import { MESSAGES } from '../constants.js';
@@ -409,6 +410,119 @@ describe('NestApplication', () => {
         expect(timeouts).toEqual([keepAliveTimeout, expected]);
       },
     );
+
+    const createHybridApp = async () => {
+      const server = createServer();
+      const httpAdapter = new NoopHttpAdapter(server);
+      httpAdapter.setHttpServer(server);
+      httpAdapter.close = () => new Promise(resolve => server.close(resolve));
+      const closeHttp = vi.spyOn(httpAdapter, 'close');
+
+      const config = new ApplicationConfig();
+      const container = new NestContainer(config);
+      container.setHttpAdapter(httpAdapter);
+      const app = new NestApplication(
+        container,
+        httpAdapter,
+        config,
+        new GraphInspector(container),
+        {},
+      );
+      const microservice = app.connectMicroservice<MicroserviceOptions>({});
+      const closeMicroservice = vi
+        .spyOn(microservice, 'close')
+        .mockResolvedValue(undefined);
+      const host = container.getHttpAdapterHostRef();
+      await app.listen(0, '127.0.0.1');
+      return { app, server, host, closeHttp, closeMicroservice };
+    };
+
+    it('should reset the listening state before a pending microservice close rejects', async () => {
+      const { app, server, host, closeMicroservice } = await createHybridApp();
+      const error = new Error('microservice close failed');
+      let fail!: (error: Error) => void;
+      closeMicroservice.mockReturnValueOnce(
+        new Promise<void>((_, reject) => (fail = reject)),
+      );
+      const closed = once(server, 'close');
+      const closing = app.close();
+      try {
+        await closed;
+        await new Promise(resolve => setImmediate(resolve));
+        expect(host.listening).toBe(false);
+        await expect(app.getUrl()).rejects.toBe(MESSAGES.CALL_LISTEN_FIRST);
+      } finally {
+        fail(error);
+        await expect(closing).rejects.toBe(error);
+      }
+    });
+
+    it.each([false, true])(
+      'should update only the listener being closed after a microservice fails (listen again: %s)',
+      async listenAgain => {
+        const { app, server, host, closeHttp, closeMicroservice } =
+          await createHybridApp();
+        const error = new Error('microservice close failed');
+        closeMicroservice.mockRejectedValueOnce(error);
+        let finish!: () => void;
+        const pending = new Promise<void>(resolve => (finish = resolve));
+        closeHttp.mockReturnValueOnce(pending);
+        try {
+          await expect(app.close()).rejects.toBe(error);
+          expect(host.listening).toBe(true);
+          await new Promise(resolve => server.close(resolve));
+          let url: string | undefined;
+          if (listenAgain) {
+            await app.listen(0, '127.0.0.1');
+            url = await app.getUrl();
+          }
+          finish();
+          await new Promise(resolve => setImmediate(resolve));
+          expect(host.listening).toBe(listenAgain);
+          if (listenAgain) {
+            await expect(app.getUrl()).resolves.toBe(url);
+          } else {
+            await expect(app.getUrl()).rejects.toBe(MESSAGES.CALL_LISTEN_FIRST);
+          }
+        } finally {
+          finish();
+          await app.close();
+        }
+        expect(closeMicroservice).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('should preserve the first error when both shutdowns fail', async () => {
+      const { app, closeHttp, closeMicroservice } = await createHybridApp();
+      const error = new Error('HTTP close failed');
+      closeMicroservice.mockRejectedValueOnce(
+        new Error('microservice close failed'),
+      );
+      closeHttp.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        throw error;
+      });
+      try {
+        await expect(app.close()).rejects.toBe(error);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('should keep the listening state when the HTTP adapter fails to close', async () => {
+      const { app, closeHttp, host } = await createHybridApp();
+      const error = new Error('HTTP close failed');
+      closeHttp.mockRejectedValueOnce(error);
+      const url = await app.getUrl();
+      try {
+        await expect(app.close()).rejects.toBe(error);
+        expect(host.listening).toBe(true);
+        await expect(app.getUrl()).resolves.toBe(url);
+      } finally {
+        await app.close();
+      }
+      expect(host.listening).toBe(false);
+    });
 
     it('should reset the listening state', async () => {
       const server = createServer();

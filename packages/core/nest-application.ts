@@ -73,6 +73,7 @@ export class NestApplication
   private readonly microservices: any[] = [];
   private httpServer: any;
   private isListening = false;
+  private listenCount = 0;
   private isWsModuleRegistered = false;
   private readonly enabledSecurityFeatures = new Set<string>();
   private securityHook?: HttpSecurityHook;
@@ -124,9 +125,21 @@ export class NestApplication
         await microservice.close();
       }),
     );
-    await Promise.all([this.httpAdapter?.close(), microservicesClosed]);
-    this.isListening = false;
-    this.container.getHttpAdapterHostRef().listening = false;
+    const listenCount = this.listenCount;
+    const httpServerClosed = Promise.resolve(this.httpAdapter?.close());
+    const resetListeningState = httpServerClosed.then(() => {
+      // A microservice failure may have let the caller listen again.
+      if (this.listenCount === listenCount) {
+        this.isListening = false;
+        this.container.getHttpAdapterHostRef().listening = false;
+      }
+    });
+    // Observe both shutdowns directly to preserve which error reaches close().
+    await Promise.all([
+      httpServerClosed,
+      microservicesClosed,
+      resetListeningState,
+    ]);
   }
 
   /**
@@ -530,6 +543,7 @@ export class NestApplication
           const address = this.httpServer.address();
           if (address) {
             this.httpServer.removeListener('error', errorHandler);
+            this.listenCount++;
             this.isListening = true;
 
             httpAdapterHost.listening = true;
