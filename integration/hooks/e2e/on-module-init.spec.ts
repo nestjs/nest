@@ -473,4 +473,47 @@ describe('OnModuleInit', () => {
 
     expect(calls).toEqual(['config', 'db']);
   });
+
+  it('should init a global module with a plain import before another global module that uses it', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Http {}
+    @Module({ providers: [Http], exports: [Http] })
+    class HttpModule {}
+
+    @Injectable()
+    class Config implements OnModuleInit {
+      constructor(private http: Http) {}
+      onModuleInit() {
+        calls.push('config');
+      }
+    }
+    @Global()
+    @Module({ imports: [HttpModule], providers: [Config], exports: [Config] })
+    class ConfigModule {}
+
+    @Injectable()
+    class Prisma implements OnModuleInit {
+      constructor(private config: Config) {}
+      onModuleInit() {
+        calls.push('prisma');
+      }
+    }
+    @Global()
+    @Module({ providers: [Prisma], exports: [Prisma] })
+    class PrismaModule {}
+
+    @Module({ imports: [ConfigModule, PrismaModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(calls).toEqual(['config', 'prisma']);
+  });
 });

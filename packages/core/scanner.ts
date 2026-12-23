@@ -124,6 +124,7 @@ export class DependenciesScanner {
 
     // Modules distance calculation should be done after all modules are scanned
     // but before global modules are registered (linked to all modules).
+    // Global modules have their distance set to MAX anyway.
     this.calculateModulesDistance();
 
     this.container.bindGlobalScope();
@@ -507,43 +508,6 @@ export class DependenciesScanner {
         return;
       }
       moduleRef.distance = depth;
-    });
-    this.prioritizeGlobalModules();
-  }
-
-  /**
-   * Hooks of global modules run first, in order of registration, each one after modules it imports. Such an import can use other global modules without importing them, so they go before it, unless they import it themselves.
-   */
-  private prioritizeGlobalModules() {
-    const modulesContainer = this.container.getModules();
-    const globalTrees = new Map<Module, Set<Module>>();
-    modulesContainer.forEach(moduleRef => {
-      if (moduleRef.isGlobal) {
-        const tree = new TopologyTree(moduleRef);
-        const modules = new Set<Module>();
-        tree.walk(module => modules.add(module));
-        globalTrees.set(moduleRef, modules);
-      }
-    });
-
-    const sorted: Module[] = [];
-    const visited = new Set<Module>();
-    const visit = (moduleRef: Module) => {
-      if (!moduleRef || visited.has(moduleRef)) {
-        return;
-      }
-      visited.add(moduleRef);
-      if (!moduleRef.isGlobal) {
-        globalTrees.forEach((tree, globalModule) => {
-          if (!tree.has(moduleRef)) visit(globalModule);
-        });
-      }
-      moduleRef.imports.forEach(visit);
-      sorted.push(moduleRef);
-    };
-    globalTrees.forEach((_, globalRef) => visit(globalRef));
-    sorted.forEach((moduleRef, index) => {
-      moduleRef.hooksPriority = sorted.length - index;
     });
   }
 

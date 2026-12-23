@@ -538,7 +538,8 @@ export class NestApplicationContext<
       return this._moduleRefsForHooksByDistance;
     }
     const modulesContainer = this.container.getModules();
-    const modulesSortedByDistance = Array.from(modulesContainer.values()).sort(
+    const modules = this.prioritizeGlobalModules(modulesContainer);
+    const modulesSortedByDistance = modules.sort(
       (a, b) => b.hooksPriority - a.hooksPriority || b.distance - a.distance,
     );
 
@@ -546,6 +547,39 @@ export class NestApplicationContext<
       ? modulesSortedByDistance.filter(moduleRef => moduleRef.initOnPreview)
       : modulesSortedByDistance;
     return this._moduleRefsForHooksByDistance;
+  }
+
+  private prioritizeGlobalModules(modules: Map<string, Module>): Module[] {
+    const sorted: Module[] = [];
+    const visited = new Set<Module>();
+    const visit = (moduleRef?: Module) => {
+      if (!moduleRef || visited.has(moduleRef)) {
+        return;
+      }
+      visited.add(moduleRef);
+      moduleRef.imports.forEach(child => !child.isGlobal && visit(child));
+      for (const wrapper of [
+        ...moduleRef.providers.values(),
+        ...moduleRef.controllers.values(),
+        ...moduleRef.injectables.values(),
+      ]) {
+        const dependencies = [
+          ...(wrapper.getCtorMetadata() ?? []),
+          ...(wrapper.getPropertiesMetadata() ?? []).map(item => item.wrapper),
+        ];
+        dependencies.forEach(dependency => {
+          if (dependency?.host?.isGlobal) visit(dependency.host);
+        });
+      }
+      sorted.push(moduleRef);
+    };
+    // Every module imports every global one by now, so global modules are only followed when something is injected from them
+    modules.forEach(moduleRef => moduleRef.isGlobal && visit(moduleRef));
+    sorted.forEach((moduleRef, index) => {
+      moduleRef.hooksPriority = sorted.length - index;
+    });
+
+    return Array.from(modules.values());
   }
 
   private printInPreviewModeWarning() {
