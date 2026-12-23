@@ -44,6 +44,16 @@ import {
 } from './streaming-body.js';
 import { isFunction, isNil, isObject, isString } from '@nestjs/common/internal';
 
+/** The headers that describe the body of a response, in lower case. */
+const CONTENT_HEADERS = new Set([
+  'content-type',
+  'content-length',
+  'content-disposition',
+  'content-encoding',
+  'content-language',
+  'content-range',
+]);
+
 /**
  * Characters of events that may wait for an SSE client that is not
  * reading them before its connection is dropped, unless the route sets its
@@ -462,20 +472,30 @@ export class RouterResponseController {
   }
 
   /**
-   * Removes the type and length a route declared for its body from a response
-   * whose headers have not been sent, ahead of the exception filters.
+   * Removes the headers a route declared for its body, and the length of that
+   * body, from a response whose headers have not been sent, ahead of the
+   * exception filters.
    */
-  public removeContentHeaders<TResponse = unknown>(response: TResponse) {
+  public removeContentHeaders<TResponse = unknown>(
+    response: TResponse,
+    headers: CustomHeader[],
+  ) {
+    const contentHeaders = headers.filter(({ name }) =>
+      CONTENT_HEADERS.has(name.toLowerCase()),
+    );
     const res = response as {
       removeHeader?: (name: string) => unknown;
     };
     if (
+      contentHeaders.length === 0 ||
       !isFunction(res?.removeHeader) ||
       this.applicationRef.isHeadersSent(response)
     ) {
       return;
     }
-    res.removeHeader('content-type');
+    for (const { name } of contentHeaders) {
+      res.removeHeader(name);
+    }
     res.removeHeader('content-length');
   }
 

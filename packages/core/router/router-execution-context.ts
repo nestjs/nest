@@ -175,7 +175,6 @@ export class RouterExecutionContext {
       httpStatusCode,
       responseHeaders,
       hasCustomHeaders,
-      hasCustomContentType,
     } = this.getMetadata(
       instance,
       callback,
@@ -320,12 +319,13 @@ export class RouterExecutionContext {
           handlerStreams,
         );
       } catch (err) {
-        // The type of the route's body does not describe the error the
+        // The headers of the route's body do not describe the error the
         // exception filters send instead (e.g. an object under "text/csv",
-        // which Fastify refuses to serialize), as Fastify's own error handler
+        // which Fastify refuses to serialize, or an "attachment", which Chrome
+        // does not show for an error status), as Fastify's own error handler
         // knows: it removes the type as well
-        hasCustomContentType &&
-          this.responseController.removeContentHeaders(res);
+        hasCustomHeaders &&
+          this.responseController.removeContentHeaders(res, responseHeaders);
         throw err;
       }
     };
@@ -396,9 +396,6 @@ export class RouterExecutionContext {
 
     const responseHeaders = this.reflectResponseHeaders(callback);
     const hasCustomHeaders = !isEmptyArray(responseHeaders);
-    const hasCustomContentType = responseHeaders.some(
-      ({ name }) => name.toLowerCase() === 'content-type',
-    );
     const handlerMetadata: HandlerMetadata = {
       argsLength,
       fnHandleResponse,
@@ -407,7 +404,6 @@ export class RouterExecutionContext {
       getParamsMetadata,
       httpStatusCode,
       hasCustomHeaders,
-      hasCustomContentType,
       responseHeaders,
     };
     this.handlerMetadataStorage.set(instance, methodName, handlerMetadata);
