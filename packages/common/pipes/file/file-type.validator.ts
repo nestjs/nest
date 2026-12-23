@@ -180,6 +180,9 @@ export class FileTypeValidator extends FileValidator<
         file.stream = Readable.fromWeb(
           stream as unknown as Parameters<typeof Readable.fromWeb>[0],
         );
+        // An unread upload is destroyed with an error, which would crash the
+        // process without a listener. Whoever reads the stream still gets it.
+        file.stream.on('error', () => {});
         fileType = stream.fileType;
       }
       this.detectedMimeTypes.set(file, fileType?.mime ?? null);

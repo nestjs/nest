@@ -115,6 +115,31 @@ describe('FileTypeValidator', () => {
         }
         expect(Buffer.concat(chunks)).toEqual(pngBuffer);
       });
+
+      it('should leave an error of an unread stream to whoever reads it', async () => {
+        const fileTypeValidator = new FileTypeValidator({
+          fileType: 'image/png',
+        });
+        const source = new Readable({ read() {} });
+        source.push(Buffer.concat([pngBuffer, Buffer.alloc(4100)]));
+        const requestFile: IFile = {
+          mimetype: 'image/png',
+          size: pngBuffer.length,
+          stream: source,
+        };
+
+        expect(await fileTypeValidator.isValid(requestFile)).toBe(true);
+
+        const err = new Error('discarded');
+        source.destroy(err);
+
+        await expect(
+          (async () => {
+            for await (const _ of requestFile.stream!) {
+            }
+          })(),
+        ).rejects.toThrow(err);
+      });
     });
 
     it('should return true when the file buffer matches the specified file extension', async () => {
