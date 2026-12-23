@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@apollo/server": "5.5.5",
+    "@as-integrations/express5": "1.1.2",
     "@nestjs/apollo": "14.2.2",
     "@nestjs/common": "12.6.2",
     "@nestjs/core": "12.6.2",
