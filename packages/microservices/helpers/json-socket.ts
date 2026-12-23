@@ -306,12 +306,11 @@ export class JsonSocket extends TcpSocket {
           break;
         }
         const rawContentLength = this.buffer.substring(0, i);
-        const contentLength = parseInt(rawContentLength, 10);
-
-        if (isNaN(contentLength) || contentLength < 0) {
+        if (!this.isContentLengthValid(rawContentLength)) {
           this.buffer = '';
           throw new CorruptedPacketLengthException(rawContentLength);
         }
+        const contentLength = parseInt(rawContentLength, 10);
         // A packet declaring more than the buffer may hold can never be
         // accepted, so there is no point in buffering any of it. Whatever
         // the peer sends next is the rest of that packet, so stop reading.
@@ -368,8 +367,19 @@ export class JsonSocket extends TcpSocket {
     if (i === -1) {
       return false;
     }
-    const contentLength = parseInt(header.substring(0, i), 10);
-    return contentLength >= 0 && contentLength <= this.maxBufferSize;
+    const rawContentLength = header.substring(0, i);
+    return (
+      this.isContentLengthValid(rawContentLength) &&
+      parseInt(rawContentLength, 10) <= this.maxBufferSize
+    );
+  }
+
+  /**
+   * A content length is written as decimal digits only. "parseInt" would
+   * also read a header such as "4oops" as 4, so it is checked first.
+   */
+  private isContentLengthValid(rawContentLength: string): boolean {
+    return /^\d+$/.test(rawContentLength);
   }
 
   /**

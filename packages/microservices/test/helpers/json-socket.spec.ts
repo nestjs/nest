@@ -184,6 +184,25 @@ describe('JsonSocket', () => {
       }).toThrow(CorruptedPacketLengthException);
     });
 
+    it.each(['4oops', '4.0', ' 4', '+4', '4e0'])(
+      'rejects a partially numeric length prefix: %s',
+      header => {
+        expect(() => {
+          (jsonSocket as any).handleData(`${header}#true`);
+        }).toThrow(CorruptedPacketLengthException);
+        expect(received).toHaveLength(0);
+      },
+    );
+
+    it('does not treat a corrupted header as a packet within the limit', () => {
+      const tiny = new JsonSocket(socketStub, { maxBufferSize: 9 });
+
+      expect(() => {
+        (tiny as any).handleData('4oops#true');
+      }).toThrow(MaxPacketLengthExceededException);
+      expect(received).toHaveLength(0);
+    });
+
     it('throws MaxPacketLengthExceededException when buffer exceeds maxBufferSize', () => {
       const tiny = new JsonSocket(socketStub, { maxBufferSize: 5 });
       expect(() => {
