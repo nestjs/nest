@@ -2,7 +2,7 @@ import type { Type } from '@nestjs/common';
 import { MetadataScanner } from '../../metadata-scanner.js';
 import { ReplFunction } from '../repl-function.js';
 import type { ReplFnDefinition } from '../repl.interfaces.js';
-import { clc, isNil, isPlainObject } from '@nestjs/common/internal';
+import { clc, isNil, isObject } from '@nestjs/common/internal';
 
 export class MethodsReplFn extends ReplFunction {
   public fnDefinition: ReplFnDefinition = {
@@ -49,8 +49,16 @@ export class MethodsReplFn extends ReplFunction {
     if (isNil(instance)) {
       return null;
     }
-    // A plain object (e.g., a `useValue` provider) holds its methods as own
-    // properties, while its prototype only has the `Object.prototype` built-ins.
-    return isPlainObject(instance) ? instance : Object.getPrototypeOf(instance);
+    // Scan the instance first so that callable fields and shadowed prototype
+    // methods are handled as they are on the resolved provider. For indexed
+    // collections, avoid enumerating every element to list their methods.
+    if (
+      isObject(instance) &&
+      !Array.isArray(instance) &&
+      !ArrayBuffer.isView(instance)
+    ) {
+      return instance;
+    }
+    return Object.getPrototypeOf(instance);
   }
 }
