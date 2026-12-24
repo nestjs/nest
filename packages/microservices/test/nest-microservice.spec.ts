@@ -512,6 +512,33 @@ describe('NestMicroservice', () => {
       }
     });
 
+    it('should start over when init() is called after a failed one', async () => {
+      const moduleRef = await Test.createTestingModule({
+        imports: [CounterModule],
+      }).compile();
+      const app = moduleRef.createNestMicroservice({
+        transport: Transport.TCP,
+      });
+      const registerModules = vi
+        .spyOn(app as NestMicroservice, 'registerModules')
+        .mockRejectedValueOnce(new Error('not ready'));
+
+      try {
+        const results = await Promise.allSettled([app.init(), app.init()]);
+        expect(results.map(({ status }) => status)).toEqual([
+          'rejected',
+          'rejected',
+        ]);
+
+        await app.init();
+
+        expect(registerModules).toHaveBeenCalledTimes(2);
+        expect(app.get(Counter).initCalls).toBe(1);
+      } finally {
+        await app.close();
+      }
+    });
+
     it('should share initialization with a concurrent listen()', async () => {
       const listen = vi.fn((callback: (err?: Error) => void) => callback());
       const strategy = new (class extends Server {
