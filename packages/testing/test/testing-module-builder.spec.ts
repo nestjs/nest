@@ -6,6 +6,7 @@ import {
   Scope,
   UseGuards,
 } from '@nestjs/common';
+import { LazyModuleLoader } from '@nestjs/core';
 import { UndefinedDependencyException } from '@nestjs/core/errors/exceptions/undefined-dependency.exception.js';
 import {
   UuidFactory,
@@ -103,6 +104,26 @@ describe('TestingModuleBuilder', () => {
       const builder = Test.createTestingModule({});
       const result = builder.overrideProvider('someProvider').useValue({});
       expect(result).toBe(builder);
+    });
+
+    it('should override a provider of a lazy loaded module', async () => {
+      @Injectable()
+      class Mailer {}
+
+      @ModuleDecorator({ providers: [Mailer] })
+      class MailModule {}
+
+      const mailerMock = {};
+      const testingModule = await Test.createTestingModule({})
+        .overrideProvider(Mailer)
+        .useValue(mailerMock)
+        .compile();
+
+      const moduleRef = await testingModule
+        .get(LazyModuleLoader)
+        .load(() => MailModule, { logger: false });
+
+      expect(moduleRef.get(Mailer)).toBe(mailerMock);
     });
   });
 
