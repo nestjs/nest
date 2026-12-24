@@ -926,7 +926,9 @@ export class WsAdapter extends AbstractWsAdapter {
       let pathname: string;
       try {
         const baseUrl = 'ws://' + request.headers.host + '/';
-        pathname = normalizePath(new URL(request.url!, baseUrl).pathname);
+        // Not "normalizePath()", which takes time quadratic in a run of slashes
+        const { pathname: requestPath } = new URL(request.url!, baseUrl);
+        pathname = requestPath.replace(/(?<=.)\/$/, '');
       } catch {
         return this.abortUpgrade(socket, 400);
       }

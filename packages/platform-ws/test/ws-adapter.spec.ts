@@ -921,6 +921,21 @@ describe('WsAdapter', () => {
       },
     );
 
+    it('should refuse a path with a long run of slashes without blocking', () => {
+      const httpServer = createServer();
+      const adapter = new WsAdapter(httpServer);
+      adapter.create(0, { path: '/live' });
+      const socket = { on: vi.fn(), destroy: vi.fn() };
+      const request = {
+        url: `/live${'/'.repeat(100_000)}x`,
+        headers: { host: 'localhost' },
+      };
+      const startedAt = performance.now();
+      httpServer.emit('upgrade', request, socket, Buffer.alloc(0));
+      expect(performance.now() - startedAt).toBeLessThan(1000);
+      expect(socket.destroy).toHaveBeenCalledOnce();
+    });
+
     it('should close the socket of an upgrade request for another path when no other listener can claim it', async () => {
       const httpServer = createServer();
       const adapter = new WsAdapter(httpServer);
