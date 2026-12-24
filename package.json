@@ -83,7 +83,7 @@
   },
   "devDependencies": {
     "@apollo/server": "5.5.5",
-    "@as-integrations/express5": "1.1.2",
+    "@as-integrations/express5": "2.0.0",
     "@commitlint/cli": "21.3.0",
     "@commitlint/config-angular": "21.3.0",
     "@fastify/cors": "11.4.3",
