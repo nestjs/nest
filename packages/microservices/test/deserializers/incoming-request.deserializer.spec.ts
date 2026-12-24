@@ -24,12 +24,19 @@ describe('IncomingRequestDeserializer', () => {
         },
       );
 
-      it('should return packets with a pattern, data and other keys unchanged', () => {
+      it('should return packets with a pattern and other keys unchanged', () => {
+        const incomingRequest = {
+          pattern: 'pattern',
+          traceId: '1',
+        };
+        expect(instance.deserialize(incomingRequest)).toBe(incomingRequest);
+      });
+
+      it('should return packets with an id, pattern and other keys unchanged', () => {
         const incomingRequest = {
           id: '1',
           pattern: 'pattern',
-          data: [],
-          timestamp: 1,
+          traceId: '1',
         };
         expect(instance.deserialize(incomingRequest)).toBe(incomingRequest);
       });
@@ -61,7 +68,6 @@ describe('IncomingRequestDeserializer', () => {
 
         it.each([
           { eventType: 'profile.updated', data: { userId: 42 } },
-          { pattern: 'business-pattern', eventType: 'profile.updated' },
           42,
           'external request',
         ])(
