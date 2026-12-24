@@ -55,6 +55,12 @@ import {
 type SettledHandlerResult =
   { hasFailed: false; value: unknown } | { hasFailed: true; error: unknown };
 
+/**
+ * Contexts in which `REQUEST` is only the payload of a durable handler. The
+ * first handler after it that is not durable registers the RPC context itself.
+ */
+const payloadOnlyContexts = new WeakSet<ContextId>();
+
 export class ListenersController {
   private readonly metadataExplorer = new ListenerMetadataExplorer(
     new MetadataScanner(),
@@ -406,18 +412,28 @@ export class ListenersController {
     isTreeDurable: boolean,
   ): ContextId {
     const contextId = ContextIdFactory.getByRequest(request);
-    if (!request[REQUEST_CONTEXT_ID as any]) {
+    const isFirstHandler = !request[REQUEST_CONTEXT_ID as any];
+    if (isFirstHandler) {
       Object.defineProperty(request, REQUEST_CONTEXT_ID, {
         value: contextId,
         enumerable: false,
         writable: false,
         configurable: false,
       });
-
-      const requestProviderValue = isTreeDurable
-        ? contextId.payload
-        : Object.assign(request, contextId.payload);
-      this.container.registerRequestProvider(requestProviderValue, contextId);
+    }
+    if (isTreeDurable) {
+      if (isFirstHandler) {
+        payloadOnlyContexts.add(contextId);
+        this.container.registerRequestProvider(contextId.payload, contextId);
+      }
+      return contextId;
+    }
+    const isPayloadOnly = payloadOnlyContexts.delete(contextId);
+    if (isFirstHandler || isPayloadOnly) {
+      this.container.registerRequestProvider(
+        Object.assign(request, contextId.payload),
+        contextId,
+      );
     }
     return contextId;
   }
