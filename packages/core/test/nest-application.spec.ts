@@ -408,6 +408,44 @@ describe('NestApplication', () => {
       expect(closeHttpAdapter).toHaveBeenCalledOnce();
     });
 
+    it('should close the clients between the gateways and the HTTP server, and wait for the connected microservices', async () => {
+      const calls: string[] = [];
+      const httpAdapter = new NoopHttpAdapter({});
+      httpAdapter.close = () => calls.push('http');
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      (instance as any).socketModule = {
+        close: async () => calls.push('gateways'),
+      };
+      (instance as any).microservicesModule = {
+        close: async () => calls.push('clients'),
+      };
+      const microservice = instance.connectMicroservice<MicroserviceOptions>(
+        {},
+      );
+      let finishMicroservice!: () => void;
+      vi.spyOn(microservice, 'close').mockReturnValue(
+        new Promise<void>(resolve => (finishMicroservice = resolve)),
+      );
+
+      const closed = (instance as any)
+        .dispose()
+        .then(() => calls.push('disposed'));
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(calls).toEqual(['gateways', 'clients', 'http']);
+      finishMicroservice();
+      await closed;
+      expect(calls).toHaveLength(4);
+    });
+
     it.each([
       ['a longer one', 72_000, 1_000],
       ['a shorter one', 100, 100],
