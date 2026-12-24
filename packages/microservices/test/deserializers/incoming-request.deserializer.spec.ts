@@ -16,6 +16,33 @@ describe('IncomingRequestDeserializer', () => {
         };
         expect(instance.deserialize(incomingRequest)).toBe(incomingRequest);
       });
+
+      it.each([{ data: [] }, { id: '1', data: [] }, { pattern: 'pattern' }])(
+        'should return packets with only packet keys (%j) unchanged',
+        incomingRequest => {
+          expect(instance.deserialize(incomingRequest)).toBe(incomingRequest);
+        },
+      );
+
+      it('should return packets with a pattern, data and other keys unchanged', () => {
+        const incomingRequest = {
+          id: '1',
+          pattern: 'pattern',
+          data: [],
+          timestamp: 1,
+        };
+        expect(instance.deserialize(incomingRequest)).toBe(incomingRequest);
+      });
+
+      it('should return Nest packets with metadata unchanged', () => {
+        const incomingRequest: IncomingRequest = {
+          id: '1',
+          pattern: 'pattern',
+          data: [],
+          metadata: {},
+        };
+        expect(instance.deserialize(incomingRequest)).toBe(incomingRequest);
+      });
     });
     describe('otherwise', () => {
       describe('when options are passed in', () => {
@@ -31,6 +58,24 @@ describe('IncomingRequestDeserializer', () => {
             data: externalRequest,
           });
         });
+
+        it.each([
+          { eventType: 'profile.updated', data: { userId: 42 } },
+          { pattern: 'business-pattern', eventType: 'profile.updated' },
+          42,
+          'external request',
+        ])(
+          'should map an external value (%j) to the internal schema',
+          value => {
+            const options = {
+              channel: 'test',
+            };
+            expect(instance.deserialize(value, options)).toEqual({
+              pattern: options.channel,
+              data: value,
+            });
+          },
+        );
       });
       describe('when options are undefined', () => {
         it('should map to proper schema with undefined values', () => {
