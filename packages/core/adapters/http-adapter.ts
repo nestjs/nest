@@ -73,6 +73,12 @@ export abstract class AbstractHttpAdapter<
    */
   declare protected readonly __nestApplicationType: TApplication;
 
+  /** Type-only declaration used to infer HTTP argument host defaults. */
+  declare readonly __httpAdapterTypes: {
+    request: TRequest;
+    response: TResponse;
+  };
+
   /**
    * Native HTTP server created by {@link AbstractHttpAdapter.initHttpServer}
    * and returned by {@link AbstractHttpAdapter.getHttpServer}.
