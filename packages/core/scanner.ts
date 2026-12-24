@@ -7,6 +7,10 @@ import {
   APP_INTERCEPTOR,
   APP_PIPE,
   ENHANCER_TOKEN_TO_SUBTYPE_MAP,
+  MODULE_FILTER,
+  MODULE_GUARD,
+  MODULE_INTERCEPTOR,
+  MODULE_PIPE,
 } from './constants.js';
 import { CircularDependencyException } from './errors/exceptions/circular-dependency.exception.js';
 import { InvalidClassModuleException } from './errors/exceptions/invalid-class-module.exception.js';
@@ -87,7 +91,18 @@ const ENHANCER_KIND_BY_TOKEN: Record<string, EnhancerKind> = {
   [APP_GUARD]: 'guard',
   [APP_INTERCEPTOR]: 'interceptor',
   [APP_PIPE]: 'pipe',
+  [MODULE_GUARD]: 'guard',
+  [MODULE_INTERCEPTOR]: 'interceptor',
+  [MODULE_PIPE]: 'pipe',
 };
+
+// Tokens whose enhancers apply to one module only (see #17962).
+const MODULE_SCOPED_ENHANCER_TOKENS = new Set<string>([
+  MODULE_GUARD,
+  MODULE_INTERCEPTOR,
+  MODULE_PIPE,
+  MODULE_FILTER,
+]);
 
 export class DependenciesScanner {
   private readonly logger = new Logger(DependenciesScanner.name, {
@@ -98,7 +113,8 @@ export class DependenciesScanner {
   // The scoped global enhancers of the eagerly scanned modules, which are the
   // ones `applyApplicationProviders` goes on to apply. A lazily loaded module
   // declares its own too, and those never reach the application config.
-  private scopedEnhancers: InstanceWrapper[] = [];
+  private scopedEnhancers: { wrapper: InstanceWrapper; moduleRef?: Module }[] =
+    [];
 
   constructor(
     private readonly container: NestContainer,
@@ -740,7 +756,9 @@ export class DependenciesScanner {
   /**
    * Add the request or transient globally scoped enhancers to the controllers
    * and entry providers of the given modules, or of every registered module
-   * when none are given, which is also when those enhancers are collected
+   * when none are given, which is also when those enhancers are collected.
+   * Module-scoped (`MODULE_*`) enhancers are attached only to the controllers
+   * and entry providers of the module that declares them.
    */
   public addScopedEnhancersMetadata(modules?: Map<string, Module>) {
     const modulesContainer = this.container.getModules();
@@ -749,28 +767,38 @@ export class DependenciesScanner {
     }
 
     const modulesToWire = modules ?? modulesContainer;
-    iterate(modulesToWire.values())
-      .map(moduleRef =>
+    iterate(modulesToWire.values()).forEach(moduleRef => {
+      const enhancers = this.scopedEnhancers.filter(
+        enhancer => !enhancer.moduleRef || enhancer.moduleRef === moduleRef,
+      );
+      if (!enhancers.length) {
+        return;
+      }
+      iterate(
         Array.from<InstanceWrapper>(moduleRef.controllers.values()).concat(
           moduleRef.entryProviders,
         ),
-      )
-      .flatten()
-      .forEach(controllerOrEntryProvider =>
-        this.scopedEnhancers.forEach(enhancer =>
-          controllerOrEntryProvider.addEnhancerMetadata(enhancer),
+      ).forEach(controllerOrEntryProvider =>
+        enhancers.forEach(enhancer =>
+          controllerOrEntryProvider.addEnhancerMetadata(enhancer.wrapper),
         ),
       );
+    });
   }
 
   private collectScopedEnhancers(
     modulesContainer: Map<string, Module>,
-  ): InstanceWrapper[] {
+  ): { wrapper: InstanceWrapper; moduleRef?: Module }[] {
     return iterate(this.applicationProvidersApplyMap)
       .filter(wrapper => this.isRequestOrTransient(wrapper.scope!))
-      .map(({ moduleKey, providerKey }) => {
-        const { injectables } = modulesContainer.get(moduleKey)!;
-        return injectables.get(providerKey)!;
+      .map(({ moduleKey, providerKey, type }) => {
+        const moduleRef = modulesContainer.get(moduleKey)!;
+        return {
+          wrapper: moduleRef.injectables.get(providerKey)!,
+          ...(MODULE_SCOPED_ENHANCER_TOKENS.has(type as string)
+            ? { moduleRef }
+            : {}),
+        };
       })
       .toArray();
   }
@@ -789,7 +817,7 @@ export class DependenciesScanner {
       return collection.get(providerKey);
     };
 
-    // Add global enhancers to the application config
+    // Add global and module-scoped enhancers to the application config
     this.applicationProvidersApplyMap.forEach(
       ({ moduleKey, providerKey, type, scope }) => {
         let instanceWrapper: InstanceWrapper;
@@ -801,7 +829,10 @@ export class DependenciesScanner {
           )!;
 
           this.graphInspector.insertAttachedEnhancer(instanceWrapper);
-          return applyRequestProvidersMap[type as string](instanceWrapper);
+          return applyRequestProvidersMap[type as string](
+            instanceWrapper,
+            moduleKey,
+          );
         }
         instanceWrapper = getInstanceWrapper(
           moduleKey,
@@ -843,11 +874,11 @@ export class DependenciesScanner {
           const kind = ENHANCER_KIND_BY_TOKEN[type as string];
           if (kind) {
             assertEnhancer(instance, kind, description);
-          } else if (type === APP_FILTER) {
+          } else if (type === APP_FILTER || type === MODULE_FILTER) {
             warnOnInvalidFilter(instance, description);
           }
         }
-        applyProvidersMap[type as string](instance);
+        applyProvidersMap[type as string](instance, moduleKey);
       },
     );
   }
@@ -876,6 +907,14 @@ export class DependenciesScanner {
         this.applicationConfig.addGlobalGuard(guard),
       [APP_FILTER]: (filter: ExceptionFilter) =>
         this.applicationConfig.addGlobalFilter(filter),
+      [MODULE_INTERCEPTOR]: (interceptor: NestInterceptor, moduleKey: string) =>
+        this.applicationConfig.addModuleInterceptor(moduleKey, interceptor),
+      [MODULE_PIPE]: (pipe: PipeTransform, moduleKey: string) =>
+        this.applicationConfig.addModulePipe(moduleKey, pipe),
+      [MODULE_GUARD]: (guard: CanActivate, moduleKey: string) =>
+        this.applicationConfig.addModuleGuard(moduleKey, guard),
+      [MODULE_FILTER]: (filter: ExceptionFilter, moduleKey: string) =>
+        this.applicationConfig.addModuleFilter(moduleKey, filter),
     };
   }
 
@@ -889,6 +928,26 @@ export class DependenciesScanner {
         this.applicationConfig.addGlobalRequestGuard(guard),
       [APP_FILTER]: (filter: InstanceWrapper<ExceptionFilter>) =>
         this.applicationConfig.addGlobalRequestFilter(filter),
+      [MODULE_INTERCEPTOR]: (
+        interceptor: InstanceWrapper<NestInterceptor>,
+        moduleKey: string,
+      ) =>
+        this.applicationConfig.addModuleRequestInterceptor(
+          moduleKey,
+          interceptor,
+        ),
+      [MODULE_PIPE]: (
+        pipe: InstanceWrapper<PipeTransform>,
+        moduleKey: string,
+      ) => this.applicationConfig.addModuleRequestPipe(moduleKey, pipe),
+      [MODULE_GUARD]: (
+        guard: InstanceWrapper<CanActivate>,
+        moduleKey: string,
+      ) => this.applicationConfig.addModuleRequestGuard(moduleKey, guard),
+      [MODULE_FILTER]: (
+        filter: InstanceWrapper<ExceptionFilter>,
+        moduleKey: string,
+      ) => this.applicationConfig.addModuleRequestFilter(moduleKey, filter),
     };
   }
 
