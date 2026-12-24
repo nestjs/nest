@@ -375,11 +375,12 @@ export class JsonSocket extends TcpSocket {
   }
 
   /**
-   * A content length is written as decimal digits only. "parseInt" would
-   * also read a header such as "4oops" as 4, so it is checked first.
+   * A content length is written as decimal digits only, though a client may
+   * put whitespace between packets. "parseInt" would also read a header such
+   * as "4oops" as 4, so it is checked first.
    */
   private isContentLengthValid(rawContentLength: string): boolean {
-    return /^\d+$/.test(rawContentLength);
+    return /^\s*\d+$/.test(rawContentLength);
   }
 
   /**

@@ -184,13 +184,22 @@ describe('JsonSocket', () => {
       }).toThrow(CorruptedPacketLengthException);
     });
 
-    it.each(['4oops', '4.0', ' 4', '+4', '4e0'])(
+    it.each(['4oops', '4.0', '+4', '4e0'])(
       'rejects a partially numeric length prefix: %s',
       header => {
         expect(() => {
           (jsonSocket as any).handleData(`${header}#true`);
         }).toThrow(CorruptedPacketLengthException);
         expect(received).toHaveLength(0);
+      },
+    );
+
+    it.each(['\n', '\r\n', ' '])(
+      'accepts whitespace between packets: %j',
+      separator => {
+        (jsonSocket as any).handleData(`4#true${separator}`);
+        (jsonSocket as any).handleData(`4#true${separator}`);
+        expect(received).toEqual([true, true]);
       },
     );
 
