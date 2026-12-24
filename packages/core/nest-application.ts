@@ -113,20 +113,24 @@ export class NestApplication
     // Before the gateways, as closing a Socket.IO server also closes the HTTP
     // server it is attached to
     this.shortenKeepAlive();
-    await this.socketModule?.close();
-    await this.microservicesModule?.close();
-    // The HTTP server waits for the requests still running, so the connected
-    // microservices are closed meanwhile rather than after it: their
-    // providers have already been through their shutdown hooks
+    // The gateways and the HTTP server may wait for the requests still running,
+    // so the connected microservices are closed meanwhile rather than after
+    // them: their providers have already been through their shutdown hooks
     const microservicesClosed = Promise.all(
       iterate(this.microservices).map(async microservice => {
         microservice.setIsTerminated(true);
         await microservice.close();
       }),
     );
-    await Promise.all([this.httpAdapter?.close(), microservicesClosed]);
+    await Promise.all([this.closeServers(), microservicesClosed]);
     this.isListening = false;
     this.container.getHttpAdapterHostRef().listening = false;
+  }
+
+  private async closeServers() {
+    await this.socketModule?.close();
+    await this.microservicesModule?.close();
+    await this.httpAdapter?.close();
   }
 
   /**
