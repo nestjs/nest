@@ -750,6 +750,32 @@ describe('ClientKafka', () => {
         expect(untypedClient.client).not.toBeNull();
       });
 
+      it('should ignore a group join from the consumer still disconnecting', async () => {
+        await client.connect();
+        let finishDisconnect!: () => void;
+        client.consumer.disconnect = () =>
+          new Promise<void>(resolve => (finishDisconnect = resolve));
+        const closing = client.close();
+        await client.connect();
+
+        const [oldJoin, currentJoin] = on.mock.calls
+          .filter(([event]) => event === 'consumer.group_join')
+          .map(([, listener]) => listener);
+        currentJoin({ payload: { memberAssignment: { [replyTopic]: [1] } } });
+        const cleanup = client['publish'](
+          { pattern: topic, data: 'test' },
+          callback,
+        );
+
+        oldJoin({ payload: { memberAssignment: { [replyTopic]: [0] } } });
+        finishDisconnect();
+        await closing;
+
+        expect(callback).not.toHaveBeenCalled();
+        expect(client.getConsumerAssignments()).toEqual({ [replyTopic]: 1 });
+        cleanup();
+      });
+
       it('should keep an attempt started while close() disconnects the clients', async () => {
         let releaseStaleConnect!: () => void;
         let releaseCloseDisconnect!: () => void;
