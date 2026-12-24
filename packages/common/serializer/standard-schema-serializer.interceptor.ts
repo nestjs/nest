@@ -15,7 +15,10 @@ import {
   isByteStream,
   isStreamingBody,
 } from '../utils/is-streaming-body.util.js';
-import { mapStreamingBody } from '../utils/map-streaming-body.util.js';
+import {
+  isBinary,
+  mapStreamingBody,
+} from '../utils/map-streaming-body.util.js';
 import { isObject } from '../utils/shared.utils.js';
 import { CLASS_SERIALIZER_OPTIONS } from './class-serializer.constants.js';
 import { StandardSchemaSerializerContextOptions } from './standard-schema-serializer.interfaces.js';
@@ -258,7 +261,7 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     schema: StandardSchemaV1,
     validateOptions?: StandardSchemaV1.Options,
   ): Promise<PlainLiteralObject> {
-    if (!plainOrClass) {
+    if (!plainOrClass || isBinary(plainOrClass)) {
       return plainOrClass;
     }
 

@@ -716,6 +716,30 @@ describe('StandardSchemaSerializerInterceptor', () => {
     });
   });
 
+  describe('serialize', () => {
+    it.each<[string, unknown]>([
+      ['a Buffer', Buffer.from([1, 2, 3])],
+      ['a Uint8Array', new Uint8Array([1, 2, 3])],
+      ['an ArrayBuffer', new Uint8Array([1, 2, 3]).buffer],
+      ['a DataView', new DataView(new Uint8Array([1, 2, 3]).buffer)],
+    ])(
+      'should return %s unchanged, alone or in an array',
+      async (_, binary) => {
+        interceptor = new StandardSchemaSerializerInterceptor(mockReflector);
+        const schema = createSchema(() => ({
+          issues: [{ message: 'should not be called' }],
+        }));
+
+        expect(await interceptor.serialize(binary as any, schema)).toBe(binary);
+        const [item] = (await interceptor.serialize(
+          [binary] as any,
+          schema,
+        )) as unknown[];
+        expect(item).toBe(binary);
+      },
+    );
+  });
+
   describe('transformToPlain', () => {
     it('should return falsy values as-is', async () => {
       interceptor = new StandardSchemaSerializerInterceptor(mockReflector);
