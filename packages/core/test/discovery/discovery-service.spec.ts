@@ -550,6 +550,32 @@ describe('DiscoveryService', () => {
       expect(metadata).toEqual({ test: 'value' });
     });
 
+    it('should return undefined for value providers that have no class', async () => {
+      const TestDecorator = DiscoveryService.createDecorator<string>();
+
+      @TestDecorator('test')
+      class TestClass {}
+
+      const moduleRef = await Test.createTestingModule({
+        providers: [
+          TestClass,
+          { provide: 'NULL', useValue: null },
+          { provide: 'UNDEFINED', useValue: undefined },
+          { provide: 'NO_PROTOTYPE', useValue: Object.create(null) },
+        ],
+      }).compile();
+      const discovery = new DiscoveryService(moduleRef.get(ModulesContainer));
+
+      const matches = discovery
+        .getProviders()
+        .filter(
+          item =>
+            discovery.getMetadataByDecorator(TestDecorator, item) === 'test',
+        );
+
+      expect(matches.map(item => item.token)).toEqual([TestClass]);
+    });
+
     it('should read the metadata of the class when a mixin helper overwrote the "constructor" of its prototype', () => {
       const TestDecorator = DiscoveryService.createDecorator<{
         name: string;
