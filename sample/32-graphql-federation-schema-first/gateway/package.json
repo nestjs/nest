@@ -37,7 +37,7 @@
     "graphql": "17.1.0",
     "graphql-tools": "10.0.10",
     "reflect-metadata": "0.2.2",
-    "rimraf": "6.1.4",
+    "rimraf": "6.1.6",
     "rxjs": "7.8.2",
     "ts-morph": "28.0.0"
   },
