@@ -28,7 +28,7 @@
     "@nestjs/graphql": "14.2.2",
     "@nestjs/platform-express": "12.6.2",
     "graphql": "17.1.0",
-    "graphql-tools": "10.0.10",
+    "graphql-tools": "10.0.11",
     "reflect-metadata": "0.2.2",
     "rimraf": "6.1.4",
     "rxjs": "7.8.2",
