@@ -86,7 +86,7 @@ function listenForStreamError(body: any) {
   }
 }
 
-function isBinary(value: unknown): boolean {
+export function isBinary(value: unknown): boolean {
   return ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value);
 }
 
