@@ -176,6 +176,11 @@ export class FileTypeValidator extends FileValidator<
       if (file.buffer) {
         fileType = await fileTypeFromBuffer(file.buffer);
       } else {
+        // Node.js 20 and 22 convert a stream that has failed already into an
+        // empty one, which would hide the failure from the route handler.
+        if (file.stream!.errored) {
+          throw file.stream!.errored;
+        }
         const stream = await fileTypeStream(Readable.toWeb(file.stream!));
         file.stream = Readable.fromWeb(
           stream as unknown as Parameters<typeof Readable.fromWeb>[0],
@@ -205,6 +210,11 @@ export class FileTypeValidator extends FileValidator<
       }
       return false;
     } catch (error) {
+      // The upload itself failed (e.g. it exceeded `limits.fileSize`), which
+      // says nothing about the type of the file.
+      if (!file.buffer && file.stream?.errored) {
+        throw file.stream.errored;
+      }
       this.detectedMimeTypes.set(file, null);
       const errorMessage =
         error instanceof Error ? error.message : String(error);
