@@ -890,6 +890,37 @@ describe('WsAdapter', () => {
       }
     });
 
+    it.each([
+      ['/live/', '/live/'],
+      ['/live', '/live/'],
+      ['/live/', '/live'],
+    ])(
+      'should match the gateway path %s with the client path %s',
+      async (gatewayPath, clientPath) => {
+        const httpServer = createServer();
+        const adapter = new WsAdapter(httpServer);
+        adapter.create(0, { path: gatewayPath });
+        await new Promise<void>(resolve =>
+          httpServer.listen(0, '127.0.0.1', resolve),
+        );
+        const { port } = httpServer.address() as AddressInfo;
+
+        const client = new WebSocket(`ws://127.0.0.1:${port}${clientPath}`);
+        try {
+          const opened = new Promise<'open'>((resolve, reject) => {
+            client.once('open', () => resolve('open'));
+            client.once('error', reject);
+          });
+
+          await expect(opened).resolves.toBe('open');
+        } finally {
+          client.terminate();
+          await adapter.dispose();
+          await new Promise(resolve => httpServer.close(resolve));
+        }
+      },
+    );
+
     it('should close the socket of an upgrade request for another path when no other listener can claim it', async () => {
       const httpServer = createServer();
       const adapter = new WsAdapter(httpServer);
