@@ -17,7 +17,12 @@ describe('IncomingRequestDeserializer', () => {
         expect(instance.deserialize(incomingRequest)).toBe(incomingRequest);
       });
 
-      it.each([{ data: [] }, { id: '1', data: [] }, { pattern: 'pattern' }])(
+      it.each([
+        { data: [] },
+        { id: '1', data: [] },
+        { data: [], metadata: {} },
+        { pattern: 'pattern' },
+      ])(
         'should return packets with only packet keys (%j) unchanged',
         incomingRequest => {
           expect(instance.deserialize(incomingRequest)).toBe(incomingRequest);
@@ -68,6 +73,7 @@ describe('IncomingRequestDeserializer', () => {
 
         it.each([
           { eventType: 'profile.updated', data: { userId: 42 } },
+          { id: 'business-id' },
           42,
           'external request',
         ])(
