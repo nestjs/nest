@@ -1030,6 +1030,33 @@ describe('ExpressAdapter', () => {
         });
       });
     });
+
+    it.each([
+      ['a Buffer', Buffer.from([104, 255])],
+      ['a Uint8Array', new Uint8Array([0, 104, 255, 0]).subarray(1, 3)],
+      ['a Uint16Array', new Uint16Array(new Uint8Array([104, 255]).buffer)],
+      ['a DataView', new DataView(new Uint8Array([104, 255]).buffer)],
+    ])('should send the bytes of %s instead of its JSON', (_, body) => {
+      const response = createResponse();
+
+      expressAdapter.reply(response, body);
+
+      expect(response.send).toHaveBeenCalledWith(Buffer.from([104, 255]));
+      expect(response.json).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['an ArrayBuffer', new ArrayBuffer(2)],
+      ['a SharedArrayBuffer', new SharedArrayBuffer(2)],
+    ])('should send the bytes of %s', (_, body) => {
+      const response = createResponse();
+      new Uint8Array(body).set([104, 255]);
+
+      expressAdapter.reply(response, body);
+
+      expect(response.send).toHaveBeenCalledWith(Buffer.from([104, 255]));
+      expect(response.json).not.toHaveBeenCalled();
+    });
   });
 
   describe('render', () => {
