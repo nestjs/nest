@@ -51,6 +51,7 @@ export class NestMicroservice
   private isTerminated = false;
   private wasInitHookCalled = false;
   private isConnectedToApplication = false;
+  private initPromise?: Promise<void>;
 
   /**
    * Returns an observable that emits status changes.
@@ -291,6 +292,14 @@ export class NestMicroservice
       return this;
     }
 
+    this.initPromise ??= this.initialize().finally(() => {
+      this.initPromise = undefined;
+    });
+    await this.initPromise;
+    return this;
+  }
+
+  private async initialize(): Promise<void> {
     try {
       // Lazy-load optional socket module (ESM-compatible)
       await this.loadSocketModule();
@@ -300,7 +309,6 @@ export class NestMicroservice
     } finally {
       this.flushLogsIfAutoFlushEnabled();
     }
-    return this;
   }
 
   /**
@@ -311,13 +319,7 @@ export class NestMicroservice
   public async listen(): Promise<any> {
     this.assertNotInPreviewMode('listen');
     if (!this.isInitialized) {
-      try {
-        await this.registerModules();
-      } catch (err) {
-        // The server never starts, so its callback below can't flush them.
-        this.flushLogsIfAutoFlushEnabled();
-        throw err;
-      }
+      await this.init();
     }
 
     return new Promise<any>((resolve, reject) => {

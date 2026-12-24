@@ -1,10 +1,17 @@
-import { Logger } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  Module,
+  OnApplicationBootstrap,
+  OnModuleInit,
+} from '@nestjs/common';
 import { ApplicationConfig } from '@nestjs/core/application-config.js';
 import { GraphInspector } from '@nestjs/core/inspector/graph-inspector.js';
 import { Transport } from '@nestjs/microservices/enums/index.js';
 import { AsyncMicroserviceOptions } from '@nestjs/microservices/interfaces/index.js';
 import { NestMicroservice } from '@nestjs/microservices/nest-microservice.js';
 import { Server, ServerTCP } from '@nestjs/microservices/server/index.js';
+import { Test } from '@nestjs/testing';
 
 const createMockGraphInspector = (): GraphInspector =>
   ({
@@ -465,6 +472,69 @@ describe('NestMicroservice', () => {
         true,
       );
       expect(Logger['isBufferAttached']).toBe(false);
+    });
+  });
+
+  describe('concurrent init', () => {
+    @Injectable()
+    class Counter implements OnModuleInit, OnApplicationBootstrap {
+      initCalls = 0;
+      bootstrapCalls = 0;
+
+      onModuleInit() {
+        this.initCalls++;
+      }
+
+      onApplicationBootstrap() {
+        this.bootstrapCalls++;
+      }
+    }
+
+    @Module({ providers: [Counter] })
+    class CounterModule {}
+
+    it('should run the lifecycle hooks once when init() is called concurrently', async () => {
+      const moduleRef = await Test.createTestingModule({
+        imports: [CounterModule],
+      }).compile();
+      const app = moduleRef.createNestMicroservice({
+        transport: Transport.TCP,
+      });
+
+      try {
+        await Promise.all([app.init(), app.init()]);
+
+        const counter = app.get(Counter);
+        expect(counter.initCalls).toBe(1);
+        expect(counter.bootstrapCalls).toBe(1);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('should share initialization with a concurrent listen()', async () => {
+      const listen = vi.fn((callback: (err?: Error) => void) => callback());
+      const strategy = new (class extends Server {
+        listen = listen;
+        close = vi.fn();
+        on = vi.fn();
+        unwrap = vi.fn();
+      })();
+      const moduleRef = await Test.createTestingModule({
+        imports: [CounterModule],
+      }).compile();
+      const app = moduleRef.createNestMicroservice({ strategy } as any);
+
+      try {
+        await Promise.all([app.init(), app.listen()]);
+
+        const counter = app.get(Counter);
+        expect(counter.initCalls).toBe(1);
+        expect(counter.bootstrapCalls).toBe(1);
+        expect(listen).toHaveBeenCalledOnce();
+      } finally {
+        await app.close();
+      }
     });
   });
 
