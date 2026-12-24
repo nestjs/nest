@@ -375,6 +375,39 @@ describe('NestApplication', () => {
       await closed;
     });
 
+    it('should close the connected microservices while the gateways are closing', async () => {
+      const httpAdapter = new NoopHttpAdapter({});
+      const closeHttpAdapter = vi.spyOn(httpAdapter, 'close');
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      let finishGateways!: () => void;
+      (instance as any).socketModule = {
+        close: () => new Promise<void>(resolve => (finishGateways = resolve)),
+      };
+      const microservice = instance.connectMicroservice<MicroserviceOptions>(
+        {},
+      );
+      const closeMicroservice = vi
+        .spyOn(microservice, 'close')
+        .mockResolvedValue(undefined);
+
+      const closed = (instance as any).dispose();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(closeMicroservice).toHaveBeenCalledOnce();
+      expect(closeHttpAdapter).not.toHaveBeenCalled();
+      finishGateways();
+      await closed;
+      expect(closeHttpAdapter).toHaveBeenCalledOnce();
+    });
+
     it.each([
       ['a longer one', 72_000, 1_000],
       ['a shorter one', 100, 100],
