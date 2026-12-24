@@ -8,6 +8,7 @@
   "include": [
     "nest-factory.spec.ts",
     "../../common/test/decorators/apply-decorators.types.spec.ts",
+    "../../common/test/services/console-logger-options.types.spec.ts",
     "../../microservices/test/client/client-proxy-factory.spec.ts",
     "../../platform-fastify/test/adapters/fastify-adapter.types.spec.ts",
     "../../platform-fastify/test/interfaces/fastify-static-options.types.spec.ts",
