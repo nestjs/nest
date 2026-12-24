@@ -26,6 +26,13 @@ class FailedRouteController {
   compressed() {
     throw new NotFoundException('No such report');
   }
+
+  @Get('partial')
+  @Header('Content-Language', 'de')
+  @Header('Content-Range', 'bytes 0-2/3')
+  partial() {
+    throw new NotFoundException('No such report');
+  }
 }
 
 @Module({ controllers: [FailedRouteController] })

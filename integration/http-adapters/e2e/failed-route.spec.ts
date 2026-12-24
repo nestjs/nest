@@ -41,6 +41,14 @@ describe.each(adapters('express', 'fastify', 'node'))(
       expect(res.body.message).toBe('No such report');
     });
 
+    it('should not send the language and range of the body with an error', async () => {
+      const res = await get('/partial');
+
+      expect(res.status).toBe(404);
+      expect(res.headers).not.toHaveProperty('content-language');
+      expect(res.headers).not.toHaveProperty('content-range');
+    });
+
     it('should keep the headers of a route that succeeds', async () => {
       const res = await get('/reports/1');
 
