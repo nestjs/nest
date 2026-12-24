@@ -142,7 +142,7 @@
     "mqtt": "5.18.0",
     "multer": "2.5.0",
     "mysql2": "3.26.6",
-    "oxlint": "1.97.0",
+    "oxlint": "1.99.0",
     "prettier": "^3.7.4",
     "redis": "6.4.0",
     "rxjs-compat": "6.6.7",
