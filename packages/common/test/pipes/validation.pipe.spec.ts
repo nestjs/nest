@@ -1139,6 +1139,26 @@ describe('ValidationPipe', () => {
           ).toBeUndefined();
         });
       });
+      describe('when the metatype is BigInt', () => {
+        const bigintMetadata: ArgumentMetadata = {
+          type: 'query',
+          metatype: BigInt as any,
+          data: 'cursor',
+        };
+
+        it.each([
+          {},
+          { transform: true },
+          { whitelist: true },
+          { forbidUnknownValues: true },
+        ])('should return the value as it came (%o)', async options => {
+          target = new ValidationPipe(options);
+
+          for (const value of [undefined, null, '42', ['1', '2']]) {
+            expect(await target.transform(value, bigintMetadata)).toBe(value);
+          }
+        });
+      });
       describe('otherwise', () => {
         it('should not reject', async () => {
           target = new ValidationPipe();
