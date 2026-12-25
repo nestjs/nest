@@ -8,6 +8,10 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { APP_INTERCEPTOR, Reflector } from '@nestjs/core';
+import {
+  FastifyAdapter,
+  NestFastifyApplication,
+} from '@nestjs/platform-fastify';
 import { Test } from '@nestjs/testing';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import request from 'supertest';
@@ -128,6 +132,11 @@ class ClassLevelSerializerController {
   @Get('user')
   getUser() {
     return { id: 1, name: 'Carol', password: 'secret' };
+  }
+
+  @Get('avatar')
+  getAvatar() {
+    return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
   }
 
   @Get('override')
@@ -283,6 +292,29 @@ describe('StandardSchemaSerializerInterceptor (integration)', () => {
           // flagSchema adds `serialized: true` but does NOT strip password
           expect(body).toHaveProperty('serialized', true);
           expect(body).toHaveProperty('password', 'secret');
+        });
+    });
+  });
+
+  describe('class-level @SerializeOptions with Fastify', () => {
+    beforeEach(async () => {
+      const module = await Test.createTestingModule({
+        imports: [SerializerTestModule],
+      }).compile();
+
+      app = module.createNestApplication<NestFastifyApplication>(
+        new FastifyAdapter(),
+      );
+      await listenOnLoopback(app);
+    });
+
+    it('should send binary data as it is', () => {
+      return request(app.getHttpServer())
+        .get('/class-level/avatar')
+        .expect(200)
+        .expect('Content-Type', 'application/octet-stream')
+        .expect(({ body }) => {
+          expect(body).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
         });
     });
   });
