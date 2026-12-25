@@ -43,6 +43,7 @@ import fastifySymbols from 'fastify/lib/symbols.js';
 import * as http from 'http';
 import * as http2 from 'http2';
 import * as https from 'https';
+import { contentType as lookupContentType } from 'mime-types';
 import * as net from 'net';
 import {
   InjectOptions,
@@ -1133,6 +1134,21 @@ export class FastifyAdapter<
         FastifyAdapter.name,
       );
       fastifyReply.header('Content-Type', 'application/json');
+    }
+    // Fastify sends a string with an explicit Content-Type as the app set it,
+    // while Express and the node adapter add the charset of a textual type.
+    // Keep the adapters consistent so a text body is not decoded as latin1.
+    const contentType = fastifyReply.getHeader('Content-Type');
+    if (
+      typeof body === 'string' &&
+      typeof contentType === 'string' &&
+      contentType.includes('/') &&
+      !/;\s*charset\s*=/i.test(contentType)
+    ) {
+      const normalized = lookupContentType(contentType);
+      if (normalized && normalized !== contentType) {
+        fastifyReply.header('Content-Type', normalized);
+      }
     }
     return fastifyReply.send(body);
   }

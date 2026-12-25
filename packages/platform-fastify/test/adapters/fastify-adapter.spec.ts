@@ -154,7 +154,6 @@ describe('FastifyAdapter', () => {
     );
 
     it.each([
-      ['a text error body', '<h1>Not found</h1>', 404],
       ['a Buffer error body', Buffer.from('id,name'), 404],
       ['a stream error body', new PassThrough(), 404],
       ['a web stream error body', new ReadableStream(), 404],
@@ -168,6 +167,44 @@ describe('FastifyAdapter', () => {
 
       expect(reply.header).not.toHaveBeenCalled();
       expect(reply.send).toHaveBeenCalledWith(body);
+    });
+
+    it('should add the charset to a textual Content-Type for a string body', () => {
+      const reply = createReply();
+      reply.getHeader.mockReturnValue('text/html');
+
+      fastifyAdapter.reply(reply as any, '<p>zażółć</p>');
+
+      expect(reply.header).toHaveBeenCalledWith(
+        'Content-Type',
+        'text/html; charset=utf-8',
+      );
+    });
+
+    it.each([
+      'text/html; charset=latin1',
+      'text/html; Charset=latin1',
+      'html',
+      'application/pdf',
+    ])('should keep the "%s" Content-Type of a string body', type => {
+      const reply = createReply();
+      reply.getHeader.mockReturnValue(type);
+
+      fastifyAdapter.reply(reply as any, '<p>abc</p>');
+
+      expect(reply.header).not.toHaveBeenCalled();
+    });
+
+    it('should add the charset to a text error body with a non-JSON content type', () => {
+      const reply = createReply();
+      reply.getHeader.mockReturnValue('text/csv');
+
+      fastifyAdapter.reply(reply as any, '<h1>Not found</h1>', 404);
+
+      expect(reply.header).toHaveBeenCalledWith(
+        'Content-Type',
+        'text/csv; charset=utf-8',
+      );
     });
 
     it.each([
