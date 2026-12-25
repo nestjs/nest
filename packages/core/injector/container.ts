@@ -33,6 +33,10 @@ type ModuleScope = Type<any>[];
 export class NestContainer {
   private readonly globalModules = new Set<Module>();
   private readonly modules = new ModulesContainer();
+  private readonly replacements: Array<{
+    toReplace: any;
+    options: { scope: any[] | null; isProvider?: boolean };
+  }> = [];
   private readonly dynamicModulesMetadata = new Map<
     string,
     Partial<DynamicModule>
@@ -386,23 +390,41 @@ export class NestContainer {
     toReplace: any,
     options: { scope: any[] | null; isProvider?: boolean },
   ) {
-    this.modules.forEach(moduleRef => {
-      const providerRef = options.isProvider
-        ? moduleRef.providers.get(toReplace)
-        : undefined;
-      moduleRef.replace(toReplace, options);
-      if (providerRef) {
-        // The wrapper now stands for another class or value, so it must be
-        // discovered by the metadata of that one, not of the replaced class
-        DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
-          providerRef,
-        ]);
-        DiscoverableMetaHostCollection.inspectProvider(
-          this.modules,
-          providerRef,
-        );
-      }
-    });
+    this.replacements.push({ toReplace, options });
+    this.modules.forEach(moduleRef =>
+      this.replaceInModule(moduleRef, toReplace, options),
+    );
+  }
+
+  /**
+   * Repeats the `replace()` calls made so far on modules that were added
+   * after them (see `LazyModuleLoader`).
+   */
+  public applyReplacements(modules: Map<string, Module>) {
+    modules.forEach(moduleRef =>
+      this.replacements.forEach(({ toReplace, options }) =>
+        this.replaceInModule(moduleRef, toReplace, options),
+      ),
+    );
+  }
+
+  private replaceInModule(
+    moduleRef: Module,
+    toReplace: any,
+    options: { scope: any[] | null; isProvider?: boolean },
+  ) {
+    const providerRef = options.isProvider
+      ? moduleRef.providers.get(toReplace)
+      : undefined;
+    moduleRef.replace(toReplace, options);
+    if (providerRef) {
+      // The wrapper now stands for another class or value, so it must be
+      // discovered by the metadata of that one, not of the replaced class
+      DiscoverableMetaHostCollection.removeInstanceWrappers(this.modules, [
+        providerRef,
+      ]);
+      DiscoverableMetaHostCollection.inspectProvider(this.modules, providerRef);
+    }
   }
 
   public bindGlobalScope() {

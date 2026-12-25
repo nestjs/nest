@@ -120,6 +120,8 @@ export class LazyModuleLoader {
         this.moduleOverrides,
       );
       this.dependenciesScanner.addScopedEnhancersMetadata(lazyModulesContainer);
+      // The overrides of a testing module apply to lazy loaded modules too
+      this.dependenciesScanner.applyReplacements(lazyModulesContainer);
       await this.instanceLoader.createInstancesOfDependencies(
         lazyModulesContainer,
       );
