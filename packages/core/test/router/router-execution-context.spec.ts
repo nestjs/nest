@@ -1317,6 +1317,50 @@ describe('RouterExecutionContext', () => {
         expect(request.socket.listenerCount('close')).toBe(0);
       });
 
+      it('should stop the producer when middleware finishes the response but the socket stays open', async () => {
+        const { producer, source, observable } = createProducer();
+        const res = new PassThrough();
+
+        const pending = handler(observable, res, request);
+        source.next('partial');
+        await new Promise<void>(resolve => res.end(resolve));
+
+        expect(producer.tornDown).toBe(true);
+        await pending;
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+        expect(request.socket.listenerCount('close')).toBe(0);
+      });
+
+      it('should not subscribe after the raw response has ended', async () => {
+        const { producer, observable } = createProducer();
+        const raw = new PassThrough();
+        raw.end();
+
+        const pending = handler(observable, { raw }, request);
+
+        expect(producer.subscribed).toBe(false);
+        await pending;
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+      });
+
+      it('should let a handler that owns the response finish its work', async () => {
+        const manual = contextCreator.createHandleResponseFn(
+          null!,
+          true,
+        ) as HandlerResponseBasicFn;
+        const { producer, source, observable } = createProducer();
+        const res = new PassThrough();
+
+        const pending = manual(observable, res, request);
+        await new Promise<void>(resolve => res.end(resolve));
+        expect(producer.tornDown).toBe(false);
+
+        source.next('done');
+        source.complete();
+        await pending;
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+      });
+
       it('should close the producer during a synchronous disconnect in subscribe', async () => {
         const afterDisconnect = vi.fn();
         const observable = new Observable(subscriber => {
@@ -1461,9 +1505,11 @@ describe('RouterExecutionContext', () => {
       });
 
       it('should reply and stop watching the socket once the Observable completes', async () => {
-        await handler(of('a', 'b'), response, request);
+        const res = new PassThrough();
+        await handler(of('a', 'b'), res, request);
 
-        expect(adapterReplySpy).toHaveBeenCalledWith(response, 'b', 200);
+        expect(adapterReplySpy).toHaveBeenCalledWith(res, 'b', 200);
+        expect(res.listenerCount('finish')).toBe(0);
         expect(request.socket.listenerCount('close')).toBe(0);
       });
 
