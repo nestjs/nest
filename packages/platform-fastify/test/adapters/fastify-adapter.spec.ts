@@ -170,7 +170,13 @@ describe('FastifyAdapter', () => {
       expect(reply.send).toHaveBeenCalledWith(body);
     });
 
+    const shared = new SharedArrayBuffer(8);
+    new Uint8Array(shared).set([1, 2, 0x00, 0xff, 0x10, 0x80, 3, 4]);
+
     it.each([
+      ['a Buffer over shared memory', () => Buffer.from(shared, 2, 4)],
+      ['a shared typed array', () => new Uint16Array(shared, 2, 2)],
+      ['a shared DataView', () => new DataView(shared, 2, 4)],
       ['an ArrayBuffer', () => new Uint8Array([0x00, 0xff, 0x10, 0x80]).buffer],
       [
         'a SharedArrayBuffer',
@@ -189,6 +195,20 @@ describe('FastifyAdapter', () => {
 
       expect(res.statusCode).toBe(200);
       expect(res.headers['content-type']).toBe('application/octet-stream');
+      expect(res.rawPayload).toEqual(Buffer.from([0x00, 0xff, 0x10, 0x80]));
+      await fastifyAdapter.close();
+    });
+
+    it('should keep the content type of a shared byte view', async () => {
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+        reply.header('Content-Type', 'application/pdf');
+        fastifyAdapter.reply(reply, new Uint8Array(shared, 2, 4));
+      });
+
+      const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['content-type']).toBe('application/pdf');
       expect(res.rawPayload).toEqual(Buffer.from([0x00, 0xff, 0x10, 0x80]));
       await fastifyAdapter.close();
     });
