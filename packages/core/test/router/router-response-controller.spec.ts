@@ -370,6 +370,42 @@ describe('RouterResponseController', () => {
       });
     });
 
+    it('should cancel a pending read when middleware finishes the response on a keep-alive connection', async () => {
+      const socket = new PassThrough();
+      const res = new PassThrough();
+      const cancel = vi.fn();
+      const sending = routerResponseController.stream(
+        new Response(new ReadableStream({ cancel })),
+        res,
+        { method: 'GET', socket },
+      );
+
+      res.end();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(socket.listenerCount('close')).toBe(0);
+      expect(reply).not.toHaveBeenCalled();
+      await sending;
+    });
+
+    it('should not start a body after middleware has ended the response', async () => {
+      const res = new PassThrough();
+      res.end();
+      const start = vi.fn();
+      await routerResponseController.stream(
+        (async function* () {
+          start();
+          yield 'late';
+        })(),
+        res,
+        request,
+      );
+
+      expect(start).not.toHaveBeenCalled();
+      expect(reply).not.toHaveBeenCalled();
+    });
+
     describe('when the client goes away', () => {
       it('should stop waiting for the first chunk, and reply nothing', async () => {
         const socket = new PassThrough();
@@ -411,11 +447,13 @@ describe('RouterResponseController', () => {
       it('should stop listening once the first chunk is there', async () => {
         const socket = new PassThrough();
 
-        await routerResponseController.stream(generator('a'), response, {
+        const res = new PassThrough();
+        await routerResponseController.stream(generator('a'), res, {
           method: 'GET',
           socket,
         });
 
+        expect(res.listenerCount('finish')).toBe(0);
         expect(socket.listenerCount('close')).toBeLessThanOrEqual(
           new PassThrough().listenerCount('close'),
         );

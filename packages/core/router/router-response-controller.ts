@@ -375,27 +375,32 @@ export class RouterResponseController {
   }
 
   /**
-   * Resolves to the first result of the body, or to nothing if the client goes
-   * away first: that result may take a while, and may be paid for.
+   * Stops waiting for the first chunk if the client leaves or middleware
+   * finishes the response (e.g. a timeout) while the socket stays open.
    */
   private readFirst(
     iterator: StreamingBodyIterator,
     request: IncomingMessage,
-    response: unknown,
+    response: Partial<WritableHeaderStream>,
   ): Promise<IteratorResult<unknown> | undefined> {
     const disconnectSource = pickCloseSource(request.socket, response);
-    if (disconnectSource?.destroyed) {
+    if (disconnectSource?.destroyed || response.writableEnded) {
       return Promise.resolve(undefined);
     }
-    return new Promise((resolve, reject) => {
-      const stopWaitingForClose =
-        disconnectSource &&
-        onceClosed(disconnectSource, () => resolve(undefined));
-      iterator
-        .next()
-        .then(resolve, reject)
-        .finally(() => stopWaitingForClose?.());
-    });
+    let stopWaiting: (() => void) | undefined;
+    return new Promise<IteratorResult<unknown> | undefined>(
+      (resolve, reject) => {
+        const stop = () => resolve(undefined);
+        const stopWaitingForClose =
+          disconnectSource && onceClosed(disconnectSource, stop);
+        response.once?.('finish', stop);
+        stopWaiting = () => {
+          stopWaitingForClose?.();
+          response.removeListener?.('finish', stop);
+        };
+        iterator.next().then(resolve, reject);
+      },
+    ).finally(() => stopWaiting?.());
   }
 
   private setWebResponseHeaders<TResponse = unknown>(
