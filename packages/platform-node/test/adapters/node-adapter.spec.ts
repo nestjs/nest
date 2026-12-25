@@ -1181,6 +1181,27 @@ describe('NodeAdapter', () => {
         expect(res.text).toBe('Bad Request');
       });
 
+      it('should answer a stream error without the headers of the file', async () => {
+        const source = new Readable({
+          read() {
+            this.destroy(new Error('ENOENT'));
+          },
+        });
+
+        const res = await replyWith(
+          new StreamableFile(source, {
+            disposition: 'attachment; filename="report.csv"',
+          }).setErrorLogger(() => {}),
+          undefined,
+          response => response.setHeader('Content-Encoding', 'gzip'),
+        );
+
+        expect(res.status).toBe(400);
+        expect(res.headers['content-disposition']).toBeUndefined();
+        expect(res.headers['content-encoding']).toBeUndefined();
+        expect(res.text).toBe('Bad Request');
+      });
+
       it.each(['image/', 'pdf', 'image/png'])(
         'should answer a source that fails with a plain-text 400 (type "%s")',
         async type => {

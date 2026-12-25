@@ -648,6 +648,31 @@ describe('ExpressAdapter', () => {
         },
       );
 
+      it.each(['before', 'after'])(
+        'should answer a source that fails %s the reply without the headers of the file',
+        async moment => {
+          expressAdapter.getInstance().get('/', async (_req, res) => {
+            const source = new PassThrough();
+            const file = new StreamableFile(source).setErrorLogger(() => {});
+            res.set('Content-Disposition', 'attachment; filename="report.csv"');
+            res.set('Content-Encoding', 'gzip');
+            if (moment === 'before') {
+              source.destroy(new Error('ENOENT'));
+              await new Promise(resolve => setImmediate(resolve));
+            }
+            expressAdapter.reply(res, file);
+            source.destroy(new Error('ENOENT'));
+          });
+
+          const { headers } = await request(expressAdapter.getInstance())
+            .get('/')
+            .timeout(2000)
+            .expect(400, 'Bad Request');
+          expect(headers['content-disposition']).toBeUndefined();
+          expect(headers['content-encoding']).toBeUndefined();
+        },
+      );
+
       it('should destroy the response when the error handler throws', async () => {
         const logger = vi
           .spyOn((expressAdapter as any).logger, 'error')
