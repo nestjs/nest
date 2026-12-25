@@ -181,9 +181,14 @@ describe('FastifyAdapter', () => {
       );
     });
 
-    it('should keep a textual Content-Type that has a charset', () => {
+    it.each([
+      'text/html; charset=latin1',
+      'text/html; Charset=latin1',
+      'html',
+      'application/pdf',
+    ])('should keep the "%s" Content-Type of a string body', type => {
       const reply = createReply();
-      reply.getHeader.mockReturnValue('text/html; charset=latin1');
+      reply.getHeader.mockReturnValue(type);
 
       fastifyAdapter.reply(reply as any, '<p>abc</p>');
 
