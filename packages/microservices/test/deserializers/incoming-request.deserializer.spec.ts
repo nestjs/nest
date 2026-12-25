@@ -73,6 +73,7 @@ describe('IncomingRequestDeserializer', () => {
 
         it.each([
           { eventType: 'profile.updated', data: { userId: 42 } },
+          { id: '1', data: { userId: 42 }, traceId: '1' },
           { id: 'business-id' },
           42,
           'external request',
