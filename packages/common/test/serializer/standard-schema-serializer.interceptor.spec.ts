@@ -722,22 +722,28 @@ describe('StandardSchemaSerializerInterceptor', () => {
       ['a Uint8Array', new Uint8Array([1, 2, 3])],
       ['an ArrayBuffer', new Uint8Array([1, 2, 3]).buffer],
       ['a DataView', new DataView(new Uint8Array([1, 2, 3]).buffer)],
-    ])(
-      'should return %s unchanged, alone or in an array',
-      async (_, binary) => {
-        interceptor = new StandardSchemaSerializerInterceptor(mockReflector);
-        const schema = createSchema(() => ({
-          issues: [{ message: 'should not be called' }],
-        }));
+    ])('should return %s unchanged', async (_, binary) => {
+      interceptor = new StandardSchemaSerializerInterceptor(mockReflector);
+      const schema = createSchema(() => ({
+        issues: [{ message: 'should not be called' }],
+      }));
 
-        expect(await interceptor.serialize(binary as any, schema)).toBe(binary);
-        const [item] = (await interceptor.serialize(
-          [binary] as any,
+      expect(await interceptor.serialize(binary as any, schema)).toBe(binary);
+    });
+
+    it('should run the schema on each binary item of an array', async () => {
+      interceptor = new StandardSchemaSerializerInterceptor(mockReflector);
+      const schema = createSchema(value => ({
+        value: (value as Buffer).toString('base64'),
+      }));
+
+      expect(
+        await interceptor.serialize(
+          [Buffer.from([1, 2, 3]), Buffer.from([4, 5, 6])],
           schema,
-        )) as unknown[];
-        expect(item).toBe(binary);
-      },
-    );
+        ),
+      ).toEqual(['AQID', 'BAUG']);
+    });
   });
 
   describe('transformToPlain', () => {

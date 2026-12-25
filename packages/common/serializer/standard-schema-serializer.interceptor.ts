@@ -227,6 +227,7 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
       !schema ||
       !isObject(response) ||
       response instanceof StreamableFile ||
+      isBinary(response) ||
       isStreamingBody(response)
     ) {
       return response;
@@ -261,7 +262,7 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
     schema: StandardSchemaV1,
     validateOptions?: StandardSchemaV1.Options,
   ): Promise<PlainLiteralObject> {
-    if (!plainOrClass || isBinary(plainOrClass)) {
+    if (!plainOrClass) {
       return plainOrClass;
     }
 
