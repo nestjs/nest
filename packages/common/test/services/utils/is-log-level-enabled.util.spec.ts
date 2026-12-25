@@ -37,4 +37,50 @@ describe('isLogLevelEnabled', () => {
       expect(isLogLevelEnabled('warn', undefined)).toBe(false);
     });
   });
+
+  describe(`when log levels contain only unrecognized values`, () => {
+    const allLevels: LogLevel[] = [
+      'verbose',
+      'debug',
+      'log',
+      'warn',
+      'error',
+      'fatal',
+    ];
+    const unknownLevelArrays: LogLevel[][] = [
+      ['info' as LogLevel],
+      ['invalid' as LogLevel, 'warning' as LogLevel],
+      ['' as LogLevel],
+    ];
+
+    for (const logLevels of unknownLevelArrays) {
+      describe(`when log levels = [${logLevels.join(', ')}]`, () => {
+        for (const targetLevel of allLevels) {
+          it(`should return false for "${targetLevel}"`, () => {
+            expect(isLogLevelEnabled(targetLevel, logLevels)).toBe(false);
+          });
+        }
+      });
+    }
+  });
+
+  describe(`when log levels mix unrecognized and valid values`, () => {
+    const logLevels: LogLevel[] = ['info' as LogLevel, 'warn'];
+
+    it('should enable levels at or above the valid level', () => {
+      expect(isLogLevelEnabled('error', logLevels)).toBe(true);
+      expect(isLogLevelEnabled('warn', logLevels)).toBe(true);
+    });
+
+    it('should disable levels below the valid level', () => {
+      expect(isLogLevelEnabled('log', logLevels)).toBe(false);
+      expect(isLogLevelEnabled('verbose', logLevels)).toBe(false);
+    });
+  });
+
+  describe(`when log levels = [verbose]`, () => {
+    it('should return true for "debug"', () => {
+      expect(isLogLevelEnabled('debug', ['verbose'])).toBe(true);
+    });
+  });
 });
