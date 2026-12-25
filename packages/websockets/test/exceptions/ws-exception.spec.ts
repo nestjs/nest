@@ -26,12 +26,20 @@ describe('WsException', () => {
       });
     });
     describe('and class name cannot be split into words', () => {
-      class WS extends WsException {}
+      class _ extends WsException {}
       const error = { test: true };
-      const instance = new WS(error);
+      const instance = new _(error);
 
       it('should fallback error message to "Error"', () => {
         expect(instance.message).toEqual('Error');
+      });
+    });
+    describe('and class name has an acronym or a one-letter word', () => {
+      class WSGatewayAError extends WsException {}
+      const instance = new WSGatewayAError({ test: true });
+
+      it('should keep them in the fallback error message', () => {
+        expect(instance.message).toEqual('WS Gateway A Error');
       });
     });
     describe('and message property is not undefined', () => {

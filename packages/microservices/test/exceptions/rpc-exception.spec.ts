@@ -26,12 +26,20 @@ describe('RpcException', () => {
       });
     });
     describe('and class name cannot be split into words', () => {
-      class RPC extends RpcException {}
+      class _ extends RpcException {}
       const error = { test: true };
-      const instance = new RPC(error);
+      const instance = new _(error);
 
       it('should fallback error message to "Error"', () => {
         expect(instance.message).toEqual('Error');
+      });
+    });
+    describe('and class name has an acronym or a one-letter word', () => {
+      class RPCGatewayAError extends RpcException {}
+      const instance = new RPCGatewayAError({ test: true });
+
+      it('should keep them in the fallback error message', () => {
+        expect(instance.message).toEqual('RPC Gateway A Error');
       });
     });
     describe('and message property is not undefined', () => {
