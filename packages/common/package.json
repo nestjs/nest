@@ -39,7 +39,6 @@
     "@standard-schema/spec": "1.1.0",
     "file-type": "22.3.0",
     "iterare": "1.2.1",
-    "load-esm": "1.0.3",
     "tslib": "2.9.1",
     "uid": "2.0.2"
   },
