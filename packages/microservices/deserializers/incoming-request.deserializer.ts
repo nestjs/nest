@@ -6,6 +6,11 @@ import {
 import { isUndefined } from '@nestjs/common/internal';
 
 /**
+ * The keys a Nest request/event packet can carry (`ReadPacket` & `PacketId`).
+ */
+const ENVELOPE_KEYS = new Set(['id', 'pattern', 'data', 'metadata']);
+
+/**
  * @publicApi
  */
 export class IncomingRequestDeserializer implements ConsumerDeserializer {
@@ -18,16 +23,16 @@ export class IncomingRequestDeserializer implements ConsumerDeserializer {
   }
 
   isExternal(value: any): boolean {
-    if (!value) {
+    if (!value || typeof value !== 'object') {
       return true;
     }
-    if (
-      !isUndefined((value as IncomingRequest).pattern) ||
-      !isUndefined((value as IncomingRequest).data)
-    ) {
+    if (!isUndefined((value as IncomingRequest).pattern)) {
       return false;
     }
-    return true;
+    return (
+      isUndefined((value as IncomingRequest).data) ||
+      Object.keys(value).some(key => !ENVELOPE_KEYS.has(key))
+    );
   }
 
   mapToSchema(
