@@ -30,6 +30,9 @@ export function isLogLevelEnabled(
     const v = LOG_LEVEL_VALUES[level];
     if (v > highestLogLevelValue) highestLogLevelValue = v;
   }
+  if (highestLogLevelValue === -Infinity) {
+    return false;
+  }
 
   const targetLevelValue = LOG_LEVEL_VALUES[targetLevel];
   return targetLevelValue >= highestLogLevelValue;
