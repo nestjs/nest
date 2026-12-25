@@ -586,7 +586,10 @@ describe('ExpressAdapter', () => {
         expressAdapter.reply(response, file);
 
         expect(errorHandler).toHaveBeenCalledWith(error, response);
-        expect(response.setHeader).not.toHaveBeenCalled();
+        expect(response.setHeader).toHaveBeenCalledExactlyOnceWith(
+          'Content-Type',
+          'text/plain; charset=utf-8',
+        );
       });
 
       it('should report a source destroyed before the reply without an error to the error handler', async () => {
@@ -605,7 +608,10 @@ describe('ExpressAdapter', () => {
           expect.objectContaining({ code: 'ERR_STREAM_PREMATURE_CLOSE' }),
           response,
         );
-        expect(response.setHeader).not.toHaveBeenCalled();
+        expect(response.setHeader).toHaveBeenCalledExactlyOnceWith(
+          'Content-Type',
+          'text/plain; charset=utf-8',
+        );
       });
 
       it.each(['get', 'head'] as const)(
@@ -667,7 +673,8 @@ describe('ExpressAdapter', () => {
           const { headers } = await request(expressAdapter.getInstance())
             .get('/')
             .timeout(2000)
-            .expect(400, 'Bad Request');
+            .expect(400, 'Bad Request')
+            .expect('Content-Type', 'text/plain; charset=utf-8');
           expect(headers['content-disposition']).toBeUndefined();
           expect(headers['content-encoding']).toBeUndefined();
         },

@@ -199,6 +199,9 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       const earlyError = getEarlyStreamError(body.getStream());
       if (earlyError) {
         this.removeContentHeaders(response);
+        if (!response.headersSent) {
+          response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        }
         this.removeTrailerHeader(response);
         return body.errorHandler(earlyError, response);
       }
