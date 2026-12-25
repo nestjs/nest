@@ -329,6 +329,29 @@ describe('HttpException', () => {
       const error = new HttpException({ foo: 'bar' }, 400);
       expect(error.message).toBe('Http Exception');
     });
+
+    it('should keep one-letter words of the constructor name', () => {
+      const error = new ImATeapotException({ foo: 'bar' });
+      expect(error.message).toBe('Im A Teapot Exception');
+    });
+
+    it('should keep acronyms of the constructor name', () => {
+      class HTTPProxyException extends HttpException {}
+      class OAuthException extends HttpException {}
+
+      expect(new HTTPProxyException({}, 502).message).toBe(
+        'HTTP Proxy Exception',
+      );
+      expect(new OAuthException({}, 401).message).toBe('O Auth Exception');
+    });
+
+    it('should keep a lowercase first word of the constructor name', () => {
+      class paymentFailedException extends HttpException {}
+
+      expect(new paymentFailedException({}, 402).message).toBe(
+        'payment Failed Exception',
+      );
+    });
   });
 
   describe('initName', () => {
