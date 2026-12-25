@@ -729,6 +729,7 @@ export class RouterExecutionContext {
               disconnected = true;
             },
             handlerObservable$,
+            isResponseHandled,
           );
           result = result.pipe(
             // What it emits waits for it to complete. Without interceptors, it
@@ -932,7 +933,8 @@ export class RouterExecutionContext {
   }
 
   /**
-   * Emits once the client connection closes, or right away if it already has.
+   * Emits when the connection closes or middleware finishes the response.
+   * A handler using @Res() or @Next() can keep working after sending its reply.
    * With interceptors, watching starts only once the route handler itself
    * produces an Observable, and starts over each time it does (e.g. on a
    * retry). Picks the close source the same way `RouterResponseController#sse()`
@@ -943,12 +945,11 @@ export class RouterExecutionContext {
     res: any,
     onDisconnect: () => void,
     handlerObservable$?: HandlerObservableNotifier,
+    isResponseHandled = false,
   ): Observable<void> {
     const watch = (subscriber: Subscriber<void>) => {
-      const source = pickCloseSource(
-        (req?.raw ?? req)?.socket,
-        res?.raw ?? res,
-      );
+      const response = res?.raw ?? res;
+      const source = pickCloseSource((req?.raw ?? req)?.socket, response);
       if (!source) {
         return;
       }
@@ -956,11 +957,19 @@ export class RouterExecutionContext {
         onDisconnect();
         subscriber.next();
       };
-      if (source.destroyed) {
+      if (source.destroyed || (!isResponseHandled && response?.writableEnded)) {
         disconnect();
         return;
       }
-      return onceClosed(source, disconnect);
+      const stopWaiting = onceClosed(source, disconnect);
+      if (isResponseHandled || !(response instanceof Stream)) {
+        return stopWaiting;
+      }
+      response.once('finish', disconnect);
+      return () => {
+        stopWaiting();
+        response.removeListener('finish', disconnect);
+      };
     };
     if (!handlerObservable$) {
       return new Observable(watch);
