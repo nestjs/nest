@@ -2,7 +2,13 @@ import { Logger, RequestMethod } from '@nestjs/common';
 import { loadPackage } from '@nestjs/common/utils/load-package.util.js';
 import * as microservicesPackage from '@nestjs/microservices';
 import { MicroserviceOptions } from '@nestjs/microservices';
+import { once } from 'events';
+import { readFileSync } from 'fs';
 import { createServer } from 'http';
+import { createServer as createHttpsServer } from 'https';
+import { connect } from 'net';
+import { fileURLToPath } from 'url';
+import { connect as tlsConnect } from 'tls';
 import { ApplicationConfig } from '../application-config.js';
 import { MESSAGES } from '../constants.js';
 import { CookieSigner } from '../helpers/cookies/cookie-signer.js';
@@ -407,6 +413,61 @@ describe('NestApplication', () => {
         await instance.close();
 
         expect(timeouts).toEqual([keepAliveTimeout, expected]);
+      },
+    );
+
+    const readTlsFile = (name: string) =>
+      readFileSync(
+        fileURLToPath(
+          new URL(
+            `../../../integration/microservices/src/tcp-tls/${name}`,
+            import.meta.url,
+          ),
+        ),
+      );
+
+    it.each([
+      ['http', () => createServer(), 'connection', connect],
+      [
+        'https',
+        () =>
+          createHttpsServer({
+            key: readTlsFile('privkey.pem'),
+            cert: readTlsFile('ca.cert.pem'),
+          }),
+        'secureConnection',
+        (port: number, host: string) =>
+          tlsConnect({ port, host, rejectUnauthorized: false }),
+      ],
+    ])(
+      'should not wait for a connection that has not sent a request (%s)',
+      async (_, createHttpServer, connectionEvent, connectTo) => {
+        const server = createHttpServer();
+        const httpAdapter = new NoopHttpAdapter(server);
+        httpAdapter.setHttpServer(server);
+        httpAdapter.close = () => new Promise(resolve => server.close(resolve));
+
+        const applicationConfig = new ApplicationConfig();
+        const container = new NestContainer(applicationConfig);
+        container.setHttpAdapter(httpAdapter);
+        const instance = new NestApplication(
+          container,
+          httpAdapter,
+          applicationConfig,
+          new GraphInspector(container),
+          {},
+        );
+        await instance.listen(0, '127.0.0.1');
+        const connected = once(server, connectionEvent);
+        const client = connectTo(server.address().port, '127.0.0.1');
+        client.on('error', () => {});
+
+        try {
+          await connected;
+          await instance.close();
+        } finally {
+          client.destroy();
+        }
       },
     );
 
