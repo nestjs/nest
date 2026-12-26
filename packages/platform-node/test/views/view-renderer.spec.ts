@@ -167,6 +167,81 @@ describe('ViewRenderer', () => {
       );
     });
 
+    it('should give handlebars the partials in its options, as @fastify/view does', async () => {
+      write('views/index.hbs', '{{> header}} {{name}}');
+      write('views/partials/header.hbs', '<h1>{{> title}}</h1>');
+      write('views/partials/title.hbs', 'Hello {{name}}!');
+      renderer.setEngine({
+        engine: { handlebars },
+        root: views,
+        options: {
+          partials: {
+            header: 'partials/header.hbs',
+            title: 'partials/title.hbs',
+          },
+        },
+      });
+
+      await expect(renderer.render('index', { name: 'Nest' })).resolves.toBe(
+        '<h1>Hello Nest!</h1> Nest',
+      );
+    });
+
+    it('should compile the handlebars partials with the options of the engine', async () => {
+      write('views/index.hbs', '{{> name}}');
+      write('views/name.hbs', '{{name}}');
+      renderer.setEngine({
+        engine: { handlebars },
+        root: views,
+        options: { noEscape: true, partials: { name: 'name.hbs' } },
+      });
+
+      await expect(
+        renderer.render('index', { name: '<b>Nest</b>' }),
+      ).resolves.toBe('<b>Nest</b>');
+    });
+
+    it('should look for the handlebars partials in every views directory', async () => {
+      const other = join(dir, 'other-views');
+      write('views/index.hbs', '{{> footer}}');
+      write('other-views/footer.hbs', 'footer');
+      renderer.setEngine({
+        engine: { handlebars },
+        root: [views, other],
+        options: { partials: { footer: 'footer.hbs' } },
+      });
+
+      await expect(renderer.render('index')).resolves.toBe('footer');
+    });
+
+    it('should keep the partials registered on handlebars itself', async () => {
+      write('views/index.hbs', '{{> header}} {{> footer}}');
+      write('views/footer.hbs', 'footer');
+      const engine = handlebars.create();
+      engine.registerPartial('header', 'header');
+      renderer.setEngine({
+        engine: { handlebars: engine },
+        root: views,
+        options: { partials: { footer: 'footer.hbs' } },
+      });
+
+      await expect(renderer.render('index')).resolves.toBe('header footer');
+      expect(Object.keys(engine.partials)).toEqual(['header']);
+    });
+
+    it('should reject when the file of a handlebars partial does not exist', async () => {
+      write('views/index.hbs', '{{> header}}');
+      renderer.setEngine({
+        engine: { handlebars },
+        root: views,
+        options: { partials: { header: 'missing.hbs' } },
+      });
+
+      await expect(renderer.render('index')).rejects.toThrow(
+        'Failed to lookup view "missing.hbs"',
+      );
+    });
+
     it('should call a function engine with the file, the data and a callback', async () => {
       const file = write('views/index.fn');
       const engine = vi.fn(
@@ -821,6 +896,30 @@ describe('ViewRenderer', () => {
       await expect(renderer.render('index', { name: 'Nest' })).resolves.toBe(
         'second Nest',
       );
+    });
+
+    it('should pick up the changes of a handlebars partial with production: false only', async () => {
+      const options = { partials: { header: 'header.hbs' } };
+      write('views/index.hbs', '{{> header}}');
+      write('views/header.hbs', 'first');
+      const cached = new ViewRenderer();
+      for (const [viewRenderer, production] of [
+        [renderer, false],
+        [cached, true],
+      ] as const) {
+        viewRenderer.setEngine({
+          engine: { handlebars },
+          root: views,
+          options,
+          production,
+        });
+        await expect(viewRenderer.render('index')).resolves.toBe('first');
+      }
+
+      write('views/header.hbs', 'second');
+
+      await expect(renderer.render('index')).resolves.toBe('second');
+      await expect(cached.render('index')).resolves.toBe('first');
     });
 
     it('should cache when NODE_ENV is "production" by default', async () => {
