@@ -1,4 +1,5 @@
 import type { INestApplication } from '@nestjs/common';
+import { once } from 'events';
 import {
   createServer,
   get,
@@ -113,6 +114,25 @@ describe.each(adapters('express', 'fastify', 'node'))(
         }
       });
     }
+
+    it('should answer a request pipelined after a HEAD request to an SSE route', async () => {
+      const { port } = new URL(baseUrl);
+      const socket = connect(Number(port), '127.0.0.1');
+      let text = '';
+      socket.setEncoding('latin1');
+      socket.on('data', chunk => (text += chunk));
+      socket.setTimeout(5000, () => socket.destroy());
+      const closed = once(socket, 'close');
+      socket.write(
+        'HEAD /response/events HTTP/1.1\r\nHost: localhost\r\n\r\n' +
+          'GET /response HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+      );
+      await closed;
+
+      expect(text).toMatch(/content-type: text\/event-stream/i);
+      expect(text).toContain('\r\n\r\nHTTP/1.1 202');
+      expect(text).toContain('hello');
+    });
 
     describe('a web Response', () => {
       it('should send its status, headers and body', async () => {

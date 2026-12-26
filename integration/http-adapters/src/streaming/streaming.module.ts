@@ -19,6 +19,7 @@ import {
   Post,
   Req,
   Res,
+  Sse,
   StreamableFile,
   UseFilters,
   UseGuards,
@@ -29,7 +30,7 @@ import { Exclude } from 'class-transformer';
 import { createReadStream } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { delay, from, map, Observable, of, tap } from 'rxjs';
+import { delay, from, map, NEVER, Observable, of, tap } from 'rxjs';
 import { Readable } from 'stream';
 
 const encoder = new TextEncoder();
@@ -248,6 +249,11 @@ class ThrowingInterceptor implements NestInterceptor {
 
 @Controller('response')
 export class ResponseController {
+  @Sse('events')
+  events() {
+    return NEVER;
+  }
+
   @Get()
   plain() {
     return new Response('hello', {
