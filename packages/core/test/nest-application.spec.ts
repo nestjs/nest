@@ -465,6 +465,7 @@ describe('NestApplication', () => {
         try {
           await connected;
           await instance.close();
+          await vi.waitFor(() => expect(instance['connections'].size).toBe(0));
         } finally {
           client.destroy();
         }
