@@ -14,6 +14,7 @@ import {
   type WebSocketAdapter,
 } from '@nestjs/common';
 import { iterate } from 'iterare';
+import type { Socket } from 'net';
 import { platform } from 'os';
 import { Server as TlsServer } from 'tls';
 import { AbstractHttpAdapter } from './adapters/index.js';
@@ -53,6 +54,9 @@ import { resolveSecurityHeaders } from './security/security-headers.js';
 // than the few seconds after which browsers reconnect an `EventSource`
 const SHUTDOWN_KEEP_ALIVE_TIMEOUT = 1_000;
 
+// How often a closing application looks for connections nobody has used yet
+const UNUSED_CONNECTIONS_CHECK_INTERVAL = 100;
+
 /**
  * @publicApi
  */
@@ -72,6 +76,7 @@ export class NestApplication
   private readonly routesResolver: Resolver;
   private readonly microservices: any[] = [];
   private httpServer: any;
+  private readonly connections = new Set<Socket>();
   private isListening = false;
   private isWsModuleRegistered = false;
   private readonly enabledSecurityFeatures = new Set<string>();
@@ -113,6 +118,20 @@ export class NestApplication
     // Before the gateways, as closing a Socket.IO server also closes the HTTP
     // server it is attached to
     this.shortenKeepAlive();
+    const unusedConnectionsCheck = setInterval(
+      () => this.closeUnusedConnections(),
+      UNUSED_CONNECTIONS_CHECK_INTERVAL,
+    );
+    try {
+      await this.closeServers();
+    } finally {
+      clearInterval(unusedConnectionsCheck);
+    }
+    this.isListening = false;
+    this.container.getHttpAdapterHostRef().listening = false;
+  }
+
+  private async closeServers() {
     await this.socketModule?.close();
     await this.microservicesModule?.close();
     // The HTTP server waits for the requests still running, so the connected
@@ -125,8 +144,32 @@ export class NestApplication
       }),
     );
     await Promise.all([this.httpAdapter?.close(), microservicesClosed]);
-    this.isListening = false;
-    this.container.getHttpAdapterHostRef().listening = false;
+  }
+
+  /**
+   * Before Node.js 26.4, closing an HTTP server closes its idle connections, but
+   * not those that have yet to send a first request (e.g. the ones browsers open
+   * in advance), and waits for them for as long as their clients keep them open.
+   */
+  private closeUnusedConnections() {
+    if (this.httpServer?.listening !== false) {
+      return;
+    }
+    for (const socket of this.connections) {
+      if (socket.bytesRead === 0) {
+        socket.destroy();
+      }
+    }
+  }
+
+  private trackConnections() {
+    const track = (socket: Socket) => {
+      this.connections.add(socket);
+      socket.once('close', () => this.connections.delete(socket));
+    };
+    this.httpServer?.on?.('connection', track);
+    // The socket above has read the TLS handshake, this one only what follows
+    this.httpServer?.on?.('secureConnection', track);
   }
 
   /**
@@ -155,6 +198,7 @@ export class NestApplication
 
   public registerHttpServer() {
     this.httpServer = this.createServer();
+    this.trackConnections();
   }
 
   public getUnderlyingHttpServer<T>(): T {
