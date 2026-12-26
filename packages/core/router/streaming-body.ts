@@ -186,9 +186,14 @@ export function inferContentType(value: unknown): string {
  * `Content-Length` of the encoded body in place. `Set-Cookie` is left out, as
  * only `getSetCookie()` tells its values apart in every implementation.
  */
-export function getWebResponseHeaders(response: Response): [string, string][] {
+export function getWebResponseHeaders(
+  response: Response,
+  isHeadResponse = false,
+): [string, string][] {
   const isFetched = response.type !== 'default';
-  const isDecoded = isFetched && response.headers.has('content-encoding');
+  // A fetched HEAD response has no body for fetch() to decode.
+  const isDecoded =
+    isFetched && !isHeadResponse && response.headers.has('content-encoding');
   const headers: [string, string][] = [];
   response.headers.forEach((value, name) => {
     const isDropped =

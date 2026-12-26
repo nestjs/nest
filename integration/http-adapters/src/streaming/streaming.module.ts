@@ -382,6 +382,11 @@ export class ResponseController {
     return fetch(streaming.upstreamUrl);
   }
 
+  @Head('fetched-head')
+  fetchedHead() {
+    return fetch(streaming.upstreamUrl, { method: 'HEAD' });
+  }
+
   @Get('fetched-missing')
   fetchedMissing() {
     return fetch(`${streaming.upstreamUrl}/missing`);
