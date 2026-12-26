@@ -10,6 +10,7 @@ import type { MockInstance } from 'vitest';
 import {
   ENTRY_PROVIDER_WATERMARK,
   PARAMTYPES_METADATA,
+  PROPERTY_DEPS_METADATA,
 } from '@nestjs/common/constants.js';
 import { Inject } from '../../../common/decorators/core/inject.decorator.js';
 import { Injectable } from '../../../common/decorators/core/injectable.decorator.js';
@@ -2307,6 +2308,17 @@ describe('Injector', () => {
         expect.objectContaining({ contextId, inquirer }),
       );
     });
+
+    it('should return early when wrapper has no enhancers', async () => {
+      const contextId = { id: 1 };
+      const wrapper = new InstanceWrapper();
+      const loadInstanceStub = vi.spyOn(injector, 'loadInstance');
+
+      await injector.loadEnhancersPerContext(wrapper, contextId);
+      await injector.loadEnhancersPerContext(wrapper, contextId, wrapper, []);
+
+      expect(loadInstanceStub).not.toHaveBeenCalled();
+    });
   });
 
   describe('loadCtorMetadata', () => {
@@ -2414,6 +2426,107 @@ describe('Injector', () => {
         expect(callback).not.toHaveBeenCalled();
       });
     });
+
+    it('should invoke callback with empty args for empty constructor dependencies and reflect in-place metadata or inject mutations', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class Dep {}
+
+      @Injectable({ scope: Scope.REQUEST })
+      class DynamicHost {}
+
+      const container = new NestContainer();
+      const { moduleRef } = (await container.addModule(
+        class TestModule {},
+        [],
+      ))!;
+      moduleRef.addProvider(Dep);
+      moduleRef.addProvider(DynamicHost);
+
+      const classWrapper = moduleRef.providers.get(DynamicHost)!;
+      const callback = vi.fn();
+
+      await injector.resolveConstructorParams(
+        classWrapper,
+        moduleRef,
+        undefined,
+        callback,
+        { contextId: { id: 1 } },
+      );
+      expect(callback).toHaveBeenNthCalledWith(1, [], 0);
+
+      // Adding param metadata in place after an empty resolution must still take effect
+      Reflect.defineMetadata(PARAMTYPES_METADATA, [Dep], DynamicHost);
+      await injector.resolveConstructorParams(
+        classWrapper,
+        moduleRef,
+        undefined,
+        callback,
+        { contextId: { id: 2 } },
+      );
+      expect(callback).toHaveBeenNthCalledWith(2, [expect.any(Dep)], 1);
+
+      // Mutating a factory inject array in place after an empty resolution must also take effect
+      const inject: any[] = [];
+      const factoryWrapper = new InstanceWrapper({
+        name: 'DynamicFactory',
+        metatype: (...args: unknown[]) => args,
+        inject,
+        scope: Scope.REQUEST,
+      });
+      await injector.resolveConstructorParams(
+        factoryWrapper,
+        moduleRef,
+        inject,
+        callback,
+        { contextId: { id: 3 } },
+      );
+      expect(callback).toHaveBeenNthCalledWith(3, [], 0);
+
+      inject.push(Dep);
+      await injector.resolveConstructorParams(
+        factoryWrapper,
+        moduleRef,
+        inject,
+        callback,
+        { contextId: { id: 4 } },
+      );
+      expect(callback).toHaveBeenNthCalledWith(4, [expect.any(Dep)], 1);
+    });
+
+    it('should release detached wrappers when constructor dependencies are empty', async () => {
+      class EmptyHost {}
+
+      const container = new NestContainer();
+      const { moduleRef } = (await container.addModule(
+        class TestModule {},
+        [],
+      ))!;
+      const wrapper = new InstanceWrapper({
+        name: 'EmptyHost',
+        metatype: EmptyHost,
+      });
+      const parentInquirer = new InstanceWrapper({ name: 'ParentInquirer' });
+      wrapper.detachFromDependencies();
+      parentInquirer.detachFromDependencies();
+
+      const wrapperDetachSpy = vi.spyOn(wrapper, 'detachFromDependencies');
+      const parentDetachSpy = vi.spyOn(
+        parentInquirer,
+        'detachFromDependencies',
+      );
+
+      await injector.resolveConstructorParams(
+        wrapper,
+        moduleRef,
+        undefined,
+        () => {},
+        { contextId: { id: 1 } },
+        parentInquirer,
+      );
+
+      expect(wrapperDetachSpy).toHaveBeenCalledOnce();
+      expect(parentDetachSpy).toHaveBeenCalledOnce();
+    });
   });
 
   describe('resolveProperties', () => {
@@ -2504,6 +2617,150 @@ describe('Injector', () => {
           }),
         ).rejects.toBe(error);
       });
+    });
+
+    it('should return an empty array for classes without property dependencies and reflect in-place metadata updates', async () => {
+      class DynamicHost {}
+
+      const container = new NestContainer();
+      const { moduleRef } = (await container.addModule(
+        class TestModule {},
+        [],
+      ))!;
+      moduleRef.addProvider({ provide: 'DEP', useValue: 'resolved-value' });
+      const wrapper = new InstanceWrapper({
+        name: 'DynamicHost',
+        metatype: DynamicHost,
+      });
+
+      expect(
+        await injector.resolveProperties(wrapper, moduleRef, undefined, {
+          contextId: { id: 1 },
+        }),
+      ).toEqual([]);
+
+      // Adding property metadata in place after an empty resolution must still take effect
+      Reflect.defineMetadata(
+        PROPERTY_DEPS_METADATA,
+        [{ key: 'prop', type: 'DEP' }],
+        DynamicHost,
+      );
+      const resolved = await injector.resolveProperties(
+        wrapper,
+        moduleRef,
+        undefined,
+        { contextId: { id: 2 } },
+      );
+
+      expect(resolved).toEqual([
+        expect.objectContaining({ key: 'prop', instance: 'resolved-value' }),
+      ]);
+    });
+
+    it('should release detached wrappers when property dependencies are empty', async () => {
+      class EmptyHost {}
+
+      const container = new NestContainer();
+      const { moduleRef } = (await container.addModule(
+        class TestModule {},
+        [],
+      ))!;
+      const wrapper = new InstanceWrapper({
+        name: 'EmptyHost',
+        metatype: EmptyHost,
+      });
+      const parentInquirer = new InstanceWrapper({ name: 'ParentInquirer' });
+      wrapper.detachFromDependencies();
+      parentInquirer.detachFromDependencies();
+
+      const wrapperDetachSpy = vi.spyOn(wrapper, 'detachFromDependencies');
+      const parentDetachSpy = vi.spyOn(
+        parentInquirer,
+        'detachFromDependencies',
+      );
+
+      expect(
+        await injector.resolveProperties(
+          wrapper,
+          moduleRef,
+          undefined,
+          { contextId: { id: 1 } },
+          parentInquirer,
+        ),
+      ).toEqual([]);
+      expect(wrapperDetachSpy).toHaveBeenCalledOnce();
+      expect(parentDetachSpy).toHaveBeenCalledOnce();
+    });
+
+    it('should resolve a 500-level acyclic request-scoped property dependency chain without overflowing the call stack', async () => {
+      interface ChainNodeInstance {
+        readonly level: number;
+        next?: ChainNodeInstance;
+      }
+
+      const depth = 500;
+      const container = new NestContainer();
+      const { moduleRef } = (await container.addModule(
+        class DeepChainModule {},
+        [],
+      ))!;
+
+      const classes: Array<Type<ChainNodeInstance>> = [];
+      for (let i = 0; i < depth; i++) {
+        @Injectable({ scope: Scope.REQUEST })
+        class ChainNode implements ChainNodeInstance {
+          public readonly level = i;
+          public next?: ChainNodeInstance;
+        }
+        Object.defineProperty(ChainNode, 'name', { value: `ChainNode_${i}` });
+        if (i > 0) {
+          Inject(classes[i - 1])(ChainNode.prototype, 'next');
+        }
+        classes.push(ChainNode);
+        moduleRef.addProvider(ChainNode);
+      }
+
+      const topClass = classes[depth - 1];
+      const topWrapper = moduleRef.providers.get(topClass)!;
+
+      // First request populates propertiesMetadata; second request takes the
+      // cached metadata path where synchronous empty-ctor recursion overflows
+      // the call stack if resolveConstructorParams lacks a microtask boundary.
+      for (const contextId of [{ id: 1 }, { id: 2 }]) {
+        await injector.loadInstance(
+          topWrapper,
+          moduleRef.providers,
+          moduleRef,
+          {
+            contextId,
+          },
+        );
+
+        let node = topWrapper.getInstanceByContextId(contextId).instance as
+          ChainNodeInstance | undefined;
+        let count = 0;
+        while (node) {
+          expect(node.level).toBe(depth - 1 - count);
+          node = node.next;
+          count++;
+        }
+        expect(count).toBe(depth);
+      }
+    });
+  });
+
+  describe('reflectProperties', () => {
+    it('should throw when PROPERTY_DEPS_METADATA is a non-array truthy object', () => {
+      class InvalidMetadataHost {}
+      Reflect.defineMetadata(
+        PROPERTY_DEPS_METADATA,
+        { invalid: true },
+        InvalidMetadataHost,
+      );
+
+      expect(() => injector.reflectProperties(InvalidMetadataHost)).toThrow(
+        TypeError,
+      );
     });
   });
 
@@ -2682,6 +2939,31 @@ describe('Injector', () => {
       expect(() => injector.getFactoryProviderDependencies(wrapper)).toThrow(
         UndefinedDependencyException,
       );
+    });
+
+    it('should iterate a custom Array subclass overriding Symbol.iterator even when length is 0', () => {
+      class FixtureDep1 {}
+      class FixtureDep2 {}
+
+      class CustomInjectArray extends Array<any> {
+        *[Symbol.iterator]() {
+          yield FixtureDep1;
+          yield { token: FixtureDep2, optional: true };
+        }
+      }
+
+      const inject = new CustomInjectArray();
+      expect(inject.length).toBe(0);
+
+      const wrapper = new InstanceWrapper({
+        name: 'CUSTOM_ITERABLE_FACTORY',
+        inject,
+      });
+      const [dependencies, optionalDependenciesIds] =
+        injector.getFactoryProviderDependencies(wrapper);
+
+      expect(dependencies).toEqual([FixtureDep1, FixtureDep2]);
+      expect(optionalDependenciesIds).toEqual([1]);
     });
   });
 

@@ -296,12 +296,15 @@ export class Injector {
         this.applyProperties(instance, properties);
 
         // Count property dependencies too, so their hooks run first
-        const propertiesDepth = Math.max(
-          0,
-          ...(wrapper.getPropertiesMetadata() ?? []).map(
-            property => property.wrapper.hierarchyLevel,
-          ),
-        );
+        let propertiesDepth = 0;
+        const propertiesMetadata = wrapper.getPropertiesMetadata();
+        if (propertiesMetadata?.length) {
+          for (const property of propertiesMetadata) {
+            if (property.wrapper.hierarchyLevel > propertiesDepth) {
+              propertiesDepth = property.wrapper.hierarchyLevel;
+            }
+          }
+        }
         wrapper.hierarchyLevel = Math.max(depth, propertiesDepth) + 1;
         wrapper.initTime = this.getNowTimestamp() - t0;
         settlementSignal.complete();
@@ -477,6 +480,14 @@ export class Injector {
       ? this.getFactoryProviderDependencies(wrapper)
       : this.getClassDependencies(wrapper);
 
+    if (!dependencies.length) {
+      // Preserve the microtask yield of Promise.all([]) for forwardRef/hook ordering.
+      await undefined;
+      this.releaseDetachedWrappers(wrapper, parentInquirer);
+      await callback([], 0);
+      return;
+    }
+
     const paramBarrier = new Barrier(dependencies.length);
     let isResolved = true;
     let depth = 0;
@@ -639,6 +650,10 @@ export class Injector {
     wrapper: InstanceWrapper<T>,
   ): [InjectorDependency[], number[]] {
     const optionalDependenciesIds: number[] = [];
+    const inject = wrapper.inject;
+    if (!inject) {
+      return [[], optionalDependenciesIds];
+    }
 
     /**
      * Same as the internal utility function `isOptionalFactoryDependency` from `@nestjs/common`.
@@ -685,7 +700,6 @@ export class Injector {
       }
       return item;
     };
-    const inject = wrapper.inject ?? [];
     const dependencies = Array.from(inject, mapFactoryProviderInjectArray);
     return [dependencies, optionalDependenciesIds];
   }
@@ -1134,6 +1148,12 @@ export class Injector {
       );
     }
     const properties = this.reflectProperties(wrapper.metatype as Type<any>);
+    if (!properties.length) {
+      // Preserve the microtask yield of Promise.all([]) for lifecycle hierarchy ordering.
+      await undefined;
+      this.releaseDetachedWrappers(wrapper, parentInquirer);
+      return [];
+    }
     const propertyBarrier = new Barrier(properties.length);
     const loads = properties.map(async (item: PropertyDependency) => {
       let isFound = false;
@@ -1236,7 +1256,10 @@ export class Injector {
   }
 
   public reflectProperties<T>(type: Type<T>): PropertyDependency[] {
-    const properties = Reflect.getMetadata(PROPERTY_DEPS_METADATA, type) || [];
+    const properties = Reflect.getMetadata(PROPERTY_DEPS_METADATA, type);
+    if (!properties || (Array.isArray(properties) && properties.length === 0)) {
+      return [];
+    }
     const optionalKeys: string[] =
       Reflect.getMetadata(OPTIONAL_PROPERTY_DEPS_METADATA, type) || [];
 
@@ -1251,12 +1274,15 @@ export class Injector {
     instance: T,
     properties: PropertyDependency[],
   ): void {
-    if (!isObject(instance)) {
+    if (!properties?.length || !isObject(instance)) {
       return;
     }
-    iterate(properties)
-      .filter(item => !isNil(item.instance))
-      .forEach(item => (instance[item.key] = item.instance));
+    for (let i = 0; i < properties.length; i++) {
+      const item = properties[i];
+      if (!isNil(item.instance)) {
+        instance[item.key] = item.instance;
+      }
+    }
   }
 
   public async instantiateClass<T = any>(
@@ -1359,19 +1385,28 @@ export class Injector {
     wrapper: InstanceWrapper,
     ctx: ContextId,
     inquirer?: InstanceWrapper,
-    enhancers: InstanceWrapper[] = wrapper.getEnhancersMetadata() || [],
+    enhancers?: InstanceWrapper[],
   ) {
     if (ctx === STATIC_CONTEXT) {
       return;
     }
-    await this.loadEnhancers(ctx, inquirer, enhancers);
+    await this.loadEnhancers(
+      ctx,
+      inquirer,
+      enhancers ?? wrapper.getEnhancersMetadata(),
+    );
   }
 
   private async loadEnhancers(
     ctx: ContextId,
     inquirer: InstanceWrapper | undefined,
-    enhancers: InstanceWrapper[],
+    enhancers?: InstanceWrapper[],
   ) {
+    if (!enhancers?.length) {
+      // Preserve the microtask yield of Promise.all([]) for concurrent resolution ordering.
+      await undefined;
+      return;
+    }
     const loadEnhancer = (item: InstanceWrapper) => {
       const hostModule = item.host!;
       return this.loadInstance(
@@ -1410,11 +1445,16 @@ export class Injector {
       throw err;
     }
     this.releaseDetachedWrappers(inquirer, parentInquirer);
+    const resolutionContext = this.createResolutionContext(
+      contextId,
+      inquirer,
+      inquirerId,
+    );
     return hosts.map((item, index) => {
       const dependency = metadata[index];
       const effectiveInquirerId = this.getEffectiveInquirerId(
         dependency,
-        this.createResolutionContext(contextId, inquirer, inquirerId),
+        resolutionContext,
         parentInquirer,
       );
 
@@ -1465,10 +1505,15 @@ export class Injector {
       throw err;
     }
     this.releaseDetachedWrappers(inquirer, parentInquirer);
+    const resolutionContext = this.createResolutionContext(
+      contextId,
+      inquirer,
+      inquirerId,
+    );
     return dependenciesHosts.map(({ key, host }, index) => {
       const effectiveInquirerId = this.getEffectiveInquirerId(
         metadata[index].wrapper,
-        this.createResolutionContext(contextId, inquirer, inquirerId),
+        resolutionContext,
         parentInquirer,
       );
 
