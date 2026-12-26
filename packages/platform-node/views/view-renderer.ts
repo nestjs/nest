@@ -25,9 +25,11 @@ import {
  * `renderFile()` or a `compile()` function works (ejs, pug, handlebars, eta,
  * ...). nunjucks renders through an `Environment` over the views directories,
  * so its includes and layouts resolve there, and `options.onConfigure(env)`
- * can add filters and globals to it, as with `@fastify/view`. An
- * Express-style engine name works too: `app.setViewEngine('ejs')`, with the
- * directory set through `app.setBaseViewsDir()`.
+ * can add filters and globals to it, as with `@fastify/view`.
+ * `options.partials` gives handlebars its partials, also as there: their names
+ * mapped to their files in the views directories. An Express-style engine name
+ * works too: `app.setViewEngine('ejs')`, with the directory set through
+ * `app.setBaseViewsDir()`.
  *
  * @publicApi
  */
@@ -98,6 +100,14 @@ function isEjsModule(module: any): boolean {
     module.renderFile === module.__express &&
     typeof module.resolveInclude === 'function'
   );
+}
+
+/**
+ * Whether the engine module is handlebars (or an instance its `create()`
+ * returns), whose templates take their partials when they render.
+ */
+function isHandlebarsModule(module: any): boolean {
+  return typeof module?.registerPartial === 'function';
 }
 
 function promisify(
@@ -252,13 +262,30 @@ export class ViewRenderer {
       return data => promisify(callback => env.render(name, data, callback));
     }
     if (typeof module.compile === 'function') {
-      const template = module.compile(await readFile(file, 'utf8'), {
-        ...this.engineOptions,
-        filename: file,
-      });
+      const compile = async (path: string) =>
+        module.compile(await readFile(path, 'utf8'), {
+          ...this.engineOptions,
+          filename: path,
+        });
+      const template = await compile(file);
+      // Handlebars ignores the partials given to compile(). Its templates take
+      // them, rather than the module, which others may render with too
+      const partials =
+        this.engineOptions.partials && isHandlebarsModule(module)
+          ? Object.fromEntries(
+              await Promise.all(
+                Object.entries<string>(this.engineOptions.partials).map(
+                  async ([name, path]) => [
+                    name,
+                    await compile(await this.resolveFile(path, extension)),
+                  ],
+                ),
+              ),
+            )
+          : undefined;
       // An Eta template runs with its instance as "this", and finds relative
       // includes from the file in its options
-      return data => template.call(module, data, { filepath: file });
+      return data => template.call(module, data, { filepath: file, partials });
     }
     if (typeof module.renderFile === 'function') {
       return data =>
