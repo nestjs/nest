@@ -352,6 +352,16 @@ describe('HttpException', () => {
         'payment Failed Exception',
       );
     });
+
+    it('should fallback to "Error" when the constructor name has no word boundary', () => {
+      class HTTP extends HttpException {}
+      class ie extends HttpException {}
+      class e1 extends HttpException {}
+
+      expect(new HTTP({}, 400).message).toBe('Error');
+      expect(new ie({}, 400).message).toBe('Error');
+      expect(new e1({}, 400).message).toBe('Error');
+    });
   });
 
   describe('initName', () => {

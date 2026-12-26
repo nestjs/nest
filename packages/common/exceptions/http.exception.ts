@@ -105,12 +105,14 @@ export class HttpException extends IntrinsicException {
     } else if (isObject(this.response) && isString(this.response.message)) {
       this.message = this.response.message;
     } else if (this.constructor) {
-      // Words of the class name: an acronym ("HTTP"), a word ("Proxy", also
-      // one that is not capitalized) or a number
-      this.message =
-        this.constructor.name
-          .match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g)
-          ?.join(' ') ?? 'Error';
+      // A name with no word boundary (a minified name such as "ie", or "WS")
+      // gives "Error". Otherwise the message is the words of the name: an
+      // acronym ("HTTP"), a word ("Proxy", also one that is not capitalized)
+      // or a number
+      const { name } = this.constructor;
+      this.message = /[A-Z][a-z]/.test(name)
+        ? name.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g)!.join(' ')
+        : 'Error';
     }
   }
 

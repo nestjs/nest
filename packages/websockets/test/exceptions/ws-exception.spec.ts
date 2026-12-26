@@ -26,12 +26,21 @@ describe('WsException', () => {
       });
     });
     describe('and class name cannot be split into words', () => {
-      class _ extends WsException {}
+      class WS extends WsException {}
       const error = { test: true };
-      const instance = new _(error);
+      const instance = new WS(error);
 
       it('should fallback error message to "Error"', () => {
         expect(instance.message).toEqual('Error');
+      });
+    });
+    describe('and class name is minified', () => {
+      class ie extends WsException {}
+      class e1 extends WsException {}
+
+      it('should fallback error message to "Error"', () => {
+        expect(new ie({ test: true }).message).toEqual('Error');
+        expect(new e1({ test: true }).message).toEqual('Error');
       });
     });
     describe('and class name has an acronym or a one-letter word', () => {

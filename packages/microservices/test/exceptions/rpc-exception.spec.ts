@@ -26,12 +26,21 @@ describe('RpcException', () => {
       });
     });
     describe('and class name cannot be split into words', () => {
-      class _ extends RpcException {}
+      class RPC extends RpcException {}
       const error = { test: true };
-      const instance = new _(error);
+      const instance = new RPC(error);
 
       it('should fallback error message to "Error"', () => {
         expect(instance.message).toEqual('Error');
+      });
+    });
+    describe('and class name is minified', () => {
+      class ie extends RpcException {}
+      class e1 extends RpcException {}
+
+      it('should fallback error message to "Error"', () => {
+        expect(new ie({ test: true }).message).toEqual('Error');
+        expect(new e1({ test: true }).message).toEqual('Error');
       });
     });
     describe('and class name has an acronym or a one-letter word', () => {
