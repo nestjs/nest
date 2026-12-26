@@ -86,8 +86,8 @@ await app.listen(3000);
 
 ## Nestへの移行
 
-- [Expressから](https://docs.nestjs.com/recipes/express-migration)：ルートを1つずつでも、一度にすべてでも移行できます。
-- [Fastifyから](https://docs.nestjs.com/recipes/fastify-migration)：プラグインはそのまま使えます。
+- [Expressから](https://docs.nestjs.com/migrating/express)：ルートを1つずつでも、一度にすべてでも移行できます。
+- [Fastifyから](https://docs.nestjs.com/migrating/fastify)：プラグインはそのまま使えます。
 - [Next.jsアプリのバックエンドとして](https://docs.nestjs.com/recipes/nextjs)：ルートハンドラーを1つずつ移していけます。
 
 ## コーディングエージェントを使う
