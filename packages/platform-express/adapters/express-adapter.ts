@@ -60,6 +60,15 @@ type VersionedRoute = <
 // on, responses close their connection
 const SHUTTING_DOWN = Symbol('nestjs.express.shuttingDown');
 
+const CONTENT_HEADERS = [
+  'Content-Type',
+  'Content-Length',
+  'Content-Disposition',
+  'Content-Encoding',
+  'Content-Language',
+  'Content-Range',
+];
+
 // Covers "application/json" and the "+json" structured syntax suffix (RFC 6839),
 // e.g. "application/problem+json", with or without parameters.
 function isJsonContentType(contentType: string): boolean {
@@ -189,6 +198,10 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       // never end the response.
       const earlyError = getEarlyStreamError(body.getStream());
       if (earlyError) {
+        this.removeContentHeaders(response);
+        if (!response.headersSent) {
+          response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        }
         this.removeTrailerHeader(response);
         return body.errorHandler(earlyError, response);
       }
@@ -939,6 +952,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     // The answer is not the file. res.send() also parses the Content-Type it
     // finds to add a charset, and throws on a malformed one (e.g. "image/").
     if (!response.headersSent) {
+      this.removeContentHeaders(response);
       response.setHeader('Content-Type', 'text/plain; charset=utf-8');
       this.removeTrailerHeader(response);
     }
@@ -1008,6 +1022,12 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       response.getHeader('Trailer') !== undefined
     ) {
       response.removeHeader('Trailer');
+    }
+  }
+
+  private removeContentHeaders(response: any) {
+    if (!response.headersSent && isFunction(response.removeHeader)) {
+      CONTENT_HEADERS.forEach(name => response.removeHeader(name));
     }
   }
 

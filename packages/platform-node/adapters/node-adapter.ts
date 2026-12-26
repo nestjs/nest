@@ -108,6 +108,15 @@ const METHODS_BY_REQUEST_METHOD: Record<RequestMethod, string | null> = {
   [RequestMethod.QUERY]: 'QUERY',
 };
 
+const CONTENT_HEADERS = [
+  'Content-Type',
+  'Content-Length',
+  'Content-Disposition',
+  'Content-Encoding',
+  'Content-Language',
+  'Content-Range',
+];
+
 // Covers "application/json" and the "+json" structured syntax suffix (RFC 6839),
 // e.g. "application/problem+json", with or without parameters.
 function isJsonContentType(contentType: string): boolean {
@@ -1125,6 +1134,7 @@ export class NodeAdapter extends AbstractHttpAdapter<
       send: (body: string) => {
         // Replaces the headers describing the file (its length, notably), and
         // goes through a res.send() a middleware wrapped, as with Express
+        CONTENT_HEADERS.forEach(name => response.removeHeader(name));
         response.setHeader('Content-Type', 'text/plain; charset=utf-8');
         response.send(body);
       },

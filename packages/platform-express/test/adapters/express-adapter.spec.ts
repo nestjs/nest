@@ -586,7 +586,10 @@ describe('ExpressAdapter', () => {
         expressAdapter.reply(response, file);
 
         expect(errorHandler).toHaveBeenCalledWith(error, response);
-        expect(response.setHeader).not.toHaveBeenCalled();
+        expect(response.setHeader).toHaveBeenCalledExactlyOnceWith(
+          'Content-Type',
+          'text/plain; charset=utf-8',
+        );
       });
 
       it('should report a source destroyed before the reply without an error to the error handler', async () => {
@@ -605,7 +608,10 @@ describe('ExpressAdapter', () => {
           expect.objectContaining({ code: 'ERR_STREAM_PREMATURE_CLOSE' }),
           response,
         );
-        expect(response.setHeader).not.toHaveBeenCalled();
+        expect(response.setHeader).toHaveBeenCalledExactlyOnceWith(
+          'Content-Type',
+          'text/plain; charset=utf-8',
+        );
       });
 
       it.each(['get', 'head'] as const)(
@@ -645,6 +651,36 @@ describe('ExpressAdapter', () => {
             .timeout(2000)
             .expect(400, 'Bad Request')
             .expect('Content-Type', 'text/plain; charset=utf-8');
+        },
+      );
+
+      it.each(['before', 'after'])(
+        'should answer a source that fails %s the reply without the headers of the file',
+        async moment => {
+          expressAdapter.getInstance().get('/', async (_req, res) => {
+            const source = new PassThrough();
+            const file = new StreamableFile(source).setErrorLogger(() => {});
+            res.set('Content-Disposition', 'attachment; filename="report.csv"');
+            res.set('Content-Encoding', 'gzip');
+            res.set('Content-Language', 'de');
+            res.set('Content-Range', 'bytes 0-9/100');
+            if (moment === 'before') {
+              source.destroy(new Error('ENOENT'));
+              await new Promise(resolve => setImmediate(resolve));
+            }
+            expressAdapter.reply(res, file);
+            source.destroy(new Error('ENOENT'));
+          });
+
+          const { headers } = await request(expressAdapter.getInstance())
+            .get('/')
+            .timeout(2000)
+            .expect(400, 'Bad Request')
+            .expect('Content-Type', 'text/plain; charset=utf-8');
+          expect(headers['content-disposition']).toBeUndefined();
+          expect(headers['content-encoding']).toBeUndefined();
+          expect(headers['content-language']).toBeUndefined();
+          expect(headers['content-range']).toBeUndefined();
         },
       );
 
