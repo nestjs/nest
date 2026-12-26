@@ -662,6 +662,8 @@ describe('ExpressAdapter', () => {
             const file = new StreamableFile(source).setErrorLogger(() => {});
             res.set('Content-Disposition', 'attachment; filename="report.csv"');
             res.set('Content-Encoding', 'gzip');
+            res.set('Content-Language', 'de');
+            res.set('Content-Range', 'bytes 0-9/100');
             if (moment === 'before') {
               source.destroy(new Error('ENOENT'));
               await new Promise(resolve => setImmediate(resolve));
@@ -677,6 +679,8 @@ describe('ExpressAdapter', () => {
             .expect('Content-Type', 'text/plain; charset=utf-8');
           expect(headers['content-disposition']).toBeUndefined();
           expect(headers['content-encoding']).toBeUndefined();
+          expect(headers['content-language']).toBeUndefined();
+          expect(headers['content-range']).toBeUndefined();
         },
       );
 

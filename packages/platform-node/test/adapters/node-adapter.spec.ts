@@ -1193,12 +1193,18 @@ describe('NodeAdapter', () => {
             disposition: 'attachment; filename="report.csv"',
           }).setErrorLogger(() => {}),
           undefined,
-          response => response.setHeader('Content-Encoding', 'gzip'),
+          response => {
+            response.setHeader('Content-Encoding', 'gzip');
+            response.setHeader('Content-Language', 'de');
+            response.setHeader('Content-Range', 'bytes 0-9/100');
+          },
         );
 
         expect(res.status).toBe(400);
         expect(res.headers['content-disposition']).toBeUndefined();
         expect(res.headers['content-encoding']).toBeUndefined();
+        expect(res.headers['content-language']).toBeUndefined();
+        expect(res.headers['content-range']).toBeUndefined();
         expect(res.text).toBe('Bad Request');
       });
 
