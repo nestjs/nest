@@ -53,7 +53,7 @@
     "tsconfig-paths": "4.2.0",
     "typescript": "5.9.3",
     "vitest": "5.1.2",
-    "webpack": "5.113.0"
+    "webpack": "5.114.4"
   },
   "type": "module"
 }
