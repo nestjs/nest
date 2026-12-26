@@ -1138,4 +1138,31 @@ describe('NestApplicationContext', () => {
       expect(UnusedTransient.constructorCalls).toBe(1);
     });
   });
+
+  describe('assertNotInPreviewMode', () => {
+    it('should throw and log a descriptive error in preview mode', () => {
+      const context = new NestApplicationContext(new NestContainer(), {
+        preview: true,
+      });
+      const errorSpy = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => {});
+      const message =
+        'Calling the "listen()" method in preview mode is not supported.';
+
+      expect(() => (context as any).assertNotInPreviewMode('listen')).toThrow(
+        message,
+      );
+      expect(errorSpy).toHaveBeenCalledWith(message);
+      errorSpy.mockRestore();
+    });
+
+    it('should not throw when preview mode is disabled', () => {
+      const context = new NestApplicationContext(new NestContainer(), {});
+
+      expect(() =>
+        (context as any).assertNotInPreviewMode('listen'),
+      ).not.toThrow();
+    });
+  });
 });
