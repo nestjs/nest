@@ -2,6 +2,16 @@ import { LOG_LEVELS, LogLevel } from '../log-levels.constant.js';
 import { isLogLevel } from './is-log-level.util.js';
 
 /**
+ * Parses a log level expression into the list of log levels it stands for.
+ *
+ * Supported formats (case-insensitive, spaces are ignored):
+ * - `''` (or no argument): every log level
+ * - `'warn'`: that single level
+ * - `'warn,error'`: a list of levels (empty items, as in `'warn,'`, are ignored)
+ * - `'>warn'` / `'>=warn'`: every level above (or from) the given one
+ *
+ * @throws Error when the expression contains an unknown log level
+ *
  * @publicApi
  */
 export function filterLogLevels(parseableString = ''): LogLevel[] {
@@ -19,9 +29,17 @@ export function filterLogLevels(parseableString = ''): LogLevel[] {
     }
 
     return LOG_LEVELS.slice(orEqual ? logLevelIndex : logLevelIndex + 1);
-  } else if (sanitizedString.includes(',')) {
-    return sanitizedString.split(',').filter(isLogLevel);
   }
 
-  return isLogLevel(sanitizedString) ? [sanitizedString] : LOG_LEVELS;
+  if (sanitizedString === '') {
+    return LOG_LEVELS;
+  }
+
+  const levels = sanitizedString.split(',').filter(level => level !== '');
+  const unknownLevel = levels.find(level => !isLogLevel(level));
+  if (unknownLevel !== undefined) {
+    throw new Error(`parse error (unknown log level): ${unknownLevel}`);
+  }
+
+  return levels as LogLevel[];
 }

@@ -21,6 +21,33 @@ describe('filterLogLevels', () => {
     expect(returned).toEqual(['debug']);
   });
 
+  it('should ignore case and spaces', () => {
+    expect(filterLogLevels(' WARN , Error ')).toEqual(['warn', 'error']);
+  });
+
+  it('should ignore empty list items', () => {
+    expect(filterLogLevels('warn,')).toEqual(['warn']);
+    expect(filterLogLevels('warn,,error')).toEqual(['warn', 'error']);
+  });
+
+  it('should throw on an unknown single log level', () => {
+    expect(() => filterLogLevels('warnn')).toThrow(
+      'parse error (unknown log level): warnn',
+    );
+  });
+
+  it('should throw on an unknown log level inside a list', () => {
+    expect(() => filterLogLevels('warn,foo')).toThrow(
+      'parse error (unknown log level): foo',
+    );
+  });
+
+  it('should throw on an unknown log level in a range', () => {
+    expect(() => filterLogLevels('>foo')).toThrow(
+      'parse error (unknown log level): >foo',
+    );
+  });
+
   it('should return all otherwise', () => {
     const returned = filterLogLevels();
     expect(returned).toEqual([
