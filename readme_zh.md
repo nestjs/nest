@@ -88,8 +88,8 @@ await app.listen(3000);
 
 ## 迁移到 Nest
 
-- [从 Express 迁移](https://docs.nestjs.com/recipes/express-migration)，可以一次迁移一个路由，也可以一次全部迁移。
-- [从 Fastify 迁移](https://docs.nestjs.com/recipes/fastify-migration)，保留你的插件。
+- [从 Express 迁移](https://docs.nestjs.com/migrating/express)，可以一次迁移一个路由，也可以一次全部迁移。
+- [从 Fastify 迁移](https://docs.nestjs.com/migrating/fastify)，保留你的插件。
 - [作为 Next.js 应用的后端](https://docs.nestjs.com/recipes/nextjs)，逐个迁移路由处理程序（route handler）。
 
 ## 使用编码智能体

@@ -86,8 +86,8 @@ Run it with `npm run start:dev`, like any other Nest project. The Nest CLI compi
 
 ## Moving to Nest
 
-- [From Express](https://docs.nestjs.com/recipes/express-migration), one route at a time or all at once.
-- [From Fastify](https://docs.nestjs.com/recipes/fastify-migration), keeping your plugins.
+- [From Express](https://docs.nestjs.com/migrating/express), one route at a time or all at once.
+- [From Fastify](https://docs.nestjs.com/migrating/fastify), keeping your plugins.
 - [As the backend of a Next.js app](https://docs.nestjs.com/recipes/nextjs), moving route handlers across one by one.
 
 ## Using a coding agent
@@ -157,7 +157,7 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 <td><a href="https://jetbrains.com/" target="_blank"><img src="https://nestjs.com/img/github/jetbrains-logo.svg" width="70" valign="middle" /></a></td>
 </tr>
 <tr>
-<td><a href="https://snyk.co/nestjs" target="_blank"><img src="https://nestjs.com/img/github/snyk-logo-black.png" width="125" valign="middle" /></a></td>
+<td><a href="https://snyk.io" target="_blank"><img src="https://nestjs.com/img/github/snyk-logo-black.png" width="125" valign="middle" /></a></td>
 <td align="center"><a href="https://www.movavi.com/imovie-for-windows.html" target="_blank"><img src="https://images.opencollective.com/movavi/1fb15e5/avatar/256.png?height=256" width="60" valign="middle" /></a></td>
 </tr>
 </table>
