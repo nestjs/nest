@@ -227,9 +227,10 @@ export abstract class Server<
     stream$: Observable<any>,
     respond: (data: WritePacket) => Promise<unknown> | void,
   ): Subscription {
-    const dataQueue: WritePacket[] = [];
-    // The queue is read through an index and emptied once drained, as each
-    // shift() would move all the packets queued behind the one it removes
+    const dataQueue: Array<WritePacket | undefined> = [];
+    // The queue is read through an index and compacted once over half of it
+    // has been read, as each shift() would move all the packets queued behind
+    // the one it removes
     let nextIndex = 0;
     let isProcessing = false;
     // The requester is answered with an error in place of a final reply that
@@ -240,7 +241,7 @@ export abstract class Server<
     const settleHandlerInFlight = this.trackHandlerInFlight();
     const scheduleOnNextTick = (data: WritePacket) => {
       if (data.isDisposed && dataQueue.length > nextIndex) {
-        dataQueue[dataQueue.length - 1].isDisposed = true;
+        dataQueue[dataQueue.length - 1]!.isDisposed = true;
       } else {
         dataQueue.push(data);
       }
@@ -248,7 +249,16 @@ export abstract class Server<
         isProcessing = true;
         process.nextTick(async () => {
           while (nextIndex < dataQueue.length) {
-            const packet = dataQueue[nextIndex++];
+            const packet = dataQueue[nextIndex]!;
+            dataQueue[nextIndex++] = undefined;
+            if (nextIndex === dataQueue.length) {
+              dataQueue.length = 0;
+              nextIndex = 0;
+            } else if (nextIndex > dataQueue.length / 2) {
+              dataQueue.copyWithin(0, nextIndex);
+              dataQueue.length -= nextIndex;
+              nextIndex = 0;
+            }
             try {
               await respond(packet);
             } catch (err) {
@@ -268,8 +278,6 @@ export abstract class Server<
               }
             }
           }
-          dataQueue.length = 0;
-          nextIndex = 0;
           isProcessing = false;
           if (isStreamSettled) {
             settleHandlerInFlight();

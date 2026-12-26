@@ -5,6 +5,8 @@ import {
   of,
   Subject,
 } from 'rxjs';
+import { setFlagsFromString } from 'v8';
+import { runInNewContext } from 'vm';
 import { BaseRpcContext } from '../../ctx-host/base-rpc.context.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
 import { KafkaRetriableException } from '../../exceptions/kafka-retriable-exception.js';
@@ -436,6 +438,139 @@ describe('Server', () => {
           [{ response: 'first' }],
           [{ isDisposed: true }],
         ]);
+      });
+
+      it('should release sent replies while the queue is still draining', async () => {
+        const hadExposeGc = runInNewContext('typeof gc') === 'function';
+        if (!hadExposeGc) {
+          setFlagsFromString('--expose-gc');
+        }
+        let release = () => {};
+        let pause = true;
+        const subject = new Subject<object>();
+        try {
+          const collectGarbage: () => void = runInNewContext('gc');
+
+          server.send(subject, () =>
+            pause
+              ? new Promise<void>(resolve => (release = resolve))
+              : undefined,
+          );
+
+          const first = new WeakRef({});
+          subject.next(first.deref()!);
+          subject.next({});
+          subject.next({});
+          subject.next({});
+          await flush();
+
+          // Finish the first reply while three more remain queued
+          release();
+          await flush();
+          // A WeakRef keeps its target alive until the current job has ended
+          await new Promise(resolve => setTimeout(resolve));
+          collectGarbage();
+
+          expect(first.deref()).toBeUndefined();
+        } finally {
+          pause = false;
+          subject.complete();
+          release();
+          await flush();
+          if (!hadExposeGc) {
+            setFlagsFromString('--no-expose-gc');
+          }
+        }
+      });
+
+      describe('when the queue is compacted', () => {
+        let compacted: number;
+        let moved: number;
+        let copyWithinSpy: ReturnType<typeof vi.spyOn>;
+
+        beforeEach(() => {
+          compacted = 0;
+          moved = 0;
+          const origCopyWithin = Array.prototype.copyWithin;
+          copyWithinSpy = vi
+            .spyOn(Array.prototype, 'copyWithin')
+            .mockImplementation(function (
+              this: unknown[],
+              target: number,
+              start: number,
+              end?: number,
+            ) {
+              const tail = this[this.length - 1];
+              if (
+                target === 0 &&
+                start > 0 &&
+                tail instanceof Object &&
+                'response' in tail
+              ) {
+                compacted += start;
+                moved += Math.max((end ?? this.length) - start, 0);
+              }
+              return origCopyWithin.call(this, target, start, end);
+            });
+        });
+
+        afterEach(() => {
+          copyWithinSpy.mockRestore();
+        });
+
+        it('should drain a burst of replies in linear time', async () => {
+          const values = Array.from({ length: 2000 }, (_, n) => n);
+          const sendSpy = vi.fn();
+
+          server.send(of(...values), sendSpy);
+          await flush();
+
+          expect(sendSpy.mock.calls).toEqual(
+            values.map((response, index) => [
+              index === values.length - 1
+                ? { response, isDisposed: true }
+                : { response },
+            ]),
+          );
+          expect(moved).toBeLessThan(2 * values.length);
+        });
+
+        it('should compact a queue that never empties and still mark the final reply as disposed', async () => {
+          let release = () => {};
+          const received: Array<{ response?: number; isDisposed?: boolean }> =
+            [];
+          const subject = new Subject<number>();
+
+          server.send(subject, packet => {
+            received.push(packet);
+            return new Promise<void>(resolve => (release = resolve));
+          });
+
+          // Keep two replies queued so the loop never drains between sends
+          subject.next(0);
+          subject.next(1);
+          await flush();
+
+          for (let n = 2; n <= 100; n++) {
+            subject.next(n);
+            release();
+            await flush();
+          }
+
+          subject.complete();
+          release();
+          await flush();
+          release();
+          await flush();
+
+          expect(compacted).toBeGreaterThanOrEqual(50);
+          expect(moved).toBeLessThan(200);
+          expect(received).toEqual(
+            Array.from({ length: 101 }, (_, response) =>
+              response === 100 ? { response, isDisposed: true } : { response },
+            ),
+          );
+        });
       });
     });
   });
