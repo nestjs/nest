@@ -264,6 +264,25 @@ describe.each(adapters('express', 'fastify', 'node'))(
         expect(res.headers['keep-alive']).not.toBe('upstream');
       });
 
+      it('should keep the encoding and length of a fetched HEAD response', async () => {
+        const res = await send('/response/fetched-head', { method: 'HEAD' });
+
+        expect(res.status).toBe(200);
+        expect(res.headers['content-encoding']).toBe('gzip');
+        expect(res.headers['content-length']).toBe(
+          String(gzipSync('hello from upstream').length),
+        );
+        expect(res.text).toBe('');
+      });
+
+      it('should still omit the encoded headers for HEAD when the handler fetched a GET', async () => {
+        const res = await send('/response/fetched', { method: 'HEAD' });
+
+        expect(res.status).toBe(200);
+        expect(res.headers['content-encoding']).toBeUndefined();
+        expect(res.headers['content-length']).toBeUndefined();
+      });
+
       it('should pass on the status of what fetch() returns', async () => {
         const res = await send('/response/fetched-missing');
 
