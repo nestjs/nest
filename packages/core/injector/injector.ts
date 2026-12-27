@@ -806,7 +806,11 @@ export class Injector {
       inquirerId,
       resolutionContext.contextId,
     );
-    if (!instanceHost.isResolved && !instanceWrapper.forwardRef) {
+    if (
+      !instanceHost.isResolved &&
+      (!instanceWrapper.forwardRef ||
+        this.isFactoryToAwait(instanceWrapper, instanceHost, resolutionContext))
+    ) {
       this.insertSettlementRef(
         resolutionContext,
         instanceWrapper,
@@ -1702,6 +1706,31 @@ export class Injector {
     void Promise.allSettled(loads)
       .then(() => this.releaseDetachedWrappers(wrapper, inquirer))
       .catch(err => this.logger.error(err));
+  }
+
+  /**
+   * A static provider with a forward reference is injected before it is loaded,
+   * as a placeholder that its constructor fills later. A factory has none, so
+   * its consumers wait for its result, unless the factory already waits for a
+   * class that has a forward reference to it as well.
+   */
+  private isFactoryToAwait(
+    wrapper: InstanceWrapper,
+    instanceHost: InstancePerContext<unknown>,
+    { contextId, inquirer }: ResolutionContext,
+  ): boolean {
+    if (
+      !wrapper.isFactory ||
+      wrapper.isTransient ||
+      contextId !== STATIC_CONTEXT
+    ) {
+      return false;
+    }
+    return !(
+      inquirer?.forwardRef &&
+      !inquirer.isFactory &&
+      instanceHost.settlementSignal?.isCycle(inquirer.id)
+    );
   }
 
   /**
