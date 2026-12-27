@@ -2107,16 +2107,23 @@ data: test
       request.destroy();
     });
 
-    it('should end the response to a HEAD request once the headers are committed', async () => {
+    it.each([
+      ['HEAD', 200],
+      ['GET', 204],
+    ])('should end %s %i after headers', async (method, statusCode) => {
       const writeHead = vi.fn();
       const response = new Writable({
         write(_chunk, _encoding, cb) {
           cb();
         },
       });
-      Object.assign(response, { writeHead, flushHeaders: vi.fn() });
+      Object.assign(response, {
+        statusCode,
+        writeHead,
+        flushHeaders: vi.fn(),
+      });
       const request = Object.assign(attachSocket(new PassThrough()), {
-        method: 'HEAD',
+        method,
       });
       const teardown = vi.fn();
       // A producer that never completes, like an interval
@@ -2133,7 +2140,7 @@ data: test
 
       expect(writeHead).toHaveBeenCalledOnce();
       expect(writeHead).toHaveBeenCalledWith(
-        200,
+        statusCode,
         expect.objectContaining({ 'Content-Type': 'text/event-stream' }),
       );
       expect(teardown).toHaveBeenCalledOnce();
