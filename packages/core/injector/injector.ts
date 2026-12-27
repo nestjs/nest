@@ -117,6 +117,10 @@ class HostSettlementRef {
   get settlementSignal() {
     return this.host.settlementSignal;
   }
+
+  get dependents() {
+    return (this.host.dependents ??= []);
+  }
 }
 
 /**
@@ -236,9 +240,17 @@ export class Injector {
 
     if (instanceHost.isPending) {
       const settlementSignal = instanceHost.settlementSignal;
+      const { inquirer } = resolutionContext;
       if (
-        resolutionContext.inquirer &&
-        settlementSignal?.isCycle(resolutionContext.inquirer.id)
+        inquirer &&
+        settlementSignal?.isCycle(
+          inquirer.id,
+          // The loads of a transient inquirer share its id, and the one this
+          // resolution belongs to is not always known
+          inquirer.isTransient
+            ? undefined
+            : this.getInquirerSignal(resolutionContext),
+        )
       ) {
         throw new CircularDependencyException(`"${wrapper.name}"`);
       }
@@ -438,7 +450,9 @@ export class Injector {
     instancePerContext: InstancePerContext<T>,
     host: InstanceWrapper<T>,
   ) {
-    const settlementSignal = new SettlementSignal();
+    const settlementSignal = new SettlementSignal(
+      (instancePerContext.dependents ??= []),
+    );
     instancePerContext.donePromise = settlementSignal.asPromise();
     instancePerContext.isPending = true;
     instancePerContext.settlementSignal = settlementSignal;
@@ -1708,17 +1722,29 @@ export class Injector {
    * Records that the load of the inquirer waits on the given host.
    */
   private insertSettlementRef(
-    { contextId, inquirer, inquirerSignal: loadSignal }: ResolutionContext,
+    resolutionContext: ResolutionContext,
     wrapper: InstanceWrapper,
     instanceHost: InstancePerContext<unknown>,
   ) {
+    this.getInquirerSignal(resolutionContext)?.insertRef(
+      new HostSettlementRef(wrapper.id, instanceHost),
+    );
+  }
+
+  /**
+   * Returns the signal of the load of the inquirer.
+   */
+  private getInquirerSignal({
+    contextId,
+    inquirer,
+    inquirerSignal: loadSignal,
+  }: ResolutionContext): SettlementSignal | undefined {
     // A transient inquirer is loaded once per consumer and context, possibly
     // at the same time, so the edge belongs to the load of this resolution
-    const inquirerSignal = inquirer?.isTransient
+    return inquirer?.isTransient
       ? (loadSignal ?? inquirer.settlementSignal)
       : inquirer?.getInstanceByContextId(this.getContextId(contextId, inquirer))
           .settlementSignal;
-    inquirerSignal?.insertRef(new HostSettlementRef(wrapper.id, instanceHost));
   }
 
   private getInquirerId(
