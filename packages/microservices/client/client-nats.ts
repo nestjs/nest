@@ -269,15 +269,24 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
     packet: ReadPacket & PacketId,
     callback: (packet: WritePacket) => any,
   ) {
-    return async (error: Error | null, natsMsg: NatsMsg) => {
+    // nats-core does not await the handler. Decode replies concurrently, but
+    // deliver them in inbox order so the final reply cannot overtake a value.
+    const handleReply = async (
+      error: Error | null,
+      natsMsg: NatsMsg,
+      previous?: Promise<void>,
+    ) => {
+      const deliver = (reply: WritePacket) =>
+        previous ? previous.then(() => callback(reply)) : callback(reply);
+
       if (error) {
-        return callback({
+        return deliver({
           err: error,
         });
       }
       const rawPacket = natsMsg.data;
       if (rawPacket?.length === 0) {
-        return callback({
+        return deliver({
           err: new EmptyResponseException(
             this.normalizePattern(packet.pattern),
           ),
@@ -289,23 +298,29 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
       try {
         message = await this.deserializer.deserialize(natsMsg);
       } catch (err) {
-        return callback({ err, isDisposed: true });
+        return deliver({ err, isDisposed: true });
       }
       // The inbox belongs to this request alone, so whatever arrives on it is
       // its reply. The "id" is not compared: in a reply from a service that is
       // not a Nest app, it is part of the payload.
       const { err, response, isDisposed } = message;
       if (isDisposed || err) {
-        return callback({
+        return deliver({
           err,
           response,
           isDisposed: true,
         });
       }
-      callback({
+      return deliver({
         err,
         response,
       });
+    };
+
+    let pending: Promise<void> | undefined;
+    return (error: Error | null, natsMsg: NatsMsg) => {
+      pending = handleReply(error, natsMsg, pending);
+      return pending;
     };
   }
 

@@ -4,7 +4,7 @@ import {
   Subscriptions,
 } from '@nats-io/nats-core/internal';
 import { headers as createHeaders } from '@nats-io/transport-node';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, toArray } from 'rxjs';
 import { ClientNats } from '../../client/client-nats.js';
 import { ReadPacket, WritePacket } from '../../interfaces/index.js';
 import { NatsRecord } from '../../record-builders/index.js';
@@ -334,6 +334,32 @@ describe('ClientNats', () => {
         expect(publishSpy).not.toHaveBeenCalled();
         expect(callback).toHaveBeenCalledWith({ err: expect.any(Error) });
       });
+    });
+
+    it('should deliver a slow first reply before the final one', async () => {
+      let resolveFirst!: (packet: WritePacket) => void;
+      const first = new Promise<WritePacket>(resolve => {
+        resolveFirst = resolve;
+      });
+      const deserialize = vi
+        .spyOn(untypedClient.deserializer, 'deserialize')
+        .mockReturnValueOnce(first)
+        .mockReturnValueOnce({ response: 'last', isDisposed: true });
+
+      const replies = firstValueFrom(
+        client.send(pattern, 'data').pipe(toArray()),
+      );
+      await vi.waitFor(() => expect(subscribeSpy).toHaveBeenCalled());
+      const { callback } = subscribeSpy.mock.calls[0][1];
+
+      // nats-core dispatches the next reply without awaiting the callback.
+      callback(null, { data: 'first' });
+      callback(null, { data: 'last' });
+      expect(deserialize).toHaveBeenCalledTimes(2);
+      resolveFirst({ response: 'first' });
+
+      await expect(replies).resolves.toEqual(['first', 'last']);
+      expect(unsubscribeSpy).toHaveBeenCalledOnce();
     });
 
     it('should release the inbox when a reply cannot be deserialized', async () => {
