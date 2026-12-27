@@ -445,7 +445,7 @@ export abstract class Server<
    * flight can finish and publish their replies. A handler whose stream never
    * completes stays in flight, so the wait then lasts the whole period.
    *
-   * A message counts from the moment its handling starts, once it has been
+   * By default a message counts from the start of handling, once it has been
    * deserialized. With an asynchronous deserializer, a message received right
    * before `close()` may not be counted yet, so its handler can still run
    * after the connection has been closed.
@@ -486,7 +486,7 @@ export abstract class Server<
    * Counts a handler as in flight until the returned function is called.
    * Calling it again does nothing.
    */
-  private trackHandlerInFlight(): () => void {
+  protected trackHandlerInFlight(): () => void {
     this.handlersInFlight++;
     let isSettled = false;
     return () => {

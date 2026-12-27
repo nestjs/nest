@@ -191,9 +191,19 @@ export class ServerNats<
       if (error) {
         return this.logger.error(error);
       }
-      return this.handleMessage(channel, message).catch(err =>
-        this.handleError(err),
-      );
+      // Draining a subscription does not wait for this callback. Cover the
+      // gap until the handler and its replies are tracked, even when the
+      // deserializer is asynchronous.
+      const settle = this.options.gracefulShutdown
+        ? this.trackHandlerInFlight()
+        : undefined;
+      try {
+        await this.handleMessage(channel, message);
+      } catch (err) {
+        this.handleError(err);
+      } finally {
+        settle?.();
+      }
     };
   }
 

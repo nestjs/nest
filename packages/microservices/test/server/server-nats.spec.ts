@@ -114,6 +114,50 @@ describe('ServerNats', () => {
         vi.useRealTimers();
       });
 
+      it('should reply before closing when a request is still being deserialized', async () => {
+        vi.useFakeTimers();
+        untypedServer.options.gracePeriod = 1000;
+        vi.spyOn(untypedServer.deserializer, 'deserialize').mockImplementation(
+          async () => {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            return { pattern: 'orders', id: '1', data: 'order' };
+          },
+        );
+        server.addHandler('orders', async () => 'confirmed');
+        const respond = vi.fn();
+        const handling = server.getMessageHandler('orders')(undefined, {
+          subject: 'orders',
+          reply: 'inbox',
+          respond,
+        });
+
+        const closing = server.close();
+        await vi.advanceTimersByTimeAsync(100);
+        await Promise.all([handling, closing]);
+
+        expect(respond).toHaveBeenCalledOnce();
+        expect(respond).toHaveBeenCalledBefore(natsClient.close);
+      });
+
+      it('should still close at the deadline if deserialization stalls', async () => {
+        vi.useFakeTimers();
+        untypedServer.options.gracePeriod = 500;
+        vi.spyOn(untypedServer.deserializer, 'deserialize').mockReturnValue(
+          new Promise(() => {}),
+        );
+        void server.getMessageHandler('orders')(undefined, {
+          subject: 'orders',
+        });
+
+        const closing = server.close();
+        await vi.advanceTimersByTimeAsync(499);
+        expect(natsClient.close).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await closing;
+        expect(natsClient.close).toHaveBeenCalledOnce();
+      });
+
       it('should drain all subscriptions', async () => {
         await server.close();
         for (const subscription of subscriptions) {
