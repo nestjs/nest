@@ -758,11 +758,17 @@ export class RouterResponseController {
                   if (!(err instanceof IntrinsicException)) {
                     this.logger.error(err);
                   }
-                  stream.writeMessage({ type: 'error', data }, writeError => {
-                    if (writeError) {
-                      this.logger.error(writeError);
-                    }
-                  });
+                  // A generated id on the error would replace the handler's
+                  // Last-Event-ID when EventSource reconnects.
+                  stream.writeMessage(
+                    { type: 'error', data },
+                    writeError => {
+                      if (writeError) {
+                        this.logger.error(writeError);
+                      }
+                    },
+                    { preserveExplicitId: true },
+                  );
 
                   return EMPTY;
                 }),
