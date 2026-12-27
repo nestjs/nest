@@ -236,29 +236,66 @@ describe('ClientMqtt', () => {
         expect(callback).not.toHaveBeenCalled();
       });
     });
-    describe('when a request finishes while another waits for the subscription', () => {
-      it('should keep the response pattern subscribed for the waiting one', () => {
-        // Like mqtt.js, confirm a topic that is already being subscribed to
-        // right away, and the first subscription once the broker answers
-        const topics = new Set<string>();
-        let confirmSubscription: () => void = () => {};
-        subscribeSpy.mockImplementation((name, fn) => {
-          if (topics.has(name)) {
-            return fn();
-          }
-          topics.add(name);
-          confirmSubscription = () => fn();
-        });
-        unsubscribeSpy.mockImplementation(name => topics.delete(name));
+    describe('when requests share a pending subscription', () => {
+      beforeEach(() => {
+        assignStub.mockRestore();
+      });
 
-        client['publish'](msg, vi.fn());
-        const disposeOther = client['publish'](msg, vi.fn());
-        disposeOther();
-        confirmSubscription();
+      it('should wait for the shared subscription before publishing either request', () => {
+        subscribeSpy.mockImplementation(() => {});
+        client['publish']({ pattern, data: 'first' }, vi.fn());
+        client['publish']({ pattern, data: 'second' }, vi.fn());
+
+        expect(subscribeSpy).toHaveBeenCalledOnce();
+        expect(publishSpy).not.toHaveBeenCalled();
+        subscribeSpy.mock.calls[0][1]();
+        expect(
+          publishSpy.mock.calls.map(([, body]) => JSON.parse(body).data),
+        ).toEqual(['first', 'second']);
+      });
+
+      it('should fail both requests when the broker refuses their reply topic', () => {
+        subscribeSpy.mockImplementation(() => {});
+        const first = vi.fn();
+        const second = vi.fn();
+        client['publish'](msg, first);
+        client['publish'](msg, second);
+
+        const err = new Error('Not authorized');
+        subscribeSpy.mock.calls[0][1](err);
+
+        expect(first).toHaveBeenCalledExactlyOnceWith({ err });
+        expect(second).toHaveBeenCalledExactlyOnceWith({ err });
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(
+          `${pattern}/reply`,
+        );
+        expect(client['subscriptionsCount'].size).toBe(0);
+      });
+
+      it('should keep the subscription when its first request is cancelled', () => {
+        subscribeSpy.mockImplementation(() => {});
+        const dispose = client['publish']({ pattern, data: 'first' }, vi.fn());
+        client['publish']({ pattern, data: 'second' }, vi.fn());
+        dispose();
+        subscribeSpy.mock.calls[0][1]();
 
         expect(unsubscribeSpy).not.toHaveBeenCalled();
-        expect(publishSpy).toHaveBeenCalledTimes(2);
-        expect(client['subscriptionsCount'].get(`${pattern}/reply`)).toBe(1);
+        expect(publishSpy).toHaveBeenCalledOnce();
+        expect(JSON.parse(publishSpy.mock.calls[0][1]).data).toBe('second');
+      });
+
+      it('should ignore an old acknowledgement after subscribing again', () => {
+        subscribeSpy.mockImplementation(() => {});
+        const dispose = client['publish']({ pattern, data: 'first' }, vi.fn());
+        dispose();
+        client['publish']({ pattern, data: 'second' }, vi.fn());
+
+        subscribeSpy.mock.calls[0][1]();
+        expect(publishSpy).not.toHaveBeenCalled();
+        subscribeSpy.mock.calls[1][1]();
+        expect(publishSpy).toHaveBeenCalledOnce();
+        expect(JSON.parse(publishSpy.mock.calls[0][1]).data).toBe('second');
       });
 
       it('should fail a request that waits for the acknowledgement on close', async () => {
@@ -551,12 +588,16 @@ describe('ClientMqtt', () => {
         expect(unsubscribeSpy).toHaveBeenCalledExactlyOnceWith(responseChannel);
       });
 
-      it('should keep the response channel subscribed for a request that waits for the subscription', () => {
-        // The first request publishes only once the broker has answered
+      it('should keep the channel for the other request if the first publish throws', () => {
         subscribeSpy.mockImplementation(() => {});
+        publishSpy
+          .mockImplementationOnce(() => {
+            throw new Error('Send error');
+          })
+          .mockImplementationOnce(() => {});
         client['publish'](msg, vi.fn());
-
         client['publish'](msg, vi.fn());
+        subscribeSpy.mock.calls[0][1]();
 
         expect(client['subscriptionsCount'].get(responseChannel)).toBe(1);
         expect(unsubscribeSpy).not.toHaveBeenCalled();

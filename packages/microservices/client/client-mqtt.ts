@@ -92,6 +92,10 @@ function assertPropertyLengths(properties: Record<string, any> | undefined) {
 export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   protected readonly logger = new Logger(ClientProxy.name);
   protected readonly subscriptionsCount = new Map<string, number>();
+  private readonly pendingSubscriptions = new Map<
+    string,
+    Set<(err?: Error) => void>
+  >();
   protected readonly url: string;
   protected readonly maxMessageSize: number;
   /* eslint-disable @typescript-eslint/no-redundant-type-constituents */
@@ -172,6 +176,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   }
 
   public handleClose() {
+    this.pendingSubscriptions.clear();
     if (this.routingMap.size > 0) {
       const err = new Error('Connection closed');
       const callbacks = [...this.routingMap.values()];
@@ -534,6 +539,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
           return;
         }
         isCounted = false;
+        this.pendingSubscriptions.get(responseChannel)?.delete(onSubscribed);
         this.unsubscribeFromChannel(responseChannel);
         this.routingMap.delete(packet.id);
       };
@@ -542,23 +548,31 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
       // `handleClose()` fails a request that still waits for it as well
       this.routingMap.set(packet.id, callback);
 
-      if (subscriptionsCount <= 0) {
-        this.mqttClient!.subscribe(responseChannel, (err: any) => {
-          if (!isCounted) {
-            // Torn down meanwhile (e.g., failed by `handleClose()`)
+      const onSubscribed = (err?: Error) => {
+        if (err) {
+          cleanup();
+          return callback({ err });
+        }
+        publishPacket();
+      };
+
+      // A second subscribe to the same topic can complete locally in mqtt.js
+      // before the broker has acknowledged the first one. Share its SUBACK.
+      const pending = this.pendingSubscriptions.get(responseChannel);
+      if (pending) {
+        pending.add(onSubscribed);
+      } else if (subscriptionsCount > 0) {
+        publishPacket();
+      } else {
+        const waiting = new Set([onSubscribed]);
+        this.pendingSubscriptions.set(responseChannel, waiting);
+        this.mqttClient!.subscribe(responseChannel, (err?: Error | null) => {
+          if (this.pendingSubscriptions.get(responseChannel) !== waiting) {
             return;
           }
-          if (err) {
-            // A subscription that is lost with the connection, rather than
-            // refused, stays on the list mqtt.js subscribes to again on each
-            // reconnect, so the topic has to be given up here too
-            cleanup();
-            return callback({ err });
-          }
-          publishPacket();
+          this.pendingSubscriptions.delete(responseChannel);
+          waiting.forEach(notify => notify(err ?? undefined));
         });
-      } else {
-        publishPacket();
       }
 
       return cleanup;
@@ -614,6 +628,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
       this.subscriptionsCount.set(channel, count);
     } else {
       this.subscriptionsCount.delete(channel);
+      this.pendingSubscriptions.delete(channel);
     }
   }
 
