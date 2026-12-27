@@ -310,6 +310,56 @@ describe('RouterResponseController', () => {
       await vi.waitFor(() => expect(onFinally).toHaveBeenCalledTimes(1));
     });
 
+    describe('when the status precludes a body', () => {
+      it.each([204, 205, 304])(
+        'should not start a generator for a %i response',
+        async statusCode => {
+          const target = { statusCode };
+          const onStart = vi.fn();
+          await routerResponseController.stream(
+            (async function* () {
+              onStart();
+              yield 'report';
+            })(),
+            target,
+            request,
+          );
+
+          expect(onStart).not.toHaveBeenCalled();
+          expect(reply).toHaveBeenCalledOnce();
+        },
+      );
+
+      it('should cancel a web stream when the handler specifies 204', async () => {
+        const onCancel = vi.fn();
+        await routerResponseController.stream(
+          new ReadableStream({
+            start: controller => controller.enqueue('unused'),
+            cancel: onCancel,
+          }),
+          response,
+          request,
+          { statusCode: 204 },
+        );
+
+        await vi.waitFor(() => expect(onCancel).toHaveBeenCalledOnce());
+      });
+
+      it('should still send a Response that overrides a 304', async () => {
+        await routerResponseController.stream(
+          new Response('report'),
+          { statusCode: 304 },
+          request,
+        );
+
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of repliedFile().getStream()) {
+          chunks.push(chunk);
+        }
+        expect(Buffer.concat(chunks).toString()).toBe('report');
+      });
+    });
+
     describe('for HEAD', () => {
       const head = { method: 'HEAD', socket: new PassThrough() };
 
