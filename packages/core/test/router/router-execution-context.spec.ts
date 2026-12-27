@@ -1361,6 +1361,26 @@ describe('RouterExecutionContext', () => {
         expect(adapterReplySpy).not.toHaveBeenCalled();
       });
 
+      it('should run the Observable of a handler that has already replied', async () => {
+        const manual = contextCreator.createHandleResponseFn(
+          null!,
+          true,
+        ) as HandlerResponseBasicFn;
+        const { producer, source, observable } = createProducer();
+        const res = new PassThrough();
+        res.end();
+
+        const pending = manual(observable, res, request);
+        expect(producer.subscribed).toBe(true);
+        expect(producer.tornDown).toBe(false);
+
+        source.next('done');
+        source.complete();
+        await pending;
+        expect(producer.tornDown).toBe(true);
+        expect(adapterReplySpy).not.toHaveBeenCalled();
+      });
+
       it('should close the producer during a synchronous disconnect in subscribe', async () => {
         const afterDisconnect = vi.fn();
         const observable = new Observable(subscriber => {
