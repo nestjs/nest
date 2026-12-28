@@ -124,8 +124,17 @@ export class NestApplication
       () => this.closeUnusedConnections(),
       UNUSED_CONNECTIONS_CHECK_INTERVAL,
     );
+    // The gateways and the HTTP server may wait for the requests still running,
+    // so the connected microservices are closed meanwhile rather than after
+    // them: their providers have already been through their shutdown hooks
+    const microservicesClosed = Promise.all(
+      iterate(this.microservices).map(async microservice => {
+        microservice.setIsTerminated(true);
+        await microservice.close();
+      }),
+    );
     try {
-      await this.closeServers();
+      await Promise.all([this.closeServers(), microservicesClosed]);
     } finally {
       clearInterval(unusedConnectionsCheck);
     }
@@ -136,16 +145,7 @@ export class NestApplication
   private async closeServers() {
     await this.socketModule?.close();
     await this.microservicesModule?.close();
-    // The HTTP server waits for the requests still running, so the connected
-    // microservices are closed meanwhile rather than after it: their
-    // providers have already been through their shutdown hooks
-    const microservicesClosed = Promise.all(
-      iterate(this.microservices).map(async microservice => {
-        microservice.setIsTerminated(true);
-        await microservice.close();
-      }),
-    );
-    await Promise.all([this.httpAdapter?.close(), microservicesClosed]);
+    await this.httpAdapter?.close();
   }
 
   /**
