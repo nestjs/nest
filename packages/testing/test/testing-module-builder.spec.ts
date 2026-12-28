@@ -417,6 +417,31 @@ describe('TestingModuleBuilder', () => {
       expect(constructed).not.toHaveBeenCalled();
     });
 
+    it('should inject the resolved value of a promise that overrides a provider', async () => {
+      @Injectable({ scope: Scope.REQUEST })
+      class Consumer {
+        constructor(
+          @Inject('PROVIDED') readonly provided: string,
+          @Inject('OVERRIDDEN') readonly overridden: string,
+        ) {}
+      }
+
+      const module = await Test.createTestingModule({
+        providers: [
+          Consumer,
+          { provide: 'PROVIDED', useValue: Promise.resolve('value') },
+          { provide: 'OVERRIDDEN', useValue: 'original' },
+        ],
+      })
+        .overrideProvider('OVERRIDDEN')
+        .useValue(Promise.resolve('mock'))
+        .compile();
+
+      const consumer = await module.resolve(Consumer);
+      expect(consumer.provided).toBe('value');
+      expect(consumer.overridden).toBe('mock');
+    });
+
     it('should support overriding a provider with useClass', async () => {
       @ModuleDecorator({
         providers: [{ provide: 'SERVICE', useClass: class OriginalService {} }],

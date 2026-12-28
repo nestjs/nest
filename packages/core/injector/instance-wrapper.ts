@@ -88,7 +88,7 @@ const dependencyTreeParents = new WeakMap<
 export class InstanceWrapper<T = any> {
   public readonly name: any;
   public readonly token: InjectionToken;
-  public readonly async?: boolean;
+  public async?: boolean;
   public readonly host?: Module;
   public isAlias: boolean = false;
   public readonly subtype?: EnhancerSubtype;
@@ -607,6 +607,7 @@ export class InstanceWrapper<T = any> {
       this.inject = null;
 
       this.scope = Scope.DEFAULT;
+      this.async = (provider as ValueProvider).useValue instanceof Promise;
 
       this.setInstanceByContextId(STATIC_CONTEXT, {
         instance: (provider as ValueProvider).useValue,
