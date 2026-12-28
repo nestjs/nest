@@ -2271,6 +2271,32 @@ data: test
       request.destroy();
     });
 
+    it('should keep the id and data emitted before a queued event is reused', async () => {
+      const response = new PassThrough();
+      const request = new PassThrough();
+      const progress = new Observable<MessageEvent>(subscriber => {
+        const event = { id: '', data: '' };
+        for (const [index, state] of ['queued', 'running', 'done'].entries()) {
+          event.id = String(index + 1);
+          event.data = state;
+          subscriber.next(event);
+        }
+        subscriber.complete();
+      });
+
+      await routerResponseController.sse(
+        progress,
+        response as unknown as ServerResponse,
+        request as unknown as IncomingMessage,
+      );
+      await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+      expect(response.read().toString()).toBe(
+        '\nid: 1\ndata: queued\n\nid: 2\ndata: running\n\nid: 3\ndata: done\n\n',
+      );
+      request.destroy();
+    });
+
     it('should keep the fields of an event implemented as a class with getters', async () => {
       class TypedEvent implements MessageEvent {
         constructor(readonly data: object) {}
