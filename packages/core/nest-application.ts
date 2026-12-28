@@ -562,6 +562,8 @@ export class NestApplication
       const shutdownCount = this.shutdownCount;
       await this.init();
       if (this.shutdownCount !== shutdownCount) {
+        // An unhandled rejection could terminate the process mid-shutdown.
+        await this.shutdownPromise?.catch(() => undefined);
         throw new Error('Application closed during initialization');
       }
     }

@@ -360,6 +360,32 @@ describe('NestApplication', () => {
       }
     });
 
+    it('should finish shutdown hooks before rejecting a pending listen', async () => {
+      const instance = createInstance();
+      const events: string[] = [];
+      let finishInit!: () => void;
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(
+        () => new Promise<void>(resolve => (finishInit = resolve)),
+      );
+      vi.spyOn(instance as any, 'callShutdownHook').mockImplementation(
+        async () => {
+          finishInit();
+          await new Promise(resolve => setImmediate(resolve));
+          events.push('shutdown');
+        },
+      );
+
+      const listening = instance.listen(0).catch(error => {
+        events.push('rejected');
+        expect(error.message).toBe('Application closed during initialization');
+      });
+      await vi.waitFor(() => expect(finishInit).toBeDefined());
+      await instance.close();
+      await listening;
+
+      expect(events).toEqual(['shutdown', 'rejected']);
+    });
+
     it('should allow retrying init() after a failed initialization', async () => {
       const instance = createInstance();
       const initHookSpy = vi
