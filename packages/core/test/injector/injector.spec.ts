@@ -1553,6 +1553,20 @@ describe('Injector', () => {
         await injector.resolveComponentHost(module, wrapper);
         expect(loadStub).not.toHaveBeenCalled();
       });
+      it('should call loadProvider (forwardRef of a factory)', async () => {
+        const wrapper = new InstanceWrapper({
+          isResolved: false,
+          forwardRef: true,
+          metatype: () => ({}),
+          inject: ['dependency'],
+        });
+        const loadStub = vi
+          .spyOn(injector, 'loadProvider')
+          .mockImplementation(() => null!);
+
+        await injector.resolveComponentHost(module, wrapper);
+        expect(loadStub).toHaveBeenCalled();
+      });
     });
 
     describe('when instanceWrapper has async property', () => {
