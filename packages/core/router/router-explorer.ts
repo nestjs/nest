@@ -387,7 +387,9 @@ export class RouterExplorer {
           `Unsupported host "${String(host)}": a controller host must be a string or a regular expression.`,
         );
       }
-      return { regexp: host, keys: [] };
+      // Matching a stateful pattern must not change the controller's RegExp.
+      const regexp = host.global || host.sticky ? new RegExp(host) : host;
+      return { regexp, keys: [] };
     });
 
     const unsupportedFilteringMessage = Array.isArray(host)
@@ -406,7 +408,12 @@ export class RouterExplorer {
       const hostname = httpAdapterRef.getRequestHostname(req) || '';
 
       for (const exp of hostRegExps) {
-        const match = hostname.match(exp.regexp);
+        // Start each request at the beginning. Unlike String#match with
+        // the global flag, exec keeps the named groups for @HostParam().
+        if (exp.regexp.global || exp.regexp.sticky) {
+          exp.regexp.lastIndex = 0;
+        }
+        const match = exp.regexp.exec(hostname);
         if (match) {
           if (exp.keys.length > 0) {
             // A host with an optional group ("{www.}:tenant.example.com") is
