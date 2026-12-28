@@ -272,6 +272,43 @@ describe('middleware utils', () => {
         });
       });
     });
+    describe('when middleware is a class whose "use" is an instance property', () => {
+      const excludedRoutes = mapToExcludeRoute([
+        { path: 'foo', method: RequestMethod.ALL },
+      ]);
+      const run = (middleware: any, url: string) => {
+        const adapter = new NoopHttpAdapter({});
+        vi.spyOn(adapter, 'getRequestMethod').mockReturnValue('GET');
+        vi.spyOn(adapter, 'getRequestUrl').mockReturnValue(url);
+        const next = vi.fn();
+        const instance = new (
+          mapToClass(middleware, excludedRoutes, adapter) as any
+        )('dep');
+        instance.use({}, {}, next);
+        return next;
+      };
+
+      it('should skip the middleware for an excluded route', () => {
+        const spy = vi.fn();
+        class WithProperty {
+          use = (req, res, next) => spy();
+        }
+        const next = run(WithProperty, '/foo');
+        expect(spy).not.toHaveBeenCalled();
+        expect(next).toHaveBeenCalledOnce();
+      });
+
+      it('should run the middleware for any other route', () => {
+        const spy = vi.fn();
+        class WithProperty {
+          constructor(private readonly dependency: string) {}
+          use = (req, res, next) => spy(this.dependency);
+        }
+        const next = run(WithProperty, '/bar');
+        expect(spy).toHaveBeenCalledExactlyOnceWith('dep');
+        expect(next).not.toHaveBeenCalled();
+      });
+    });
     describe('when middleware is a function', () => {
       it('should return a metatype', () => {
         const metatype = mapToClass(fnMiddleware, [], noopAdapter);

@@ -5,6 +5,7 @@ import {
   INestApplication,
   MiddlewareConsumer,
   Module,
+  NestMiddleware,
   Post,
   RequestMethod,
 } from '@nestjs/common';
@@ -532,6 +533,44 @@ describe('Exclude middleware', () => {
     return request(app.getHttpServer())
       .get('/multiple/exclude')
       .expect(200, RETURN_VALUE);
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+});
+
+describe('Exclude middleware whose "use" is an instance property', () => {
+  class PropertyMiddleware implements NestMiddleware {
+    use = (req: any, res: any, next: () => void) => res.end(MIDDLEWARE_VALUE);
+  }
+
+  @Module({ controllers: [TestController] })
+  class PropertyMiddlewareModule {
+    configure(consumer: MiddlewareConsumer) {
+      consumer.apply(PropertyMiddleware).exclude('test').forRoutes('*path');
+    }
+  }
+
+  let app: INestApplication;
+
+  beforeEach(async () => {
+    app = (
+      await Test.createTestingModule({
+        imports: [PropertyMiddlewareModule],
+      }).compile()
+    ).createNestApplication();
+    await app.init();
+  });
+
+  it('should not run for the excluded route', () => {
+    return request(app.getHttpServer()).get('/test').expect(200, RETURN_VALUE);
+  });
+
+  it('should run for the other routes', () => {
+    return request(app.getHttpServer())
+      .get('/test2')
+      .expect(200, MIDDLEWARE_VALUE);
   });
 
   afterEach(async () => {
