@@ -43,12 +43,20 @@ export class ByReferenceModuleOpaqueKeyFactory implements ModuleOpaqueKeyFactory
     } else {
       const delimiter = ':';
       moduleId = dynamicMetadata
-        ? `${this.generateRandomString()}${delimiter}${this.hashString(moduleCls.name + JSON.stringify(dynamicMetadata))}`
+        ? `${this.generateRandomString()}${delimiter}${this.hashString(moduleCls.name + this.serializeMetadata(dynamicMetadata))}`
         : `${this.generateRandomString()}${delimiter}${this.hashString(moduleCls.toString())}`;
     }
 
     originalRef[K_MODULE_ID] = moduleId;
     return moduleId;
+  }
+
+  private serializeMetadata(dynamicMetadata: Partial<DynamicModule>): string {
+    try {
+      return JSON.stringify(dynamicMetadata);
+    } catch {
+      return '';
+    }
   }
 
   private hashString(value: string): string {
