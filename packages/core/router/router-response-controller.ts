@@ -321,11 +321,17 @@ export class RouterResponseController {
       return reply();
     }
     const rawRequest = (request as any).raw ?? request;
-    // A HEAD response has no body, so a handler's generator is not even started
+    const effectiveStatus = statusCode ?? (response as any).statusCode;
+    // Without a response body, a handler's generator is not even started
     // (one wrapped in a web stream is, see `startReading`).
     // Fastify gets an empty stream rather than an empty body, which would reset
     // the Content-Length of the Response to 0.
-    if (rawRequest.method === 'HEAD') {
+    if (
+      rawRequest.method === 'HEAD' ||
+      effectiveStatus === HttpStatus.NO_CONTENT ||
+      effectiveStatus === HttpStatus.RESET_CONTENT ||
+      effectiveStatus === HttpStatus.NOT_MODIFIED
+    ) {
       void cancelStreamingBody(body);
       this.setWebResponseHeaders(response, webResponse);
       return reply(new StreamableFile(Readable.from([])));
