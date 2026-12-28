@@ -84,6 +84,7 @@ export class NestApplication
   private readonly enabledSecurityFeatures = new Set<string>();
   private securityHook?: HttpSecurityHook;
   private initPromise?: Promise<void>;
+  private shutdownCount = 0;
 
   constructor(
     container: NestContainer,
@@ -113,6 +114,7 @@ export class NestApplication
   }
 
   protected async prepareClose(): Promise<void> {
+    this.shutdownCount++;
     this.httpAdapter && (await this.httpAdapter.beforeClose?.());
   }
 
@@ -556,7 +558,12 @@ export class NestApplication
     this.assertNotInPreviewMode('listen');
 
     if (!this.isInitialized) {
+      // An init hook can await close(). Only cancel the listen that overlapped it.
+      const shutdownCount = this.shutdownCount;
       await this.init();
+      if (this.shutdownCount !== shutdownCount) {
+        throw new Error('Application closed during initialization');
+      }
     }
 
     const httpAdapterHost = this.container.getHttpAdapterHostRef();
