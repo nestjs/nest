@@ -235,6 +235,25 @@ data: hello
     expect(sink.content).toBe(['', 'id: 1', 'data: after', '', ''].join('\n'));
   });
 
+  it.each([
+    ['HEAD', 200],
+    ['GET', 204],
+  ] as const)('writes only headers for %s %i', async (method, status) => {
+    const sse = new SseStream({ method } as IncomingMessage);
+    const writeHead = vi.fn();
+    const sink = new Sink(writeHead);
+    let statusCode = 200;
+    sse.pipe(sink, { statusCode: () => statusCode });
+    statusCode = status;
+
+    sse.writeMessage({ data: 'ready' }, noop);
+    sse.end();
+    await written(sink);
+
+    expect(writeHead).toHaveBeenCalledWith(status, expect.any(Object));
+    expect(sink.content).toBe('');
+  });
+
   it('does not write headers eagerly in pipe()', () => {
     const sse = new SseStream();
     let writeHeadCalled = false;

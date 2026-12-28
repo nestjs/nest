@@ -107,6 +107,7 @@ export class SseStream extends Transform {
   private lastEventId: number | null = null;
   private hasExplicitId = false;
   private _headersCommitted = false;
+  private skipBody: boolean;
   private _destination: WritableHeaderStream | null = null;
   private _statusCode: StatusCodeSource | undefined;
   private _additionalHeaders: AdditionalHeadersSource | undefined;
@@ -121,6 +122,7 @@ export class SseStream extends Transform {
       readableHighWaterMark: 1,
       writableHighWaterMark: 2,
     });
+    this.skipBody = req?.method === 'HEAD';
     this._isHttp2 = (req?.httpVersionMajor ?? 1) > 1;
     // Under HTTP/2 these calls are not request-scoped: `setTimeout` is routed
     // to the shared `Http2Session` and the rest to the shared TCP socket, so
@@ -194,7 +196,12 @@ export class SseStream extends Transform {
     // Only once writeHead() has returned: Node validates the header values
     // there, and if it throws, nothing has been sent yet.
     this._headersCommitted = true;
-    this._destination.write('\n');
+    // Node can reject even the initial newline on a bodyless response
+    // when rejectNonStandardBodyWrites is enabled.
+    this.skipBody ||= statusCode === 204;
+    if (!this.skipBody) {
+      this._destination.write('\n');
+    }
   }
 
   private readStatusCode(): number {
@@ -214,7 +221,9 @@ export class SseStream extends Transform {
   ) {
     this.commitHeaders();
 
-    this.push(isString(message) ? message : formatMessage(message));
+    if (!this.skipBody) {
+      this.push(isString(message) ? message : formatMessage(message));
+    }
     callback();
   }
 
