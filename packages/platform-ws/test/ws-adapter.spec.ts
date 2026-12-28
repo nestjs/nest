@@ -72,6 +72,37 @@ describe('WsAdapter', () => {
       expect(logError).toHaveBeenCalledTimes(1);
     });
 
+    it('should parse a binary JSON message received as an ArrayBuffer', async () => {
+      const adapter = new WsAdapter();
+      const data = new TextEncoder().encode('{"event":"echo","data":"hello"}');
+
+      const result = await collect(
+        adapter.bindMessageHandler(
+          { data: data.buffer },
+          handlersFor('echo', value => value),
+          transform,
+        ),
+      );
+
+      expect(result).toEqual(['hello']);
+    });
+
+    it('should decode a UTF-8 character split across binary fragments', async () => {
+      const adapter = new WsAdapter();
+      const bytes = Buffer.from('{"event":"echo","data":"café"}');
+      const split = bytes.indexOf('é') + 1;
+
+      const result = await collect(
+        adapter.bindMessageHandler(
+          { data: [bytes.subarray(0, split), bytes.subarray(split)] },
+          handlersFor('echo', value => value),
+          transform,
+        ),
+      );
+
+      expect(result).toEqual(['café']);
+    });
+
     it('should stay silent when the default parser rejects a malformed frame', async () => {
       const adapter = new WsAdapter();
       const logError = silenceLogger(adapter);

@@ -141,6 +141,12 @@ function resolveLimit(value: number | undefined, defaultValue: number) {
 // Kept out of the class so that an adapter can be compared against it to tell
 // whether the parser in use is still the built-in one.
 const defaultMessageParser: WsMessageParser = (data: WsData) => {
+  if (Array.isArray(data)) {
+    // A UTF-8 character can span fragments. Decode the message as a whole.
+    data = Buffer.concat(data);
+  } else if (data instanceof ArrayBuffer) {
+    data = Buffer.from(data);
+  }
   return JSON.parse(data.toString());
 };
 
