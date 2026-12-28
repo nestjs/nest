@@ -45,6 +45,12 @@ import {
 } from '@nestjs/core/internal';
 import { ExceptionFiltersContext } from './context/exception-filters-context.js';
 
+/**
+ * Contexts in which `REQUEST` is only the payload of a durable handler. The
+ * first handler after it that is not durable registers the client itself.
+ */
+const payloadOnlyContexts = new WeakSet<ContextId>();
+
 export class WebSocketsController {
   private readonly logger = new Logger(WebSocketsController.name, {
     timestamp: true,
@@ -764,18 +770,28 @@ export class WebSocketsController {
     isTreeDurable: boolean,
   ): ContextId {
     const contextId = ContextIdFactory.getByRequest(request);
-    if (!request[REQUEST_CONTEXT_ID as any]) {
+    const isFirstHandler = !request[REQUEST_CONTEXT_ID as any];
+    if (isFirstHandler) {
       Object.defineProperty(request, REQUEST_CONTEXT_ID, {
         value: contextId,
         enumerable: false,
         writable: false,
         configurable: true,
       });
-
-      const requestProviderValue = isTreeDurable
-        ? contextId.payload
-        : Object.assign(request, contextId.payload);
-      this.container.registerRequestProvider(requestProviderValue, contextId);
+    }
+    if (isTreeDurable) {
+      if (isFirstHandler) {
+        payloadOnlyContexts.add(contextId);
+        this.container.registerRequestProvider(contextId.payload, contextId);
+      }
+      return contextId;
+    }
+    const isPayloadOnly = payloadOnlyContexts.delete(contextId);
+    if (isFirstHandler || isPayloadOnly) {
+      this.container.registerRequestProvider(
+        Object.assign(request, contextId.payload),
+        contextId,
+      );
     }
     return contextId;
   }

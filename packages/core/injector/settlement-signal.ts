@@ -88,9 +88,43 @@ export class SettlementSignal {
    * @returns True if relationship is circular, false otherwise.
    */
   public isCycle(wrapperId: string, wrapperSignal?: SettlementSignal) {
+    return this.search(
+      wrapperId,
+      wrapperSignal,
+      wrapperSignal && [wrapperSignal],
+    );
+  }
+
+  /**
+   * Check whether the host of this signal is still waiting on the given wrapper
+   * or load, like `isCycle`, for a load that is not the only one of the wrapper.
+   * A transient provider asks for its own transient dependencies on behalf of
+   * its inquirer, whose id is then the given one.
+   * @param wrapperId Wrapper id to check.
+   * @param loadSignal Signal of the load that asks, if known.
+   * @returns True if the host waits on either of them, false otherwise.
+   */
+  public waitsOn(wrapperId: string, loadSignal?: SettlementSignal) {
+    return this === loadSignal || this.search(wrapperId, loadSignal);
+  }
+
+  /**
+   * A settled signal is no longer part of any cycle, while its refs can reach
+   * the instances of a single request and the wrapper keeps its latest signal
+   * for the lifetime of the application.
+   */
+  private markSettled() {
+    this.completed = true;
+    this.dependents.length = 0;
+    this._refs.clear();
+  }
+  private search(
+    wrapperId: string,
+    signal: SettlementSignal | undefined,
+    dependents?: SettlementSignal[],
+  ): boolean {
     const check = ++latestCheck;
     const dependencies: SettlementSignal[] = [this];
-    const dependents = wrapperSignal && [wrapperSignal];
 
     for (let i = 0; i < dependencies.length; i++) {
       if (dependents) {
@@ -111,8 +145,13 @@ export class SettlementSignal {
         if (id === wrapperId) {
           return true;
         }
+        if (!settlementSignal) {
+          continue;
+        }
+        if (settlementSignal === signal) {
+          return true;
+        }
         if (
-          settlementSignal &&
           !settlementSignal.completed &&
           settlementSignal.visitedAsDependency !== check
         ) {
@@ -122,16 +161,5 @@ export class SettlementSignal {
       }
     }
     return false;
-  }
-
-  /**
-   * A settled signal is no longer part of any cycle, while its refs can reach
-   * the instances of a single request and the wrapper keeps its latest signal
-   * for the lifetime of the application.
-   */
-  private markSettled() {
-    this.completed = true;
-    this.dependents.length = 0;
-    this._refs.clear();
   }
 }

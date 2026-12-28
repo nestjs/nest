@@ -490,7 +490,10 @@ export class ClientGrpcProxy
 
   public close() {
     this.clients.forEach(client => {
-      if (client && isFunction(client.close)) {
+      if (client instanceof grpcPackage.Client && client.close?.path) {
+        // A service's Close RPC also appears as "close" on the generated client.
+        grpcPackage.Client.prototype.close.call(client);
+      } else if (client && isFunction(client.close)) {
         client.close();
       }
     });

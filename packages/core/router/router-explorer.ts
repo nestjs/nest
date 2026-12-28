@@ -11,6 +11,7 @@ import {
   ROUTE_MAPPED_MESSAGE,
   VERSIONED_ROUTE_MAPPED_MESSAGE,
 } from '../helpers/messages.js';
+import { registerRequest } from '../helpers/register-request.js';
 import { RouterMethodFactory } from '../helpers/router-method-factory.js';
 import { withoutStackTrace } from '../helpers/without-stack-trace.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
@@ -34,7 +35,6 @@ import { ResolvedRoute } from './interfaces/resolved-route.interface.js';
 import { RoutePathMetadata } from './interfaces/route-path-metadata.interface.js';
 import { RouteResolutionOptions } from './interfaces/route-resolution-options.interface.js';
 import { PathsExplorer } from './paths-explorer.js';
-import { REQUEST_CONTEXT_ID } from './request/request-constants.js';
 import { RouteParamsFactory } from './route-params-factory.js';
 import { RoutePathFactory } from './route-path-factory.js';
 import { RouterExecutionContext } from './router-execution-context.js';
@@ -546,19 +546,7 @@ export class RouterExplorer {
     isTreeDurable: boolean,
   ): ContextId {
     const contextId = ContextIdFactory.getByRequest(request);
-    if (!request[REQUEST_CONTEXT_ID as any]) {
-      Object.defineProperty(request, REQUEST_CONTEXT_ID, {
-        value: contextId,
-        enumerable: false,
-        writable: false,
-        configurable: false,
-      });
-
-      const requestProviderValue = isTreeDurable
-        ? contextId.payload
-        : Object.assign(request, contextId.payload);
-      this.container.registerRequestProvider(requestProviderValue, contextId);
-    }
+    registerRequest(this.container, request, contextId, isTreeDurable);
     return contextId;
   }
 

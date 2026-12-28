@@ -94,6 +94,23 @@ describe('NestMicroservice', () => {
     expect((instance as any).serverInstance).toBe(strategy);
   });
 
+  it('should resolve the useFactory config when "inject" is omitted', () => {
+    const asyncConfig: AsyncMicroserviceOptions = {
+      useFactory: () => ({ transport: Transport.TCP, options: { port: 4000 } }),
+    };
+
+    const instance = new NestMicroservice(
+      mockContainer,
+      asyncConfig,
+      mockGraphInspector,
+      mockAppConfig,
+    );
+
+    const { serverInstance } = instance as any;
+    expect(serverInstance).toBeInstanceOf(ServerTCP);
+    expect(serverInstance.port).toBe(4000);
+  });
+
   it('should call listen() on server when listen() is called', async () => {
     const listenSpy = vi.fn((cb: () => void) => cb());
     const strategy = new (class extends Server {

@@ -86,8 +86,8 @@ await app.listen(3000);
 
 ## Nest로 옮겨 오기
 
-- [Express에서](https://docs.nestjs.com/recipes/express-migration): 라우트를 하나씩, 또는 한 번에 모두 옮길 수 있습니다.
-- [Fastify에서](https://docs.nestjs.com/recipes/fastify-migration): 플러그인은 그대로 유지합니다.
+- [Express에서](https://docs.nestjs.com/migrating/express): 라우트를 하나씩, 또는 한 번에 모두 옮길 수 있습니다.
+- [Fastify에서](https://docs.nestjs.com/migrating/fastify): 플러그인은 그대로 유지합니다.
 - [Next.js 앱의 백엔드로](https://docs.nestjs.com/recipes/nextjs): 라우트 핸들러를 하나씩 옮깁니다.
 
 ## 코딩 에이전트 사용하기

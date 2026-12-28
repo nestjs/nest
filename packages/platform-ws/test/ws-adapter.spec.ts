@@ -72,6 +72,37 @@ describe('WsAdapter', () => {
       expect(logError).toHaveBeenCalledTimes(1);
     });
 
+    it('should parse a binary JSON message received as an ArrayBuffer', async () => {
+      const adapter = new WsAdapter();
+      const data = new TextEncoder().encode('{"event":"echo","data":"hello"}');
+
+      const result = await collect(
+        adapter.bindMessageHandler(
+          { data: data.buffer },
+          handlersFor('echo', value => value),
+          transform,
+        ),
+      );
+
+      expect(result).toEqual(['hello']);
+    });
+
+    it('should decode a UTF-8 character split across binary fragments', async () => {
+      const adapter = new WsAdapter();
+      const bytes = Buffer.from('{"event":"echo","data":"café"}');
+      const split = bytes.indexOf('é') + 1;
+
+      const result = await collect(
+        adapter.bindMessageHandler(
+          { data: [bytes.subarray(0, split), bytes.subarray(split)] },
+          handlersFor('echo', value => value),
+          transform,
+        ),
+      );
+
+      expect(result).toEqual(['café']);
+    });
+
     it('should stay silent when the default parser rejects a malformed frame', async () => {
       const adapter = new WsAdapter();
       const logError = silenceLogger(adapter);
@@ -888,6 +919,52 @@ describe('WsAdapter', () => {
         await adapter.dispose();
         await new Promise(resolve => httpServer.close(resolve));
       }
+    });
+
+    it.each([
+      ['/live/', '/live/'],
+      ['/live', '/live/'],
+      ['/live/', '/live'],
+    ])(
+      'should match the gateway path %s with the client path %s',
+      async (gatewayPath, clientPath) => {
+        const httpServer = createServer();
+        const adapter = new WsAdapter(httpServer);
+        adapter.create(0, { path: gatewayPath });
+        await new Promise<void>(resolve =>
+          httpServer.listen(0, '127.0.0.1', resolve),
+        );
+        const { port } = httpServer.address() as AddressInfo;
+
+        const client = new WebSocket(`ws://127.0.0.1:${port}${clientPath}`);
+        try {
+          const opened = new Promise<'open'>((resolve, reject) => {
+            client.once('open', () => resolve('open'));
+            client.once('error', reject);
+          });
+
+          await expect(opened).resolves.toBe('open');
+        } finally {
+          client.terminate();
+          await adapter.dispose();
+          await new Promise(resolve => httpServer.close(resolve));
+        }
+      },
+    );
+
+    it('should refuse a path with a long run of slashes without blocking', () => {
+      const httpServer = createServer();
+      const adapter = new WsAdapter(httpServer);
+      adapter.create(0, { path: '/live' });
+      const socket = { on: vi.fn(), destroy: vi.fn() };
+      const request = {
+        url: `/live${'/'.repeat(100_000)}x`,
+        headers: { host: 'localhost' },
+      };
+      const startedAt = performance.now();
+      httpServer.emit('upgrade', request, socket, Buffer.alloc(0));
+      expect(performance.now() - startedAt).toBeLessThan(1000);
+      expect(socket.destroy).toHaveBeenCalledOnce();
     });
 
     it('should close the socket of an upgrade request for another path when no other listener can claim it', async () => {

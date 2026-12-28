@@ -101,6 +101,30 @@ describe('SettlementSignal', () => {
       expect(first.settlementSignal.isCycle('unrelated')).toBe(false);
     });
 
+    it('should return true when the host depends on the load of another wrapper id', () => {
+      const first = createHost('first');
+      const second = createHost('second');
+      const third = createHost('third');
+      first.settlementSignal.insertRef(second);
+      second.settlementSignal.insertRef(third);
+
+      expect(
+        first.settlementSignal.waitsOn('inquirer', third.settlementSignal),
+      ).toBe(true);
+    });
+
+    it('should return false when the host does not depend on the load', () => {
+      const first = createHost('first');
+      const second = createHost('second');
+      const third = createHost('third');
+      first.settlementSignal.insertRef(second);
+      third.settlementSignal.insertRef(first);
+
+      expect(
+        first.settlementSignal.waitsOn('inquirer', third.settlementSignal),
+      ).toBe(false);
+    });
+
     describe('when the signal of the wrapper is known', () => {
       function createChain(length: number, name = 'dependency') {
         const hosts = Array.from({ length }, (_, index) =>

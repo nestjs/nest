@@ -1,9 +1,24 @@
-import { Global, Inject, Injectable, Module, Scope } from '@nestjs/common';
+import {
+  forwardRef,
+  Global,
+  Inject,
+  Injectable,
+  Module,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
+  Scope,
+} from '@nestjs/common';
 import type { Type } from '@nestjs/common';
 import { RuntimeException } from '@nestjs/core/errors/exceptions/runtime.exception.js';
 import { UnknownDependenciesException } from '@nestjs/core/errors/exceptions/unknown-dependencies.exception.js';
 import { UnknownExportException } from '@nestjs/core/errors/exceptions/unknown-export.exception.js';
-import { NestFactory } from '@nestjs/core';
+import {
+  type ContextId,
+  ContextIdFactory,
+  ModuleRef,
+  NestFactory,
+} from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import {
   DYNAMIC_TOKEN,
@@ -280,6 +295,257 @@ describe('Injector', () => {
       });
       const app = await builder.compile();
       expect(app.get(DYNAMIC_TOKEN)).toEqual(DYNAMIC_VALUE);
+    });
+  });
+
+  describe('when resolving request-scoped providers with a shared forwardRef dependency', () => {
+    describe.each([
+      ['request-scoped', false],
+      ['durable request-scoped', true],
+    ])('for %s providers', (_, durable) => {
+      it('should finish constructing the shared dependency before injecting it into constructor consumers', async () => {
+        @Injectable({ scope: Scope.REQUEST, durable })
+        class Cache {
+          constructor(
+            @Inject(forwardRef(() => Connection))
+            public readonly connection: { config: string },
+          ) {}
+        }
+
+        @Injectable({ scope: Scope.REQUEST, durable })
+        class Connection {
+          public readonly config = 'ready';
+
+          constructor(
+            @Inject(forwardRef(() => Cache))
+            public readonly cache: Cache,
+          ) {}
+        }
+
+        @Injectable({ scope: Scope.REQUEST, durable })
+        class Left {
+          @Inject(Connection)
+          public connection!: Connection;
+        }
+
+        @Injectable({ scope: Scope.REQUEST, durable })
+        class Right {
+          public readonly snapshot: string;
+
+          constructor(client: Connection) {
+            this.snapshot = client.config;
+          }
+        }
+
+        @Injectable({ scope: Scope.REQUEST, durable })
+        class Root {
+          constructor(
+            public readonly left: Left,
+            public readonly right: Right,
+          ) {}
+        }
+
+        @Module({
+          providers: [Cache, Connection, Left, Right, Root],
+        })
+        class AppModule {}
+
+        const app = await NestFactory.createApplicationContext(AppModule, {
+          logger: false,
+          abortOnError: false,
+        });
+        try {
+          const moduleRef = app.get(ModuleRef);
+          const tenantContextId = ContextIdFactory.create();
+          const createContext = (): ContextId => {
+            const contextId: ContextId = {
+              ...ContextIdFactory.create(),
+              getParent: ({ isTreeDurable }) =>
+                durable && isTreeDurable ? tenantContextId : contextId,
+            };
+            return contextId;
+          };
+
+          const first = await moduleRef.resolve(Root, createContext());
+          expect(first.right.snapshot).toBe('ready');
+
+          if (durable) {
+            const second = await moduleRef.resolve(Root, createContext());
+            expect(second).toBe(first);
+            expect(second.right.snapshot).toBe('ready');
+          }
+        } finally {
+          await app.close();
+        }
+      });
+    });
+
+    describe.each([
+      ['request-scoped', false],
+      ['durable request-scoped', true],
+    ])(
+      'when a sibling without enhancers finishes alongside an acyclic forwardRef provider (%s)',
+      (_, durable) => {
+        it('should construct the forwardRef provider before its sibling consumer runs', async () => {
+          @Injectable()
+          class Config {}
+
+          @Injectable({ scope: Scope.REQUEST, durable })
+          class Client {
+            public readonly ready = true;
+
+            @Inject('VALUE')
+            public value!: string;
+
+            @Optional()
+            @Inject('PLUGIN')
+            public plugin?: unknown;
+
+            constructor(
+              @Inject(forwardRef(() => Config))
+              public readonly config: Config,
+            ) {}
+          }
+
+          @Injectable({ scope: Scope.REQUEST, durable })
+          class Gate {}
+
+          @Injectable({ scope: Scope.REQUEST, durable })
+          class Observer {
+            public readonly snapshot: boolean;
+
+            constructor(
+              public readonly client: Client,
+              public readonly gate: Gate,
+            ) {
+              this.snapshot = client.ready;
+            }
+          }
+
+          @Injectable({ scope: Scope.REQUEST, durable })
+          class Root {
+            constructor(
+              public readonly client: Client,
+              public readonly observer: Observer,
+            ) {}
+          }
+
+          @Module({
+            providers: [
+              Config,
+              { provide: 'VALUE', useValue: 'v' },
+              Client,
+              Gate,
+              Observer,
+              Root,
+            ],
+          })
+          class AppModule {}
+
+          const app = await NestFactory.createApplicationContext(AppModule, {
+            logger: false,
+            abortOnError: false,
+          });
+          try {
+            const moduleRef = app.get(ModuleRef);
+            const tenantContextId = ContextIdFactory.create();
+            const createContext = (): ContextId => {
+              const contextId: ContextId = {
+                ...ContextIdFactory.create(),
+                getParent: ({ isTreeDurable }) =>
+                  durable && isTreeDurable ? tenantContextId : contextId,
+              };
+              return contextId;
+            };
+
+            const first = await moduleRef.resolve(Root, createContext());
+            expect(first.observer.snapshot).toBe(true);
+
+            if (durable) {
+              const second = await moduleRef.resolve(Root, createContext());
+              expect(second).toBe(first);
+              expect(second.observer.snapshot).toBe(true);
+            }
+          } finally {
+            await app.close();
+          }
+        });
+      },
+    );
+  });
+
+  describe('when ordering lifecycle hooks with forwardRef dependencies', () => {
+    it('should run dependent provider init after and destroy before forwardRef providers', async () => {
+      const yieldImmediate = () =>
+        new Promise<void>(resolve => setImmediate(resolve));
+
+      @Injectable()
+      class Config {}
+
+      @Injectable()
+      class Logger {
+        constructor(public readonly config: Config) {}
+      }
+
+      @Injectable()
+      class Client implements OnModuleInit, OnModuleDestroy {
+        public ready = false;
+        public closed = false;
+
+        @Inject(Logger)
+        public logger!: Logger;
+
+        constructor(
+          @Inject(forwardRef(() => Config))
+          public readonly config: Config,
+        ) {}
+
+        async onModuleInit() {
+          await yieldImmediate();
+          this.ready = true;
+        }
+
+        async onModuleDestroy() {
+          await yieldImmediate();
+          this.closed = true;
+        }
+      }
+
+      let readyOnBootstrapperInit: boolean | undefined;
+      let closedDuringBootstrapperDestroy: boolean | undefined;
+
+      @Injectable()
+      class Bootstrapper implements OnModuleInit, OnModuleDestroy {
+        @Inject(Client)
+        public client!: Client;
+
+        @Inject(Logger)
+        public logger!: Logger;
+
+        onModuleInit() {
+          readyOnBootstrapperInit = this.client.ready;
+        }
+
+        async onModuleDestroy() {
+          await yieldImmediate();
+          await yieldImmediate();
+          closedDuringBootstrapperDestroy = this.client.closed;
+        }
+      }
+
+      @Module({
+        providers: [Bootstrapper, Client, Logger, Config],
+      })
+      class AppModule {}
+
+      const app = await NestFactory.createApplicationContext(AppModule, {
+        logger: false,
+        abortOnError: false,
+      });
+      await app.close();
+
+      expect(readyOnBootstrapperInit).toBe(true);
+      expect(closedDuringBootstrapperDestroy).toBe(false);
     });
   });
 });

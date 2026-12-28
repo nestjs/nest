@@ -286,6 +286,48 @@ describe('NodeRouter', () => {
 
       expect(params).toEqual({ id: '42' });
     });
+
+    it('should register a route on each path of a list, as Express does', () => {
+      const seen: unknown[] = [];
+      router.get(['/users/:id', '/members/:id'], (req: NodeRequest) => {
+        seen.push(req.params);
+      });
+
+      dispatch('GET', '/users/1');
+      dispatch('GET', '/members/2');
+      dispatch('GET', '/');
+
+      expect(seen).toEqual([{ id: '1' }, { id: '2' }]);
+      expect(finalHandler).toHaveBeenCalledTimes(1);
+    });
+
+    it('should run each handler of a list of paths once when several paths match', () => {
+      const calls: string[] = [];
+      router.get(
+        ['/items/:id', '/items/me'],
+        (_req: unknown, _res: unknown, next: Next) => {
+          calls.push('first');
+          next();
+        },
+        (_req: unknown, _res: unknown, next: Next) => {
+          calls.push('second');
+          next();
+        },
+      );
+
+      dispatch('GET', '/items/me');
+
+      expect(calls).toEqual(['first', 'second']);
+      expect(finalHandler).toHaveBeenCalledTimes(1);
+      expect(finalHandler.mock.calls[0][0]).toBeUndefined();
+    });
+
+    it('should throw for a route handler that is not a function', () => {
+      expect(() => router.get(/^\/users/ as any, () => {})).toThrow(
+        'NodeRouter.get() requires a route handler function, received object',
+      );
+      expect(() => router.post('/users', 'handler' as any)).toThrow(TypeError);
+    });
   });
 
   describe("next('router')", () => {

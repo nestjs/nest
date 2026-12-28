@@ -29,6 +29,7 @@ type SegmentKind = 'literal' | 'mixed' | 'param' | 'wildcard';
 export interface PathSegment {
   kind: SegmentKind;
   value: string;
+  requiredTextLength?: number;
 }
 
 /**
@@ -536,7 +537,12 @@ export class RouteConflictDetector {
     if (otherParts.length === 0 && onlyPart.token.type === 'param') {
       return { kind: 'param', value: onlyPart.token.name };
     }
-    return { kind: 'mixed', value: stringify(new TokenData(tokens)) };
+    return {
+      kind: 'mixed',
+      value: stringify(new TokenData(tokens)),
+      requiredTextLength: joinText(requiredParts.map(part => part.token))
+        .length,
+    };
   }
 
   /**
@@ -562,13 +568,22 @@ export class RouteConflictDetector {
   }
 
   private static methodsCanOverlap(
-    leftMethod: RequestMethod,
-    rightMethod: RequestMethod,
+    earlierMethod: RequestMethod,
+    laterMethod: RequestMethod,
   ): boolean {
-    if (leftMethod === RequestMethod.ALL || rightMethod === RequestMethod.ALL) {
+    if (
+      earlierMethod === RequestMethod.ALL ||
+      laterMethod === RequestMethod.ALL
+    ) {
       return true;
     }
-    return leftMethod === rightMethod;
+    if (
+      earlierMethod === RequestMethod.GET &&
+      laterMethod === RequestMethod.HEAD
+    ) {
+      return true;
+    }
+    return earlierMethod === laterMethod;
   }
 
   private static versionsCanOverlap(
@@ -815,22 +830,24 @@ export class RouteConflictDetector {
   }
 
   private static describeConflict(conflict: RouteConflict): string {
-    const method = RequestMethod[conflict.winner.method];
+    const winnerMethod = RequestMethod[conflict.winner.method];
+    const shadowedMethod = RequestMethod[conflict.shadowed.method];
     const winnerLabel = `${conflict.winner.instanceWrapper.name}#${conflict.winner.methodName}`;
     const shadowedLabel = `${conflict.shadowed.instanceWrapper.name}#${conflict.shadowed.methodName}`;
 
     if (conflict.kind === 'duplicate') {
       return DUPLICATE_ROUTE_MESSAGE(
-        method,
+        winnerMethod,
         conflict.winner.path,
         winnerLabel,
         shadowedLabel,
       );
     }
     return SHADOWED_ROUTE_MESSAGE(
-      method,
+      shadowedMethod,
       conflict.shadowed.path,
       shadowedLabel,
+      winnerMethod,
       conflict.winner.path,
       winnerLabel,
     );
