@@ -835,10 +835,13 @@ export class RouterResponseController {
             if (settled || !commitHeaders()) {
               return;
             }
-            // A HEAD response has no body, so it is complete once the headers
-            // are sent. Left open, it would hold back the next request on the
-            // same keep-alive connection until the producer completes.
-            if (request.method === 'HEAD') {
+            // A 204 tells EventSource to stop reconnecting. Like a HEAD
+            // response, it has no body and would hold up the next request
+            // on the same connection if left open.
+            if (
+              request.method === 'HEAD' ||
+              response.statusCode === HttpStatus.NO_CONTENT
+            ) {
               settled = true;
               finalize();
               unsubscribe();
