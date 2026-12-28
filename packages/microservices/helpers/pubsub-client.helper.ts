@@ -19,7 +19,11 @@ export async function deserializeIncomingResponse(
   logger: LoggerService,
 ): Promise<IncomingResponse | undefined> {
   try {
-    return await deserializer.deserialize(packet);
+    const response = await deserializer.deserialize(packet);
+    if (!response) {
+      throw new Error('deserializer returned nothing');
+    }
+    return response;
   } catch (error) {
     // Only the deserializer knows the id, so no request can be failed here.
     // Nobody awaits this listener, so a rejection would crash the process.

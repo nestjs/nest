@@ -724,6 +724,24 @@ describe('ClientRedis', () => {
         );
       });
 
+      it('should log a response that the deserializer returned nothing for', async () => {
+        const clientWithEmptyDeserializer = new ClientRedis({
+          deserializer: { deserialize: () => undefined } as any,
+        });
+        const errorSpy = vi
+          .spyOn(Reflect.get(clientWithEmptyDeserializer, 'logger'), 'error')
+          .mockImplementation(() => {});
+
+        await expect(
+          clientWithEmptyDeserializer.createResponseCallback()(
+            'channel',
+            buffer,
+          ),
+        ).resolves.toBeUndefined();
+
+        expect(errorSpy).toHaveBeenCalledOnce();
+      });
+
       it('should leave the pending request untouched', async () => {
         const subscription = createResponseCallbackWith(() =>
           Promise.reject(error),
