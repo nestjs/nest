@@ -989,6 +989,27 @@ describe('FastifyAdapter', () => {
     });
   });
 
+  describe('setViewEngine', () => {
+    it('should print why it exits for a string argument when logs are buffered', () => {
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
+        throw new Error('exited');
+      });
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+      Logger.attachBuffer();
+
+      try {
+        expect(() => fastifyAdapter.setViewEngine('hbs')).toThrow('exited');
+      } finally {
+        Logger.detachBuffer();
+      }
+
+      expect(stderrSpy).toHaveBeenCalledWith(
+        expect.stringContaining("doesn't support a string argument"),
+      );
+      expect(stderrSpy).toHaveBeenCalledBefore(exitSpy);
+    });
+  });
+
   describe('appendHeader', () => {
     it('should append to an existing header instead of overwriting it', async () => {
       fastifyAdapter.initHttpServer();
