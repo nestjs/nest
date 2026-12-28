@@ -8,19 +8,13 @@ import { NestFactory } from '@nestjs/core';
 import {
   AsyncOptions,
   ClientTCP,
-  ClientsModule,
   MessagePattern,
   MicroserviceOptions,
   Payload,
   TcpOptions,
   Transport,
 } from '@nestjs/microservices';
-
-let port: number;
-
-do {
-  port = Math.round(Math.random() * 10000);
-} while (port < 1000);
+import * as net from 'net';
 
 @Injectable()
 class RpcOptionsProvider {
@@ -28,8 +22,8 @@ class RpcOptionsProvider {
     return {
       transport: Transport.TCP,
       options: {
-        port,
-        host: '0.0.0.0',
+        port: 0,
+        host: '127.0.0.1',
       },
     };
   }
@@ -44,18 +38,6 @@ class RpcController {
 }
 
 @Module({
-  imports: [
-    ClientsModule.register([
-      {
-        name: 'RPC_CLIENT',
-        transport: Transport.TCP,
-        options: {
-          port,
-          host: '0.0.0.0',
-        },
-      },
-    ]),
-  ],
   controllers: [RpcController],
   providers: [RpcOptionsProvider],
 })
@@ -76,23 +58,25 @@ describe('RPC Async transport', () => {
     });
 
     await app.listen();
-    client = app.get('RPC_CLIENT', { strict: false });
+    const { port } = app.unwrap<net.Server>().address() as net.AddressInfo;
+    client = new ClientTCP({ host: '127.0.0.1', port });
   });
 
   it(`/POST`, () =>
-    new Promise<void>(done => {
+    new Promise<void>((resolve, reject) => {
       let retData = 0;
       client.send({ cmd: 'sum' }, [1, 2, 3, 4, 5]).subscribe({
         next: val => (retData += val),
-        error: done,
+        error: reject,
         complete: () => {
           expect(retData).toBe(15);
-          done();
+          resolve();
         },
       });
     }));
 
   afterEach(async () => {
+    await client.close();
     await app.close();
   });
 });
