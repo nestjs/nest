@@ -4,6 +4,7 @@ import { NestNodeApplication, NodeAdapter } from '@nestjs/platform-node';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DuplicateModule } from '../src/duplicate/duplicate.module.js';
+import { HeadAfterGetModule } from '../src/head-after-get/head-after-get.module.js';
 import { HostListModule } from '../src/host-list/host-list.module.js';
 import { MultiUserModule } from '../src/multi-user/multi-user.module.js';
 import { SameShapeModule } from '../src/same-shape/same-shape.module.js';
@@ -185,5 +186,18 @@ describe('Route conflict policy (Node)', () => {
           .expect(200, { from: 'two-hosts' });
       },
     );
+  });
+
+  describe('with a HEAD route declared after a GET route on the same path', () => {
+    it('boots with shadow=error and serves HEAD requests with the HEAD handler', async () => {
+      app = await buildNodeApp(HeadAfterGetModule, {
+        routeConflictPolicy: { shadow: 'error' },
+      });
+      await listenOnLoopback(app);
+
+      await request(app.getHttpServer())
+        .head('/files/7')
+        .expect('X-Handler', 'stat');
+    });
   });
 });

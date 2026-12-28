@@ -143,9 +143,19 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
           ? { ...globalSubscribeOptions, qos: extras.qos }
           : globalSubscribeOptions;
 
+      const topic = this.getSubscriptionTopic(pattern, handler);
       mqttClient.subscribe(
-        this.getSubscriptionTopic(pattern, handler),
+        topic,
         subscribeOptions,
+        (err: any, _granted: any, suback: any) => {
+          // Without an answer from the broker (e.g. the connection was lost),
+          // mqtt.js by default subscribes again once it reconnects
+          if (err && suback) {
+            this.logger.warn(
+              `The broker refused the subscription to "${topic}": ${err.message}`,
+            );
+          }
+        },
       );
     });
   }

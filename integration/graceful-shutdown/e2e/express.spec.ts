@@ -1,6 +1,7 @@
 import { NestFactory } from '@nestjs/core';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { INestApplication } from '@nestjs/common';
+import { once } from 'events';
 import * as http from 'http';
 import * as net from 'net';
 import { AppModule } from '../src/app.module.js';
@@ -148,6 +149,25 @@ describe('Graceful Shutdown (Express)', () => {
       await app.close();
     } finally {
       agent.destroy();
+    }
+  }, 10000);
+
+  it('should not wait for a connection that has not sent a request', async () => {
+    app = await NestFactory.create(AppModule, new ExpressAdapter() as any, {
+      logger: false,
+    });
+    await app.listen(0, '127.0.0.1');
+    const server = app.getHttpServer();
+    const connected = once(server, 'connection');
+    const { port } = server.address() as net.AddressInfo;
+    const client = net.connect(port, '127.0.0.1');
+    client.on('error', () => {});
+
+    try {
+      await connected;
+      await app.close();
+    } finally {
+      client.destroy();
     }
   }, 10000);
 });

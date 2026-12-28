@@ -527,7 +527,7 @@ export class NestApplicationContext<
 
   protected assertNotInPreviewMode(methodName: string) {
     if (this.appOptions.preview) {
-      const error = `Calling the "${methodName}" in the preview mode is not supported.`;
+      const error = `Calling the "${methodName}()" method in preview mode is not supported.`;
       this.logger.error(error);
       throw new Error(error);
     }

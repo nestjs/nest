@@ -6,6 +6,7 @@ import {
   Scope,
   UseGuards,
 } from '@nestjs/common';
+import { LazyModuleLoader } from '@nestjs/core';
 import { UndefinedDependencyException } from '@nestjs/core/errors/exceptions/undefined-dependency.exception.js';
 import {
   UuidFactory,
@@ -74,6 +75,30 @@ describe('TestingModuleBuilder', () => {
         .useFactory({ factory: () => ({}) });
       expect(result).toBe(builder);
     });
+
+    it('should override a guard of a lazy loaded module', async () => {
+      @Injectable()
+      class AuthGuard {}
+
+      @UseGuards(AuthGuard)
+      @Controller()
+      class MailController {}
+
+      @ModuleDecorator({ controllers: [MailController] })
+      class MailModule {}
+
+      const guardMock = { canActivate: () => true };
+      const testingModule = await Test.createTestingModule({})
+        .overrideGuard(AuthGuard)
+        .useValue(guardMock)
+        .compile();
+
+      const moduleRef = await testingModule
+        .get(LazyModuleLoader)
+        .load(() => MailModule, { logger: false });
+
+      expect(moduleRef.get(AuthGuard)).toBe(guardMock);
+    });
   });
 
   describe('overrideInterceptor', () => {
@@ -103,6 +128,26 @@ describe('TestingModuleBuilder', () => {
       const builder = Test.createTestingModule({});
       const result = builder.overrideProvider('someProvider').useValue({});
       expect(result).toBe(builder);
+    });
+
+    it('should override a provider of a lazy loaded module', async () => {
+      @Injectable()
+      class Mailer {}
+
+      @ModuleDecorator({ providers: [Mailer] })
+      class MailModule {}
+
+      const mailerMock = {};
+      const testingModule = await Test.createTestingModule({})
+        .overrideProvider(Mailer)
+        .useValue(mailerMock)
+        .compile();
+
+      const moduleRef = await testingModule
+        .get(LazyModuleLoader)
+        .load(() => MailModule, { logger: false });
+
+      expect(moduleRef.get(Mailer)).toBe(mailerMock);
     });
   });
 
