@@ -817,6 +817,72 @@ describe('NestApplication', () => {
       expect((instance as any).config.getIoAdapter()).toBe(adapter);
     });
   });
+  describe('settings that init() applies to the routes', () => {
+    const createInstance = () => {
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const httpAdapter = new NoopHttpAdapter({});
+      container.setHttpAdapter(httpAdapter);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      const warnSpy = vi
+        .spyOn((instance as any).logger, 'warn')
+        .mockImplementation(() => {});
+      return { instance, warnSpy };
+    };
+
+    const settings: [string, (instance: NestApplication) => unknown][] = [
+      ['setGlobalPrefix', instance => instance.setGlobalPrefix('api')],
+      ['enableVersioning', instance => instance.enableVersioning()],
+      [
+        'useGlobalFilters',
+        instance => instance.useGlobalFilters({ catch: vi.fn() }),
+      ],
+      [
+        'useGlobalPipes',
+        instance => instance.useGlobalPipes({ transform: vi.fn() }),
+      ],
+      [
+        'useGlobalGuards',
+        instance => instance.useGlobalGuards({ canActivate: vi.fn() }),
+      ],
+      [
+        'useGlobalInterceptors',
+        instance => instance.useGlobalInterceptors({ intercept: vi.fn() }),
+      ],
+    ];
+
+    it.each(settings)(
+      'should not warn when %s() is called before init()',
+      async (_, call) => {
+        const { instance, warnSpy } = createInstance();
+
+        call(instance);
+        await instance.init();
+
+        expect(warnSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(settings)(
+      'should warn when %s() is called after init()',
+      async (name, call) => {
+        const { instance, warnSpy } = createInstance();
+        await instance.init();
+
+        call(instance);
+
+        expect(warnSpy).toHaveBeenCalledExactlyOnceWith(
+          `app.${name}() was called after the application was initialized, so it may not take effect on the routes that are already registered. Call it before app.init() / app.listen().`,
+        );
+      },
+    );
+  });
   describe('enableCsrfProtection', () => {
     const createApp = (adapter: any) => {
       const applicationConfig = new ApplicationConfig();
