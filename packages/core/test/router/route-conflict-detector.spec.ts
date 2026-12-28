@@ -536,6 +536,44 @@ describe('RouteConflictDetector', () => {
       expect(conflicts).toHaveLength(0);
     });
 
+    it('should flag a HEAD route registered after a GET route that matches the same request', () => {
+      const getRoute = makeResolvedRoute({
+        path: '/files/:id',
+        method: RequestMethod.GET,
+      });
+      const headRoute = makeResolvedRoute({
+        path: '/files/:id',
+        method: RequestMethod.HEAD,
+      });
+
+      const conflicts = RouteConflictDetector.detect(
+        [getRoute, headRoute],
+        undefined,
+      );
+
+      expect(conflicts).toEqual([
+        { winner: getRoute, shadowed: headRoute, kind: 'shadow' },
+      ]);
+    });
+
+    it('should not flag a HEAD route registered before a GET route', () => {
+      const headRoute = makeResolvedRoute({
+        path: '/files/:id',
+        method: RequestMethod.HEAD,
+      });
+      const getRoute = makeResolvedRoute({
+        path: '/files/:id',
+        method: RequestMethod.GET,
+      });
+
+      const conflicts = RouteConflictDetector.detect(
+        [headRoute, getRoute],
+        undefined,
+      );
+
+      expect(conflicts).toHaveLength(0);
+    });
+
     it('should not flag routes on different hosts', () => {
       const apiRoute = makeResolvedRoute({
         path: '/users/:userId',

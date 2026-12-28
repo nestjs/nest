@@ -3,9 +3,11 @@ import {
   NestApplicationOptions,
   RouteConflictPolicyLevel,
 } from '@nestjs/common';
+import { RouteConflictException } from '@nestjs/core/errors/exceptions/route-conflict.exception.js';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DuplicateModule } from '../src/duplicate/duplicate.module.js';
+import { HeadAfterGetModule } from '../src/head-after-get/head-after-get.module.js';
 import { HostPatternModule } from '../src/host-pattern/host-pattern.module.js';
 import { MultiUserModule } from '../src/multi-user/multi-user.module.js';
 import { PathCaseModule } from '../src/path-case/path-case.module.js';
@@ -383,6 +385,19 @@ describe('Route conflict policy (Express, declaration strategy)', () => {
       const response = await request(app.getHttpServer()).get('/encoded/%2f');
       expect(response.status).toBe(200);
       expect(response.body).toEqual({ handler: 'upperHex' });
+    });
+  });
+
+  describe('with a HEAD route declared after a GET route on the same path', () => {
+    it('aborts bootstrap with shadow=error, as Express answers HEAD requests with the GET handler', async () => {
+      const app = await buildApp(
+        HeadAfterGetModule,
+        { routeConflictPolicy: { shadow: 'error' } },
+        createCaptureLogger(),
+      );
+
+      await expect(app.init()).rejects.toThrow(RouteConflictException);
+      await app.close();
     });
   });
 });

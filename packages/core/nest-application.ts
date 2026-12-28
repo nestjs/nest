@@ -10,6 +10,7 @@ import {
   type PipeTransform,
   type SecurityHeadersOptions,
   type VersioningOptions,
+  RequestMethod,
   VersioningType,
   type WebSocketAdapter,
 } from '@nestjs/common';
@@ -44,6 +45,7 @@ import {
   isString,
 } from '@nestjs/common/internal';
 import { ResolvedRoute } from './router/interfaces/resolved-route.interface.js';
+import { RouteConflict } from './router/interfaces/route-conflict.interface.js';
 import { RouteConflictDetector } from './router/route-conflict-detector.js';
 import { RouteSpecificitySorter } from './router/route-specificity-sorter.js';
 import { CrossOriginProtection } from './security/cross-origin-protection.js';
@@ -411,7 +413,8 @@ export class NestApplication
           : conflicts.filter(conflict =>
               conflict.kind === 'duplicate'
                 ? routesToSkip.has(conflict.shadowed)
-                : RouteConflictDetector.pathsHaveSameShape(
+                : !this.isHeadAfterGet(conflict) &&
+                  RouteConflictDetector.pathsHaveSameShape(
                     conflict.winner.path,
                     conflict.shadowed.path,
                   ),
@@ -428,6 +431,13 @@ export class NestApplication
       if (routesToSkip.has(route)) return;
       this.routesResolver.registerResolvedRoute(this.httpAdapter, route);
     });
+  }
+
+  private isHeadAfterGet({ winner, shadowed }: RouteConflict): boolean {
+    return (
+      winner.method === RequestMethod.GET &&
+      shadowed.method === RequestMethod.HEAD
+    );
   }
 
   private hasRouteConstraints(route: ResolvedRoute): boolean {

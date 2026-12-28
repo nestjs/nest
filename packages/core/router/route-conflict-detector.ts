@@ -562,13 +562,22 @@ export class RouteConflictDetector {
   }
 
   private static methodsCanOverlap(
-    leftMethod: RequestMethod,
-    rightMethod: RequestMethod,
+    earlierMethod: RequestMethod,
+    laterMethod: RequestMethod,
   ): boolean {
-    if (leftMethod === RequestMethod.ALL || rightMethod === RequestMethod.ALL) {
+    if (
+      earlierMethod === RequestMethod.ALL ||
+      laterMethod === RequestMethod.ALL
+    ) {
       return true;
     }
-    return leftMethod === rightMethod;
+    if (
+      earlierMethod === RequestMethod.GET &&
+      laterMethod === RequestMethod.HEAD
+    ) {
+      return true;
+    }
+    return earlierMethod === laterMethod;
   }
 
   private static versionsCanOverlap(
