@@ -9,7 +9,9 @@ import type {
 } from '@nestjs/common';
 
 const ReflectorAliasProvider = {
-  provide: Reflector.name,
+  // The token the serializer interceptors of "@nestjs/common" inject. It is not
+  // read from "Reflector.name", as a minifier renames the class.
+  provide: 'Reflector',
   useExisting: Reflector,
 };
 
