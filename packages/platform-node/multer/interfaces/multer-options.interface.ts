@@ -1,3 +1,5 @@
+import type { Writable } from 'stream';
+
 /**
  * @publicApi
  */
@@ -57,6 +59,23 @@ export interface MulterOptions {
 
   /** Default character set for part header values (e.g. filename) (Default: 'latin1') */
   defParamCharset?: string;
+
+  /** Default character set for text field values that do not declare one (Default: 'utf8') */
+  defCharset?: string;
+
+  /** `highWaterMark` of the stream that parses the request body (Default: busboy's default) */
+  highWaterMark?: number;
+
+  /** `highWaterMark` of the stream of each file (Default: busboy's default) */
+  fileHwm?: number;
+
+  /**
+   * Writes the whole request body to busboy and ends it (Default:
+   * `req.pipe(busboy)`). Needed where the platform reads the body before the
+   * application does, e.g. on Google Cloud Functions and Firebase:
+   * `(req, busboy) => busboy.end(req.rawBody)`.
+   */
+  streamHandler?(req: any, busboy: Writable): void;
 
   /**
    * Decides which files are stored. Call `callback(null, false)` to skip a
