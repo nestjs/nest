@@ -2756,16 +2756,20 @@ data: test
       });
 
       it.each([
-        ['42', ['id: 42']],
-        ['', ['id: ']],
-        [undefined, ['id: 1', 'id: 2']],
+        [undefined, { id: '42', data: 'order' }, ['id: 42']],
+        [undefined, { id: '', data: 'order' }, ['id: ']],
+        [undefined, { data: 'order' }, ['id: 1', 'id: 2']],
+        ['42', { comment: 'heartbeat' }, null],
+        ['42', { data: 'order' }, ['id: 1', 'id: 2']],
       ] as const)(
-        'should preserve the reconnect cursor on error after id %j',
-        async (id, ids) => {
+        'should preserve the reconnect cursor on error with Last-Event-ID %j and event %j',
+        async (cursor, event, ids) => {
           const response = new PassThrough();
-          const request = new PassThrough();
+          const request = Object.assign(new PassThrough(), {
+            headers: { 'last-event-id': cursor },
+          });
           const result = concat(
-            of({ id, data: 'order' }),
+            of(event),
             throwError(() => new BadRequestException('feed ended')),
           );
 
