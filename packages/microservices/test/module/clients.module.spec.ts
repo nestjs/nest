@@ -4,7 +4,8 @@ import {
   Injectable,
   ValueProvider,
 } from '@nestjs/common';
-import { ClientProxyFactory } from '../../client/index.js';
+import { Test } from '@nestjs/testing';
+import { ClientProxy, ClientProxyFactory } from '../../client/index.js';
 import { Transport } from '../../enums/index.js';
 import { ClientOptions } from '../../interfaces/index.js';
 import {
@@ -120,6 +121,71 @@ describe('ClientsModule', () => {
           .providers![0] as FactoryProvider;
         expect(classTestProvider.useFactory).toBeInstanceOf(Function);
       });
+    });
+  });
+
+  describe('when the application shuts down', () => {
+    const calls: string[] = [];
+
+    class CustomClient extends ClientProxy {
+      async connect() {}
+      async close() {
+        calls.push('close');
+      }
+      async onApplicationShutdown(signal?: string) {
+        calls.push(`hook ${signal}`);
+      }
+      unwrap<T>(): T {
+        return undefined as T;
+      }
+      protected publish() {
+        return () => {};
+      }
+      protected async dispatchEvent<T>(): Promise<T> {
+        return undefined as T;
+      }
+    }
+
+    class FailingClient extends CustomClient {
+      async onApplicationShutdown() {
+        calls.push('hook');
+        throw new Error('hook failed');
+      }
+    }
+
+    const shutDown = async (dynamicModule: DynamicModule) => {
+      calls.length = 0;
+      const moduleRef = await Test.createTestingModule({
+        imports: [dynamicModule],
+      }).compile();
+      await moduleRef.init();
+      await moduleRef.close('SIGTERM');
+    };
+
+    it('should call the hook of a custom client and close it', async () => {
+      await shutDown(
+        ClientsModule.register([{ name: 'test', customClass: CustomClient }]),
+      );
+
+      expect(calls).toEqual(['hook SIGTERM', 'close']);
+    });
+
+    it('should call the hook of a custom client registered asynchronously', async () => {
+      await shutDown(
+        ClientsModule.registerAsync([
+          { name: 'test', useFactory: () => ({ customClass: CustomClient }) },
+        ]),
+      );
+
+      expect(calls).toEqual(['hook SIGTERM', 'close']);
+    });
+
+    it('should close a custom client whose hook fails', async () => {
+      await shutDown(
+        ClientsModule.register([{ name: 'test', customClass: FailingClient }]),
+      );
+
+      expect(calls).toEqual(['hook', 'close']);
     });
   });
 });

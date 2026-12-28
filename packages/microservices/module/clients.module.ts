@@ -6,6 +6,7 @@ import {
   type Provider,
   type Type,
 } from '@nestjs/common';
+import { isFunction } from '@nestjs/common/internal';
 import { ClientProxy, ClientProxyFactory } from '../client/index.js';
 import {
   ClientsModuleAsyncOptions,
@@ -107,8 +108,17 @@ export class ClientsModule {
   }
 
   private static assignOnAppShutdownHook(client: ClientProxy) {
-    (client as unknown as OnApplicationShutdown).onApplicationShutdown =
-      client.close;
+    const clientRef = client as ClientProxy & Partial<OnApplicationShutdown>;
+    const ownHook = clientRef.onApplicationShutdown;
+    clientRef.onApplicationShutdown = isFunction(ownHook)
+      ? async (signal?: string) => {
+          try {
+            await ownHook.call(client, signal);
+          } finally {
+            await client.close();
+          }
+        }
+      : client.close;
     return client;
   }
 }
