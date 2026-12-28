@@ -21,7 +21,10 @@ import { types } from 'util';
 import { getRoutingPath } from '../router/utils.js';
 import { getHostname } from './utils/hostname.util.js';
 import { onResponseClose } from './utils/on-response-close.util.js';
-import { setTextContentType } from './utils/set-text-content-type.util.js';
+import {
+  CHARSET_PATTERN,
+  setTextContentType,
+} from './utils/set-text-content-type.util.js';
 import { toWritableChunks } from './utils/to-writable-chunks.util.js';
 
 const QUERY = Symbol('query');
@@ -339,7 +342,9 @@ export class NodeResponse<
           throw new TypeError('Content-Type cannot be set to an Array');
         }
         // Adds the charset, as Express does
-        header = lookupContentType(header) || header;
+        if (!CHARSET_PATTERN.test(header)) {
+          header = lookupContentType(header) || header;
+        }
       }
       this.setHeader(field, header);
     } else {

@@ -1745,6 +1745,7 @@ describe('NodeResponse', () => {
 
     it.each([
       ['text/html; charset=latin1', 'text/html; charset=latin1'],
+      ['text/html; Charset=latin1', 'text/html; Charset=latin1'],
       ['application/vnd.api+json', 'application/vnd.api+json'],
       ['image/png', 'image/png'],
       ['unknown', 'unknown'],
