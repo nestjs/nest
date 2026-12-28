@@ -14,7 +14,10 @@ import {
   isByteStream,
   isStreamingBody,
 } from '../utils/is-streaming-body.util.js';
-import { mapStreamingBody } from '../utils/map-streaming-body.util.js';
+import {
+  isBinary,
+  mapStreamingBody,
+} from '../utils/map-streaming-body.util.js';
 import { isObject } from '../utils/shared.utils.js';
 import { CLASS_SERIALIZER_OPTIONS } from './class-serializer.constants.js';
 import { ClassSerializerContextOptions } from './class-serializer.interfaces.js';
@@ -122,7 +125,7 @@ export class ClassSerializerInterceptor implements NestInterceptor {
     plainOrClass: any,
     options: ClassSerializerContextOptions,
   ): PlainLiteralObject {
-    if (!plainOrClass) {
+    if (!plainOrClass || isBinary(plainOrClass)) {
       return plainOrClass;
     }
     if (!options.type) {

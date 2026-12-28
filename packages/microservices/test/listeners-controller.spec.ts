@@ -793,6 +793,27 @@ describe('ListenersController', () => {
     });
   });
 
+  describe('getContextId', () => {
+    it('should register the request once a handler that is not durable follows a durable one', () => {
+      const request = new RequestContextHost('pattern', {}, []);
+      const registerSpy = vi
+        .spyOn(container, 'registerRequestProvider')
+        .mockImplementation(() => {});
+      const getContextId = (isTreeDurable: boolean) =>
+        (instance as any).getContextId(request, isTreeDurable);
+
+      const contextId = getContextId(true);
+      expect(getContextId(true)).toBe(contextId);
+      expect(getContextId(false)).toBe(contextId);
+      expect(getContextId(true)).toBe(contextId);
+      expect(getContextId(false)).toBe(contextId);
+
+      expect(registerSpy).toHaveBeenCalledTimes(2);
+      expect(registerSpy.mock.calls[0]).toEqual([undefined, contextId]);
+      expect(registerSpy.mock.calls[1][0]).toBe(request);
+    });
+  });
+
   describe('insertEntrypointDefinition', () => {
     it('should inspect & insert corresponding entrypoint definitions', () => {
       class TestCtrl {}

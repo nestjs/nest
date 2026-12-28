@@ -405,7 +405,16 @@ export class ValidationPipe implements PipeTransform {
       // from another copy of rxjs.
       return false;
     }
-    const types = [String, Boolean, Number, Array, Object, Buffer, Date];
+    const types = [
+      String,
+      Boolean,
+      Number,
+      BigInt,
+      Array,
+      Object,
+      Buffer,
+      Date,
+    ];
     return !types.some(t => metatype === t) && !isNil(metatype);
   }
 

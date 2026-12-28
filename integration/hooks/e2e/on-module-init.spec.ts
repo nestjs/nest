@@ -3,6 +3,9 @@ import {
   Inject,
   Injectable,
   Module,
+  MiddlewareConsumer,
+  NestMiddleware,
+  NestModule,
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
@@ -327,6 +330,74 @@ describe('OnModuleInit', () => {
       'init:feature',
       'destroy:feature',
       'destroy:global',
+      'destroy:inner',
+    ]);
+  });
+
+  it('should order global middleware hooks after imports and before feature modules', async () => {
+    const calls: string[] = [];
+
+    @Injectable()
+    class Inner implements OnModuleInit, OnModuleDestroy {
+      onModuleInit() {
+        calls.push('init:inner');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:inner');
+      }
+    }
+    @Module({ providers: [Inner], exports: [Inner] })
+    class InnerModule {}
+
+    @Injectable()
+    class GlobalMiddleware
+      implements NestMiddleware, OnModuleInit, OnModuleDestroy
+    {
+      constructor(private inner: Inner) {}
+      use(req: any, res: any, next: () => void) {
+        next();
+      }
+      onModuleInit() {
+        calls.push('init:global-middleware');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:global-middleware');
+      }
+    }
+    @Global()
+    @Module({ imports: [InnerModule] })
+    class GlobalModule implements NestModule {
+      configure(consumer: MiddlewareConsumer) {
+        consumer.apply(GlobalMiddleware).forRoutes('*');
+      }
+    }
+
+    @Injectable()
+    class Feature implements OnModuleInit, OnModuleDestroy {
+      onModuleInit() {
+        calls.push('init:feature');
+      }
+      onModuleDestroy() {
+        calls.push('destroy:feature');
+      }
+    }
+    @Module({ providers: [Feature] })
+    class FeatureModule {}
+    @Module({ imports: [FeatureModule, GlobalModule] })
+    class AppModule {}
+
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.init();
+    await app.close();
+    expect(calls).toEqual([
+      'init:inner',
+      'init:global-middleware',
+      'init:feature',
+      'destroy:feature',
+      'destroy:global-middleware',
       'destroy:inner',
     ]);
   });

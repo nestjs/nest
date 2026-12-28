@@ -416,6 +416,19 @@ describe('ClassSerializerInterceptor', () => {
       expect(mockTransformerPackage.classToPlain).not.toHaveBeenCalled();
     });
 
+    it.each<[string, unknown]>([
+      ['a Uint8Array', new Uint8Array([1, 2, 3])],
+      ['an ArrayBuffer', new Uint8Array([1, 2, 3]).buffer],
+      ['a DataView', new DataView(new Uint8Array([1, 2, 3]).buffer)],
+    ])('should return %s unchanged, alone or in an array', (_, binary) => {
+      interceptor = new ClassSerializerInterceptor(mockReflector, {
+        transformerPackage: classTransformer,
+      });
+
+      expect(interceptor.serialize(binary as any, {})).toBe(binary);
+      expect(interceptor.serialize([binary] as any, {})[0]).toBe(binary);
+    });
+
     it('should transform plain object', () => {
       const input = { id: 1, name: 'Test' };
       const output = { id: 1 };

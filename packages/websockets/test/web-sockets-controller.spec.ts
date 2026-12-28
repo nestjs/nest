@@ -2305,6 +2305,24 @@ describe('WebSocketsController', () => {
     });
   });
 
+  describe('getContextId', () => {
+    it('should register the client once a handler that is not durable follows a durable one', () => {
+      const client = {};
+      const registerSpy = vi
+        .spyOn(container, 'registerRequestProvider')
+        .mockImplementation(() => {});
+
+      const contextId = instance.getContextId(client, true);
+      expect(instance.getContextId(client, true)).toBe(contextId);
+      expect(instance.getContextId(client, false)).toBe(contextId);
+      expect(instance.getContextId(client, true)).toBe(contextId);
+      expect(instance.getContextId(client, false)).toBe(contextId);
+
+      expect(registerSpy).toHaveBeenCalledTimes(2);
+      expect(registerSpy.mock.calls[0]).toEqual([undefined, contextId]);
+      expect(registerSpy.mock.calls[1][0]).toBe(client);
+    });
+  });
   describe('printSubscriptionLogs', () => {
     it('should not throw when gateway has no constructor name', () => {
       const noNameGateway = Object.create(null);

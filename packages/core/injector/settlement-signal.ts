@@ -63,10 +63,13 @@ export class SettlementSignal {
    * is still waiting, directly or through other pending dependencies, on the
    * given wrapper.
    * @param wrapperId Wrapper id to check.
+   * @param wrapperSignal Signal of the load that asks, if known. A transient
+   * provider asks for its own transient dependencies on behalf of its inquirer,
+   * whose id is then the given one.
    * @returns True if relationship is circular, false otherwise.
    */
-  public isCycle(wrapperId: string) {
-    return this.waitsOn(wrapperId, new Set());
+  public isCycle(wrapperId: string, wrapperSignal?: SettlementSignal) {
+    return this.waitsOn(wrapperId, wrapperSignal, new Set());
   }
 
   /**
@@ -79,7 +82,14 @@ export class SettlementSignal {
     this._refs.clear();
   }
 
-  private waitsOn(wrapperId: string, visited: Set<SettlementSignal>): boolean {
+  private waitsOn(
+    wrapperId: string,
+    wrapperSignal: SettlementSignal | undefined,
+    visited: Set<SettlementSignal>,
+  ): boolean {
+    if (this === wrapperSignal) {
+      return true;
+    }
     if (this.completed || visited.has(this)) {
       return false;
     }
@@ -88,7 +98,7 @@ export class SettlementSignal {
     for (const [refId, ref] of this._refs) {
       if (
         refId === wrapperId ||
-        ref.settlementSignal?.waitsOn(wrapperId, visited)
+        ref.settlementSignal?.waitsOn(wrapperId, wrapperSignal, visited)
       ) {
         return true;
       }

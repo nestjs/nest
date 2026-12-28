@@ -4,9 +4,11 @@ import {
   type CallHandler,
   Controller,
   type ExecutionContext,
+  FileTypeValidator,
   type INestApplication,
   Module,
   type NestInterceptor,
+  ParseFilePipe,
   Post,
   Req,
   RequestTimeoutException,
@@ -36,7 +38,7 @@ import { catchError, throwError, timeout } from 'rxjs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import request from 'supertest';
-import { createApp, txt } from './utils.js';
+import { createApp, PNG, txt } from './utils.js';
 
 const uploadDir = mkdtempSync(join(tmpdir(), 'nest-upload-custom-'));
 
@@ -51,6 +53,14 @@ class TimeoutInterceptor implements NestInterceptor {
     );
   }
 }
+
+const readSize = async (stream: AsyncIterable<Buffer>) => {
+  let size = 0;
+  for await (const chunk of stream) {
+    size += chunk.length;
+  }
+  return size;
+};
 
 /** Records errors raised while parsing or handling `/stalled-stream`. */
 const stalledStreamErrors: string[] = [];
@@ -192,6 +202,41 @@ class FastifyUploadController {
   )
   echo(@UploadedFile() file: any) {
     return new StreamableFile(file.stream, { type: file.mimetype });
+  }
+
+  @Post('validated-stream')
+  @UseInterceptors(
+    FileStreamInterceptor('upload', { limits: { fileSize: 1024 } }),
+  )
+  async validatedStream(
+    @UploadedFile(
+      new ParseFilePipe({
+        validators: [new FileTypeValidator({ fileType: 'image/png' })],
+      }),
+    )
+    file: any,
+  ) {
+    return { size: await readSize(file.stream) };
+  }
+
+  @Post('validated-stream-with-fallback')
+  @UseInterceptors(
+    FileStreamInterceptor('upload', { limits: { fileSize: 1024 } }),
+  )
+  async validatedStreamWithFallback(
+    @UploadedFile(
+      new ParseFilePipe({
+        validators: [
+          new FileTypeValidator({
+            fileType: 'image/png',
+            fallbackToMimetype: true,
+          }),
+        ],
+      }),
+    )
+    file: any,
+  ) {
+    return { size: await readSize(file.stream) };
   }
 
   @Post('stalled-stream')
@@ -514,6 +559,25 @@ describe('File upload (Fastify)', () => {
         server.off('connection', onConnection);
       }
     });
+
+    it.each(['/validated-stream', '/validated-stream-with-fallback'])(
+      'should answer 413 when a file validated by its type exceeds fileSize (%s)',
+      async path => {
+        const png = { filename: 'a.png', contentType: 'image/png' };
+
+        const accepted = await request(app.getHttpServer())
+          .post(path)
+          .attach('upload', PNG, png);
+        expect(accepted.status).toBe(201);
+        expect(accepted.body).toEqual({ size: PNG.length });
+
+        const rejected = await request(app.getHttpServer())
+          .post(path)
+          .attach('upload', Buffer.concat([PNG, Buffer.alloc(1024)]), png);
+        expect(rejected.status).toBe(413);
+        expect(rejected.body.message).toBe('File too large');
+      },
+    );
 
     it('should let the handler pipe the stream back out', async () => {
       const res = await http()
