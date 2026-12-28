@@ -42,7 +42,13 @@ export interface CsrfProtectionOptions<TRequest = any> {
    * `{ path, method, version? }` to narrow by method and version (the
    * version segment of the path with URI versioning, the version the request
    * asks for otherwise), without the global prefix, which is added unless
-   * the route is excluded from it. Unlike `exclude()`, the match is exact:
+   * the route is excluded from it. With header, media type or custom
+   * versioning, a route given without a version, or with
+   * `version: VERSION_NEUTRAL` alone, is excluded for every version; list
+   * the versions instead to narrow it (`[VERSION_NEUTRAL]` only covers the
+   * requests that ask for no version).
+   *
+   * Unlike `MiddlewareConsumer.exclude()`, the match is exact:
    * case-sensitive, without an optional trailing slash, and never for
    * non-canonical request paths (`//`, dot segments, `;`, encoded `/` or
    * `.`), which a router could resolve to a route that is not excluded.
