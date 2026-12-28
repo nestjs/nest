@@ -4,6 +4,7 @@ import {
   Injectable,
   SetMetadata,
 } from '@nestjs/common';
+import { isFunction } from '@nestjs/common/internal';
 import { uid } from 'uid';
 import { getClassRef } from '../helpers/class-ref-registry.js';
 import { InstanceWrapper } from '../injector/instance-wrapper.js';
@@ -149,8 +150,12 @@ export class DiscoveryService {
     // prototype, so the class comes from the class-ref registry
     const { instance, metatype } = instanceWrapper;
     const clsRef =
-      (instance == null ? undefined : getClassRef(instance)) ?? metatype!;
-    return Reflect.getMetadata(decorator.KEY, clsRef);
+      (instance == null ? undefined : getClassRef(instance)) ?? metatype;
+    // A value provider has no class when it is "null", "undefined" or an
+    // object without a prototype (e.g., the namespace object of an ES module)
+    return isFunction(clsRef)
+      ? Reflect.getMetadata(decorator.KEY, clsRef)
+      : undefined!;
   }
 
   /**

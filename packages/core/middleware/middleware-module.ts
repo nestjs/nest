@@ -5,6 +5,7 @@ import { RuntimeException } from '../errors/exceptions/runtime.exception.js';
 import { ExceptionsHandler } from '../exceptions/exceptions-handler.js';
 import { ContextIdFactory } from '../helpers/context-id-factory.js';
 import { ExecutionContextHost } from '../helpers/execution-context-host.js';
+import { registerRequest } from '../helpers/register-request.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
 import { NestContainer } from '../injector/container.js';
 import { Injector } from '../injector/injector.js';
@@ -15,7 +16,6 @@ import {
   Entrypoint,
   MiddlewareEntrypointMetadata,
 } from '../inspector/interfaces/entrypoint.interface.js';
-import { REQUEST_CONTEXT_ID } from '../router/request/request-constants.js';
 import { RouterExceptionFilters } from '../router/router-exception-filters.js';
 import { RouterProxy } from '../router/router-proxy.js';
 import { isRequestMethodAll } from '../router/utils/index.js';
@@ -451,19 +451,12 @@ export class MiddlewareModule<
 
   private getContextId(request: unknown, isTreeDurable: boolean): ContextId {
     const contextId = ContextIdFactory.getByRequest(request as object);
-    if (!request![REQUEST_CONTEXT_ID]) {
-      Object.defineProperty(request, REQUEST_CONTEXT_ID, {
-        value: contextId,
-        enumerable: false,
-        writable: false,
-        configurable: false,
-      });
-
-      const requestProviderValue = isTreeDurable
-        ? contextId.payload
-        : Object.assign(request as object, contextId.payload);
-      this.container.registerRequestProvider(requestProviderValue, contextId);
-    }
+    registerRequest(
+      this.container,
+      request as object,
+      contextId,
+      isTreeDurable,
+    );
     return contextId;
   }
 }

@@ -66,18 +66,18 @@ describe('RouteConflictDetector', () => {
 
     it('should classify segments that mix text and params', () => {
       expect(RouteConflictDetector.tokenizePath('/v:version/items')).toEqual([
-        { kind: 'mixed', value: 'v:version' },
+        { kind: 'mixed', value: 'v:version', requiredTextLength: 1 },
         { kind: 'literal', value: 'items' },
       ]);
       expect(RouteConflictDetector.tokenizePath('/files/:name.:ext')).toEqual([
         { kind: 'literal', value: 'files' },
-        { kind: 'mixed', value: ':name.:ext' },
+        { kind: 'mixed', value: ':name.:ext', requiredTextLength: 1 },
       ]);
     });
 
     it('should classify a wildcard after text in the same segment as mixed', () => {
       expect(RouteConflictDetector.tokenizePath('/static*path')).toEqual([
-        { kind: 'mixed', value: 'static*path' },
+        { kind: 'mixed', value: 'static*path', requiredTextLength: 6 },
       ]);
     });
 
@@ -87,7 +87,7 @@ describe('RouteConflictDetector', () => {
         { kind: 'param', value: 'userId' },
       ]);
       expect(RouteConflictDetector.tokenizePath('/report{.:format}')).toEqual([
-        { kind: 'mixed', value: 'report.:format' },
+        { kind: 'mixed', value: 'report.:format', requiredTextLength: 6 },
       ]);
     });
 
@@ -536,6 +536,44 @@ describe('RouteConflictDetector', () => {
       expect(conflicts).toHaveLength(0);
     });
 
+    it('should flag a HEAD route registered after a GET route that matches the same request', () => {
+      const getRoute = makeResolvedRoute({
+        path: '/files/:id',
+        method: RequestMethod.GET,
+      });
+      const headRoute = makeResolvedRoute({
+        path: '/files/:id',
+        method: RequestMethod.HEAD,
+      });
+
+      const conflicts = RouteConflictDetector.detect(
+        [getRoute, headRoute],
+        undefined,
+      );
+
+      expect(conflicts).toEqual([
+        { winner: getRoute, shadowed: headRoute, kind: 'shadow' },
+      ]);
+    });
+
+    it('should not flag a HEAD route registered before a GET route', () => {
+      const headRoute = makeResolvedRoute({
+        path: '/files/:id',
+        method: RequestMethod.HEAD,
+      });
+      const getRoute = makeResolvedRoute({
+        path: '/files/:id',
+        method: RequestMethod.GET,
+      });
+
+      const conflicts = RouteConflictDetector.detect(
+        [headRoute, getRoute],
+        undefined,
+      );
+
+      expect(conflicts).toHaveLength(0);
+    });
+
     it('should not flag routes on different hosts', () => {
       const apiRoute = makeResolvedRoute({
         path: '/users/:userId',
@@ -944,6 +982,36 @@ describe('RouteConflictDetector', () => {
       expect(loggedMessage).toContain('shadowed');
       expect(loggedMessage).toContain('/users/me');
       expect(loggedMessage).toContain('/users/:userId');
+    });
+
+    it('should name the HTTP method of each route in a shadow message', () => {
+      const policy: RouteConflictPolicy = { shadow: 'warn' };
+      const allRoute = makeResolvedRoute({
+        path: '/users',
+        method: RequestMethod.ALL,
+        methodName: 'proxy',
+      });
+      const getRoute = makeResolvedRoute({
+        path: '/users',
+        method: RequestMethod.GET,
+        methodName: 'list',
+      });
+
+      RouteConflictDetector.handle(
+        [
+          { winner: allRoute, shadowed: getRoute, kind: 'shadow' },
+          { winner: getRoute, shadowed: allRoute, kind: 'shadow' },
+        ],
+        policy,
+        logger,
+      );
+
+      expect(warnSpy.mock.calls[0][0]).toContain(
+        'Route GET /users (UsersController#list) is shadowed by ALL /users (UsersController#proxy).',
+      );
+      expect(warnSpy.mock.calls[1][0]).toContain(
+        'Route ALL /users (UsersController#proxy) is shadowed by GET /users (UsersController#list).',
+      );
     });
 
     it('should remain silent when the matching kind is set to "off"', () => {
