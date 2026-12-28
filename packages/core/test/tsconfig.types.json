@@ -9,6 +9,7 @@
     "nest-factory.spec.ts",
     "../../common/test/decorators/apply-decorators.types.spec.ts",
     "../../microservices/test/client/client-proxy-factory.spec.ts",
+    "../../microservices/test/decorators/event-pattern.decorator.types.spec.ts",
     "../../platform-fastify/test/adapters/fastify-adapter.types.spec.ts",
     "../../platform-fastify/test/interfaces/fastify-static-options.types.spec.ts",
     "../../platform-fastify/test/interfaces/fastify-view-options.types.spec.ts",
