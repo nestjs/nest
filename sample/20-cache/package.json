@@ -23,7 +23,7 @@
     "@nestjs/common": "12.6.2",
     "@nestjs/core": "12.6.2",
     "@nestjs/platform-express": "12.6.2",
-    "cache-manager": "7.2.9",
+    "cache-manager": "7.2.12",
     "class-transformer": "0.5.1",
     "class-validator": "0.15.1",
     "reflect-metadata": "0.2.2",
