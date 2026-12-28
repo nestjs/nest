@@ -2,7 +2,13 @@ import { Logger, RequestMethod } from '@nestjs/common';
 import { loadPackage } from '@nestjs/common/utils/load-package.util.js';
 import * as microservicesPackage from '@nestjs/microservices';
 import { MicroserviceOptions } from '@nestjs/microservices';
+import { once } from 'events';
+import { readFileSync } from 'fs';
 import { createServer } from 'http';
+import { createServer as createHttpsServer } from 'https';
+import { connect } from 'net';
+import { fileURLToPath } from 'url';
+import { connect as tlsConnect } from 'tls';
 import { ApplicationConfig } from '../application-config.js';
 import { MESSAGES } from '../constants.js';
 import { CookieSigner } from '../helpers/cookies/cookie-signer.js';
@@ -284,6 +290,65 @@ describe('NestApplication', () => {
       expect(socketModule.rejectClients).toHaveBeenCalledOnce();
       expect(socketModule.acceptClients).not.toHaveBeenCalled();
     });
+
+    it('should initialize only once when init() is called concurrently', async () => {
+      const instance = createInstance();
+      const httpAdapter = (instance as any).httpAdapter;
+      httpAdapter.init = vi.fn(
+        () => new Promise<void>(resolve => setImmediate(resolve)),
+      );
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockResolvedValue(undefined);
+      const bootstrapHookSpy = vi
+        .spyOn(instance as any, 'callBootstrapHook')
+        .mockResolvedValue(undefined);
+
+      await Promise.all([instance.init(), instance.init()]);
+
+      expect(httpAdapter.init).toHaveBeenCalledOnce();
+      expect(initHookSpy).toHaveBeenCalledOnce();
+      expect(bootstrapHookSpy).toHaveBeenCalledOnce();
+    });
+
+    it('should reject every concurrent init() call when initialization fails', async () => {
+      const instance = createInstance();
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockRejectedValue(new Error('init failed'));
+
+      const results = await Promise.allSettled([
+        instance.init(),
+        instance.init(),
+      ]);
+
+      expect(results.map(({ status }) => status)).toEqual([
+        'rejected',
+        'rejected',
+      ]);
+      expect(initHookSpy).toHaveBeenCalledOnce();
+    });
+
+    it('should not deadlock when an init hook awaits close()', async () => {
+      const instance = createInstance();
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(() =>
+        instance.close(),
+      );
+
+      await expect(instance.init()).resolves.toBe(instance);
+    });
+
+    it('should allow retrying init() after a failed initialization', async () => {
+      const instance = createInstance();
+      const initHookSpy = vi
+        .spyOn(instance as any, 'callInitHook')
+        .mockRejectedValueOnce(new Error('transient init error'))
+        .mockResolvedValueOnce(undefined);
+
+      await expect(instance.init()).rejects.toThrow('transient init error');
+      await expect(instance.init()).resolves.toBe(instance);
+      expect(initHookSpy).toHaveBeenCalledTimes(2);
+    });
   });
   describe('close', () => {
     it('should close the connected microservices while the HTTP server waits for its requests', async () => {
@@ -348,6 +413,62 @@ describe('NestApplication', () => {
         await instance.close();
 
         expect(timeouts).toEqual([keepAliveTimeout, expected]);
+      },
+    );
+
+    const readTlsFile = (name: string) =>
+      readFileSync(
+        fileURLToPath(
+          new URL(
+            `../../../integration/microservices/src/tcp-tls/${name}`,
+            import.meta.url,
+          ),
+        ),
+      );
+
+    it.each([
+      ['http', () => createServer(), 'connection', connect],
+      [
+        'https',
+        () =>
+          createHttpsServer({
+            key: readTlsFile('privkey.pem'),
+            cert: readTlsFile('ca.cert.pem'),
+          }),
+        'secureConnection',
+        (port: number, host: string) =>
+          tlsConnect({ port, host, rejectUnauthorized: false }),
+      ],
+    ])(
+      'should not wait for a connection that has not sent a request (%s)',
+      async (_, createHttpServer, connectionEvent, connectTo) => {
+        const server = createHttpServer();
+        const httpAdapter = new NoopHttpAdapter(server);
+        httpAdapter.setHttpServer(server);
+        httpAdapter.close = () => new Promise(resolve => server.close(resolve));
+
+        const applicationConfig = new ApplicationConfig();
+        const container = new NestContainer(applicationConfig);
+        container.setHttpAdapter(httpAdapter);
+        const instance = new NestApplication(
+          container,
+          httpAdapter,
+          applicationConfig,
+          new GraphInspector(container),
+          {},
+        );
+        await instance.listen(0, '127.0.0.1');
+        const connected = once(server, connectionEvent);
+        const client = connectTo(server.address().port, '127.0.0.1');
+        client.on('error', () => {});
+
+        try {
+          await connected;
+          await instance.close();
+          await vi.waitFor(() => expect(instance['connections'].size).toBe(0));
+        } finally {
+          client.destroy();
+        }
       },
     );
 

@@ -1,4 +1,4 @@
-import { Metadata } from '@grpc/grpc-js';
+import { type Client, connectivityState, Metadata } from '@grpc/grpc-js';
 import { Logger } from '@nestjs/common';
 import { AsyncLocalStorage } from 'async_hooks';
 import { EventEmitter } from 'events';
@@ -1029,6 +1029,17 @@ describe('ClientGrpcProxy', () => {
     });
   });
   describe('close', () => {
+    it('should close the channel when the service declares a Close RPC', () => {
+      const grpcClient = client.getClientByServiceName<Client>('TestService');
+      const channel = grpcClient.getChannel();
+
+      client.close();
+
+      expect(channel.getConnectivityState(false)).toBe(
+        connectivityState.SHUTDOWN,
+      );
+    });
+
     it('should call "close" method', () => {
       const grpcClient = { close: vi.fn() };
       untypedClient.clients.set('test', grpcClient);

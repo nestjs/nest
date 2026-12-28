@@ -310,6 +310,56 @@ describe('RouterResponseController', () => {
       await vi.waitFor(() => expect(onFinally).toHaveBeenCalledTimes(1));
     });
 
+    describe('when the status precludes a body', () => {
+      it.each([204, 205, 304])(
+        'should not start a generator for a %i response',
+        async statusCode => {
+          const target = { statusCode };
+          const onStart = vi.fn();
+          await routerResponseController.stream(
+            (async function* () {
+              onStart();
+              yield 'report';
+            })(),
+            target,
+            request,
+          );
+
+          expect(onStart).not.toHaveBeenCalled();
+          expect(reply).toHaveBeenCalledOnce();
+        },
+      );
+
+      it('should cancel a web stream when the handler specifies 204', async () => {
+        const onCancel = vi.fn();
+        await routerResponseController.stream(
+          new ReadableStream({
+            start: controller => controller.enqueue('unused'),
+            cancel: onCancel,
+          }),
+          response,
+          request,
+          { statusCode: 204 },
+        );
+
+        await vi.waitFor(() => expect(onCancel).toHaveBeenCalledOnce());
+      });
+
+      it('should still send a Response that overrides a 304', async () => {
+        await routerResponseController.stream(
+          new Response('report'),
+          { statusCode: 304 },
+          request,
+        );
+
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of repliedFile().getStream()) {
+          chunks.push(chunk);
+        }
+        expect(Buffer.concat(chunks).toString()).toBe('report');
+      });
+    });
+
     describe('for HEAD', () => {
       const head = { method: 'HEAD', socket: new PassThrough() };
 
@@ -370,6 +420,42 @@ describe('RouterResponseController', () => {
       });
     });
 
+    it('should cancel a pending read when middleware finishes the response on a keep-alive connection', async () => {
+      const socket = new PassThrough();
+      const res = new PassThrough();
+      const cancel = vi.fn();
+      const sending = routerResponseController.stream(
+        new Response(new ReadableStream({ cancel })),
+        res,
+        { method: 'GET', socket },
+      );
+
+      res.end();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(socket.listenerCount('close')).toBe(0);
+      expect(reply).not.toHaveBeenCalled();
+      await sending;
+    });
+
+    it('should not start a body after middleware has ended the response', async () => {
+      const res = new PassThrough();
+      res.end();
+      const start = vi.fn();
+      await routerResponseController.stream(
+        (async function* () {
+          start();
+          yield 'late';
+        })(),
+        res,
+        request,
+      );
+
+      expect(start).not.toHaveBeenCalled();
+      expect(reply).not.toHaveBeenCalled();
+    });
+
     describe('when the client goes away', () => {
       it('should stop waiting for the first chunk, and reply nothing', async () => {
         const socket = new PassThrough();
@@ -411,11 +497,13 @@ describe('RouterResponseController', () => {
       it('should stop listening once the first chunk is there', async () => {
         const socket = new PassThrough();
 
-        await routerResponseController.stream(generator('a'), response, {
+        const res = new PassThrough();
+        await routerResponseController.stream(generator('a'), res, {
           method: 'GET',
           socket,
         });
 
+        expect(res.listenerCount('finish')).toBe(0);
         expect(socket.listenerCount('close')).toBeLessThanOrEqual(
           new PassThrough().listenerCount('close'),
         );
@@ -2107,16 +2195,23 @@ data: test
       request.destroy();
     });
 
-    it('should end the response to a HEAD request once the headers are committed', async () => {
+    it.each([
+      ['HEAD', 200],
+      ['GET', 204],
+    ])('should end %s %i after headers', async (method, statusCode) => {
       const writeHead = vi.fn();
       const response = new Writable({
         write(_chunk, _encoding, cb) {
           cb();
         },
       });
-      Object.assign(response, { writeHead, flushHeaders: vi.fn() });
+      Object.assign(response, {
+        statusCode,
+        writeHead,
+        flushHeaders: vi.fn(),
+      });
       const request = Object.assign(attachSocket(new PassThrough()), {
-        method: 'HEAD',
+        method,
       });
       const teardown = vi.fn();
       // A producer that never completes, like an interval
@@ -2133,7 +2228,7 @@ data: test
 
       expect(writeHead).toHaveBeenCalledOnce();
       expect(writeHead).toHaveBeenCalledWith(
-        200,
+        statusCode,
         expect.objectContaining({ 'Content-Type': 'text/event-stream' }),
       );
       expect(teardown).toHaveBeenCalledOnce();
@@ -2593,6 +2688,32 @@ data: test
         },
       );
 
+      it('should write queued events before the producer error', async () => {
+        const response = new PassThrough();
+        const request = new PassThrough();
+        const result = concat(
+          of({ data: 'paid' }, { data: 'packed' }, { data: 'shipped' }),
+          throwError(() => new BadRequestException('feed ended')),
+        );
+
+        await routerResponseController.sse(
+          result,
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+        );
+        await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+        const content = response.read().toString();
+        expect(content.match(/^(?:data|event): .*$/gm)).toEqual([
+          'data: paid',
+          'data: packed',
+          'data: shipped',
+          'event: error',
+          'data: feed ended',
+        ]);
+        request.destroy();
+      });
+
       it('should write an error event and end the stream when a message cannot be serialized', async () => {
         class Sink extends Writable {
           private readonly chunks: string[] = [];
@@ -2632,6 +2753,34 @@ data: test
         expect(response.writableFinished).toBe(true);
         request.destroy();
       });
+
+      it.each([
+        ['42', ['id: 42']],
+        ['', ['id: ']],
+        [undefined, ['id: 1', 'id: 2']],
+      ] as const)(
+        'should preserve the reconnect cursor on error after id %j',
+        async (id, ids) => {
+          const response = new PassThrough();
+          const request = new PassThrough();
+          const result = concat(
+            of({ id, data: 'order' }),
+            throwError(() => new BadRequestException('feed ended')),
+          );
+
+          await routerResponseController.sse(
+            result,
+            response as unknown as ServerResponse,
+            request as unknown as IncomingMessage,
+          );
+          await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+          const content = response.read().toString();
+          expect(content).toContain('event: error');
+          expect(content.match(/^id: .*$/gm)).toEqual(ids);
+          request.destroy();
+        },
+      );
 
       it('should write an error event and end the stream when a message field cannot be serialized', async () => {
         class Sink extends Writable {

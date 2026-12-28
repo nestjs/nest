@@ -3,5 +3,9 @@ syntax = "proto3";
 package test;
 
 service TestService {
+  rpc Close (Session) returns (Session);
+}
 
+message Session {
+  string id = 1;
 }

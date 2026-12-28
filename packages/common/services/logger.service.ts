@@ -299,7 +299,9 @@ export class Logger implements LoggerService {
   static overrideLogger(logger: LoggerService | LogLevel[] | boolean) {
     if (Array.isArray(logger)) {
       Logger.logLevels = logger;
-      return this.staticInstanceRef?.setLogLevels?.(logger);
+      // Logging may have been disabled before ("logger: false").
+      this.staticInstanceRef ??= DEFAULT_LOGGER;
+      return this.staticInstanceRef.setLogLevels?.(logger);
     }
     if (isObject(logger)) {
       if (logger instanceof Logger && logger.constructor !== Logger) {

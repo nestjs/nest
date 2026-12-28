@@ -541,7 +541,48 @@ describe('ServerMqtt', () => {
         [pattern]: handler,
       });
       server.bindEvents(mqttClient);
-      expect(subscribeSpy).toHaveBeenCalledWith(pattern, undefined);
+      expect(subscribeSpy).toHaveBeenCalledWith(
+        pattern,
+        undefined,
+        expect.any(Function),
+      );
+    });
+
+    it('should log a warning when the broker refuses a subscription', () => {
+      const warnSpy = vi
+        .spyOn(untypedServer.logger, 'warn')
+        .mockImplementation(() => undefined);
+      subscribeSpy.mockImplementation((_topic, _options, callback) =>
+        callback?.(new Error('Subscribe error: Not authorized'), [], {
+          cmd: 'suback',
+          granted: [0x87],
+        }),
+      );
+      untypedServer.messageHandlers = objectToMap({
+        'orders/created': vi.fn(),
+      });
+
+      server.bindEvents(mqttClient);
+
+      expect(warnSpy).toHaveBeenCalledExactlyOnceWith(
+        'The broker refused the subscription to "orders/created": Subscribe error: Not authorized',
+      );
+    });
+
+    it('should not log a warning when the connection is lost before the broker answers', () => {
+      const warnSpy = vi
+        .spyOn(untypedServer.logger, 'warn')
+        .mockImplementation(() => undefined);
+      subscribeSpy.mockImplementation((_topic, _options, callback) =>
+        callback?.(new Error('Connection closed'), []),
+      );
+      untypedServer.messageHandlers = objectToMap({
+        'orders/created': vi.fn(),
+      });
+
+      server.bindEvents(mqttClient);
+
+      expect(warnSpy).not.toHaveBeenCalled();
     });
 
     describe('per-handler QoS via extras.qos', () => {

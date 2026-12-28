@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { ExecutionContextHost } from '@nestjs/core/helpers/execution-context-host.js';
-import { lastValueFrom, of, throwError } from 'rxjs';
+import { defer, lastValueFrom, Observable, of, throwError } from 'rxjs';
 import { CUSTOM_ROUTE_ARGS_METADATA } from '../../../common/constants.js';
 import {
   Injectable,
@@ -194,6 +194,106 @@ describe('WsContextCreator', () => {
           'test',
         );
         await proxy(null, 'data');
+
+        expect(seenByFilter).toBe('alice');
+      });
+
+      it('should subscribe to the result in the store a guard entered', async () => {
+        const storage = new AsyncLocalStorage<string>();
+        vi.spyOn(guardsContextCreator, 'create').mockImplementation(
+          () =>
+            [
+              {
+                canActivate: () => {
+                  storage.enterWith('alice');
+                  return true;
+                },
+              },
+            ] as any,
+        );
+        const handler = () => defer(() => of(storage.getStore()));
+        const proxy = contextCreator.create(
+          instance,
+          handler as any,
+          module,
+          'test',
+        );
+        const result$ = await storage.run('outer', () => proxy(null, 'data'));
+
+        await expect(
+          storage.run('adapter', () =>
+            lastValueFrom(result$ as Observable<unknown>),
+          ),
+        ).resolves.toBe('alice');
+      });
+
+      it('should run a handler behind an interceptor in the store a guard entered', async () => {
+        const storage = new AsyncLocalStorage<string>();
+        vi.spyOn(guardsContextCreator, 'create').mockImplementation(
+          () =>
+            [
+              {
+                canActivate: () => {
+                  storage.enterWith('alice');
+                  return true;
+                },
+              },
+            ] as any,
+        );
+        vi.spyOn(
+          (contextCreator as any).interceptorsContextCreator,
+          'create',
+        ).mockReturnValue([{ intercept: (_, next) => next.handle() }]);
+        const handler = () => storage.getStore();
+        const proxy = contextCreator.create(
+          instance,
+          handler as any,
+          module,
+          'test',
+        );
+        const result$ = await storage.run('outer', () => proxy(null, 'data'));
+
+        await expect(
+          storage.run('adapter', () =>
+            lastValueFrom(result$ as Observable<unknown>),
+          ),
+        ).resolves.toBe('alice');
+      });
+
+      it('should run the exception filters of a failing stream in the store a guard entered', async () => {
+        const storage = new AsyncLocalStorage<string>();
+        let seenByFilter: string | undefined;
+        (wsProxy.create as any).mockRestore();
+        vi.spyOn(guardsContextCreator, 'create').mockImplementation(
+          () =>
+            [
+              {
+                canActivate: () => {
+                  storage.enterWith('alice');
+                  return true;
+                },
+              },
+            ] as any,
+        );
+        vi.spyOn(exceptionFiltersContext, 'create').mockReturnValue({
+          handle: () => {
+            seenByFilter = storage.getStore();
+          },
+        } as any);
+        const handler = () =>
+          defer(() => throwError(() => new Error('failed')));
+        const proxy = contextCreator.create(
+          instance,
+          handler as any,
+          module,
+          'test',
+        );
+        const result$ = await storage.run('outer', () => proxy(null, 'data'));
+        await storage.run('adapter', () =>
+          lastValueFrom(result$ as Observable<unknown>, {
+            defaultValue: undefined,
+          }),
+        );
 
         expect(seenByFilter).toBe('alice');
       });

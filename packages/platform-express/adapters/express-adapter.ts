@@ -60,6 +60,17 @@ type VersionedRoute = <
 // on, responses close their connection
 const SHUTTING_DOWN = Symbol('nestjs.express.shuttingDown');
 
+const CONTENT_HEADERS = [
+  'Content-Type',
+  'Content-Length',
+  'Content-Disposition',
+  'Content-Encoding',
+  'Content-Language',
+  'Content-Range',
+];
+
+const STREAM_ERROR_CONTENT_TYPE = 'text/plain; charset=utf-8';
+
 // Covers "application/json" and the "+json" structured syntax suffix (RFC 6839),
 // e.g. "application/problem+json", with or without parameters.
 function isJsonContentType(contentType: string): boolean {
@@ -191,6 +202,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       // never end the response.
       const earlyError = getEarlyStreamError(body.getStream());
       if (earlyError) {
+        this.prepareStreamErrorResponse(response);
         this.removeTrailerHeader(response);
         return body.errorHandler(earlyError, response);
       }
@@ -938,10 +950,8 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     err: Error,
     response: any,
   ) {
-    // The answer is not the file. res.send() also parses the Content-Type it
-    // finds to add a charset, and throws on a malformed one (e.g. "image/").
     if (!response.headersSent) {
-      response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      this.prepareStreamErrorResponse(response);
       this.removeTrailerHeader(response);
     }
     const onHandlerError = (handlerError: unknown) => {
@@ -1011,6 +1021,34 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     ) {
       response.removeHeader('Trailer');
     }
+  }
+
+  /**
+   * The answer to a stream that failed is not the file, so the headers that
+   * describe it are removed. Its error handler answers in plain text rather than
+   * in the HTML res.send() defaults to, as the text may hold the message of the
+   * error, unless it sets another type or answers with JSON.
+   */
+  private prepareStreamErrorResponse(response: any) {
+    if (response.headersSent) {
+      return;
+    }
+    if (isFunction(response.removeHeader)) {
+      CONTENT_HEADERS.forEach(name => response.removeHeader(name));
+    }
+    response.setHeader('Content-Type', STREAM_ERROR_CONTENT_TYPE);
+
+    const { json } = response;
+    if (!isFunction(json)) {
+      return;
+    }
+    // Also called by res.send() for an object. It keeps a type that is set.
+    response.json = function (this: any, ...args: unknown[]) {
+      if (response.getHeader('Content-Type') === STREAM_ERROR_CONTENT_TYPE) {
+        response.removeHeader('Content-Type');
+      }
+      return json.apply(this, args);
+    };
   }
 
   private applyStreamHeaders(response: any, streamable: StreamableFile) {

@@ -170,6 +170,29 @@ describe('FastifyAdapter', () => {
       expect(reply.send).toHaveBeenCalledWith(body);
     });
 
+    it.each([
+      ['an ArrayBuffer', () => new Uint8Array([0x00, 0xff, 0x10, 0x80]).buffer],
+      [
+        'a SharedArrayBuffer',
+        () => {
+          const body = new SharedArrayBuffer(4);
+          new Uint8Array(body).set([0x00, 0xff, 0x10, 0x80]);
+          return body;
+        },
+      ],
+    ])('should send %s as binary data', async (_, createBody) => {
+      fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {
+        fastifyAdapter.reply(reply, createBody());
+      });
+
+      const res = await fastifyAdapter.inject({ method: 'GET', url: '/' });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['content-type']).toBe('application/octet-stream');
+      expect(res.rawPayload).toEqual(Buffer.from([0x00, 0xff, 0x10, 0x80]));
+      await fastifyAdapter.close();
+    });
+
     it('should answer a custom error body with its status on a route with a non-JSON content type', async () => {
       vi.spyOn(Logger, 'warn').mockImplementation(() => {});
       fastifyAdapter.get('/', (_req: FastifyRequest, reply: FastifyReply) => {

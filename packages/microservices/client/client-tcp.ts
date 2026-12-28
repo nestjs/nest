@@ -221,8 +221,10 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
       if (this.isReplacedSocket(socket)) {
         return;
       }
-      this._status$.next(TcpStatus.DISCONNECTED);
+      // A status subscriber can call connect() synchronously. It must not
+      // get the resolved promise of the socket that just closed.
       this.handleClose();
+      this._status$.next(TcpStatus.DISCONNECTED);
     });
   }
 

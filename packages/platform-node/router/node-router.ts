@@ -81,6 +81,21 @@ function decodeParam(value: string) {
 }
 
 /**
+ * A handler of a route registered under each path of a list, that passes a
+ * request it already ran for on to `next()`.
+ */
+function runOncePerRequest(handler: RouteHandler): RouteHandler {
+  const handled = new WeakSet<object>();
+  return (req, res, next) => {
+    if (handled.has(req)) {
+      return next();
+    }
+    handled.add(req);
+    return handler(req, res, next);
+  };
+}
+
+/**
  * The matcher of a middleware path (or list of paths matched as one), on the
  * routing path. Where the routes match some text of a path in a decoded form
  * of the routing path (see `hasTextDecodedByRouter()`), the path is matched
@@ -477,12 +492,32 @@ export class NodeRouter {
   }
 
   // `get(handler)`, `get(path, handler)` or `get(path, ...handlers)`; several
-  // handlers run in a row, passing control through `next()`
+  // handlers run in a row, passing control through `next()`. As with Express,
+  // the path may be a list of paths (`get(['/health', '/healthz'], handler)`)
   private addRoute(method: string | null, args: any[]) {
-    const [path, handlers] =
-      typeof args[0] === 'string' ? [args[0], args.slice(1)] : ['/', args];
-    for (const handler of handlers.flat()) {
-      this.route(method, path, handler);
+    const paths = getMountPaths(args[0]);
+    const handlers = (paths ? args.slice(1) : args).flat();
+    for (const handler of handlers) {
+      if (typeof handler !== 'function') {
+        throw new TypeError(
+          `NodeRouter.${(method ?? 'all').toLowerCase()}() requires a route handler function, received ${typeof handler}`,
+        );
+      }
+    }
+    if (!paths || typeof args[0] === 'string') {
+      const path = paths ? args[0] : '/';
+      for (const handler of handlers) {
+        this.route(method, path, handler);
+      }
+      return this;
+    }
+    // A list makes one route, as with Express: when several of its paths
+    // match a request, each handler runs once
+    const routeHandlers = handlers.map(runOncePerRequest);
+    for (const path of paths.flat()) {
+      for (const handler of routeHandlers) {
+        this.route(method, path, handler);
+      }
     }
     return this;
   }

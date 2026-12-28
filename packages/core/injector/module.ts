@@ -64,6 +64,7 @@ export class Module {
   private readonly _exports = new Set<InjectionToken>();
 
   private _distance = 0;
+  private _hooksPriority = 0;
   private _initOnPreview = false;
   private _isGlobal = false;
   private _token: string;
@@ -165,6 +166,14 @@ export class Module {
 
   set distance(value: number) {
     this._distance = value;
+  }
+
+  get hooksPriority(): number {
+    return this._hooksPriority;
+  }
+
+  set hooksPriority(value: number) {
+    this._hooksPriority = value;
   }
 
   public addCoreProviders() {

@@ -44,6 +44,16 @@ import {
 } from './streaming-body.js';
 import { isFunction, isNil, isObject, isString } from '@nestjs/common/internal';
 
+/** The headers that describe the body of a response, in lower case. */
+const CONTENT_HEADERS = new Set([
+  'content-type',
+  'content-length',
+  'content-disposition',
+  'content-encoding',
+  'content-language',
+  'content-range',
+]);
+
 /**
  * Characters of events that may wait for an SSE client that is not
  * reading them before its connection is dropped, unless the route sets its
@@ -192,7 +202,7 @@ function concatMapWrites<T>(
       let tail: WaitingValue<T> | undefined;
       let isWriting = false;
       let isYielding = false;
-      let isSourceComplete = false;
+      let onDrained: (() => void) | undefined;
       let writesLeftInThisTurn = MAX_WRITES_PER_TURN;
 
       const writeNext = () => {
@@ -202,9 +212,7 @@ function concatMapWrites<T>(
         if (!head) {
           isWriting = false;
           writesLeftInThisTurn = MAX_WRITES_PER_TURN;
-          if (isSourceComplete) {
-            subscriber.complete();
-          }
+          onDrained?.();
           return;
         }
         const { value } = head;
@@ -226,6 +234,16 @@ function concatMapWrites<T>(
         );
       };
 
+      // A producer error, like completion, follows the events already queued.
+      // A failed write still stops the queue immediately.
+      const finish = (notify: () => void) => {
+        if (isWriting) {
+          onDrained = notify;
+        } else {
+          notify();
+        }
+      };
+
       subscriber.add(
         source.subscribe({
           next: value => {
@@ -240,13 +258,8 @@ function concatMapWrites<T>(
               writeNext();
             }
           },
-          error: err => subscriber.error(err),
-          complete: () => {
-            isSourceComplete = true;
-            if (!isWriting) {
-              writeNext();
-            }
-          },
+          error: err => finish(() => subscriber.error(err)),
+          complete: () => finish(() => subscriber.complete()),
         }),
       );
     });
@@ -308,11 +321,17 @@ export class RouterResponseController {
       return reply();
     }
     const rawRequest = (request as any).raw ?? request;
-    // A HEAD response has no body, so a handler's generator is not even started
+    const effectiveStatus = statusCode ?? (response as any).statusCode;
+    // Without a response body, a handler's generator is not even started
     // (one wrapped in a web stream is, see `startReading`).
     // Fastify gets an empty stream rather than an empty body, which would reset
     // the Content-Length of the Response to 0.
-    if (rawRequest.method === 'HEAD') {
+    if (
+      rawRequest.method === 'HEAD' ||
+      effectiveStatus === HttpStatus.NO_CONTENT ||
+      effectiveStatus === HttpStatus.RESET_CONTENT ||
+      effectiveStatus === HttpStatus.NOT_MODIFIED
+    ) {
       void cancelStreamingBody(body);
       this.setWebResponseHeaders(response, webResponse);
       return reply(new StreamableFile(Readable.from([])));
@@ -365,27 +384,32 @@ export class RouterResponseController {
   }
 
   /**
-   * Resolves to the first result of the body, or to nothing if the client goes
-   * away first: that result may take a while, and may be paid for.
+   * Stops waiting for the first chunk if the client leaves or middleware
+   * finishes the response (e.g. a timeout) while the socket stays open.
    */
   private readFirst(
     iterator: StreamingBodyIterator,
     request: IncomingMessage,
-    response: unknown,
+    response: Partial<WritableHeaderStream>,
   ): Promise<IteratorResult<unknown> | undefined> {
     const disconnectSource = pickCloseSource(request.socket, response);
-    if (disconnectSource?.destroyed) {
+    if (disconnectSource?.destroyed || response.writableEnded) {
       return Promise.resolve(undefined);
     }
-    return new Promise((resolve, reject) => {
-      const stopWaitingForClose =
-        disconnectSource &&
-        onceClosed(disconnectSource, () => resolve(undefined));
-      iterator
-        .next()
-        .then(resolve, reject)
-        .finally(() => stopWaitingForClose?.());
-    });
+    let stopWaiting: (() => void) | undefined;
+    return new Promise<IteratorResult<unknown> | undefined>(
+      (resolve, reject) => {
+        const stop = () => resolve(undefined);
+        const stopWaitingForClose =
+          disconnectSource && onceClosed(disconnectSource, stop);
+        response.once?.('finish', stop);
+        stopWaiting = () => {
+          stopWaitingForClose?.();
+          response.removeListener?.('finish', stop);
+        };
+        iterator.next().then(resolve, reject);
+      },
+    ).finally(() => stopWaiting?.());
   }
 
   private setWebResponseHeaders<TResponse = unknown>(
@@ -462,20 +486,30 @@ export class RouterResponseController {
   }
 
   /**
-   * Removes the type and length a route declared for its body from a response
-   * whose headers have not been sent, ahead of the exception filters.
+   * Removes the headers a route declared for its body, and the length of that
+   * body, from a response whose headers have not been sent, ahead of the
+   * exception filters.
    */
-  public removeContentHeaders<TResponse = unknown>(response: TResponse) {
+  public removeContentHeaders<TResponse = unknown>(
+    response: TResponse,
+    headers: CustomHeader[],
+  ) {
+    const contentHeaders = headers.filter(({ name }) =>
+      CONTENT_HEADERS.has(name.toLowerCase()),
+    );
     const res = response as {
       removeHeader?: (name: string) => unknown;
     };
     if (
+      contentHeaders.length === 0 ||
       !isFunction(res?.removeHeader) ||
       this.applicationRef.isHeadersSent(response)
     ) {
       return;
     }
-    res.removeHeader('content-type');
+    for (const { name } of contentHeaders) {
+      res.removeHeader(name);
+    }
     res.removeHeader('content-length');
   }
 
@@ -738,11 +772,17 @@ export class RouterResponseController {
                   if (!(err instanceof IntrinsicException)) {
                     this.logger.error(err);
                   }
-                  stream.writeMessage({ type: 'error', data }, writeError => {
-                    if (writeError) {
-                      this.logger.error(writeError);
-                    }
-                  });
+                  // A generated id on the error would replace the handler's
+                  // Last-Event-ID when EventSource reconnects.
+                  stream.writeMessage(
+                    { type: 'error', data },
+                    writeError => {
+                      if (writeError) {
+                        this.logger.error(writeError);
+                      }
+                    },
+                    { preserveExplicitId: true },
+                  );
 
                   return EMPTY;
                 }),
@@ -806,10 +846,13 @@ export class RouterResponseController {
             if (settled || !commitHeaders()) {
               return;
             }
-            // A HEAD response has no body, so it is complete once the headers
-            // are sent. Left open, it would hold back the next request on the
-            // same keep-alive connection until the producer completes.
-            if (request.method === 'HEAD') {
+            // A 204 tells EventSource to stop reconnecting. Like a HEAD
+            // response, it has no body and would hold up the next request
+            // on the same connection if left open.
+            if (
+              request.method === 'HEAD' ||
+              response.statusCode === HttpStatus.NO_CONTENT
+            ) {
               settled = true;
               finalize();
               unsubscribe();

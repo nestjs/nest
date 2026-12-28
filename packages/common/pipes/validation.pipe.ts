@@ -1,4 +1,5 @@
 import { iterate } from 'iterare';
+import { isObservable } from 'rxjs';
 import { Injectable } from '../decorators/core/index.js';
 import { Optional } from '../decorators/index.js';
 import { HttpStatus } from '../enums/http-status.enum.js';
@@ -398,7 +399,22 @@ export class ValidationPipe implements PipeTransform {
     if (type === 'custom' && !this.validateCustomDecorators) {
       return false;
     }
-    const types = [String, Boolean, Number, Array, Object, Buffer, Date];
+    if (isObservable(metatype?.prototype)) {
+      // class-transformer would replace the stream of a gRPC handler with a
+      // copy that never emits. The prototype is checked, as the class may come
+      // from another copy of rxjs.
+      return false;
+    }
+    const types = [
+      String,
+      Boolean,
+      Number,
+      BigInt,
+      Array,
+      Object,
+      Buffer,
+      Date,
+    ];
     return !types.some(t => metatype === t) && !isNil(metatype);
   }
 

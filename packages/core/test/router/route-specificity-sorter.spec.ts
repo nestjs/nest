@@ -186,6 +186,37 @@ describe('RouteSpecificitySorter', () => {
       ).toEqual(['/users/:id{.:format}', '/users/:id']);
     });
 
+    it('should put a segment with more required text before one that mixes less text and params', () => {
+      const cases = [
+        ['/invoices/invoice-:id', '/invoices/invoice-:id.pdf'],
+        ['/files/:name.:ext', '/files/:name.pdf'],
+        ['/v:version/items', '/v:version-beta/items'],
+      ];
+
+      cases.forEach(([broadPath, narrowPath]) => {
+        const sorted = RouteSpecificitySorter.sort([
+          makeResolvedRoute({ path: broadPath }),
+          makeResolvedRoute({ path: narrowPath }),
+        ]);
+
+        expect(pathsOf(sorted)).toEqual([narrowPath, broadPath]);
+      });
+    });
+
+    it('should not count optional text when comparing segments that mix text and params', () => {
+      const requiredRoute = makeResolvedRoute({ path: '/reports/report-:id' });
+      const optionalRoute = makeResolvedRoute({
+        path: '/reports/report-:id{.pdf}',
+      });
+
+      const sorted = RouteSpecificitySorter.sort([
+        requiredRoute,
+        optionalRoute,
+      ]);
+
+      expect(sorted).toEqual([requiredRoute, optionalRoute]);
+    });
+
     it('should put the exact route before a catch-all declared ahead of it', () => {
       const catchAllRoute = makeResolvedRoute({ path: '/users/{*path}' });
       const parametricRoute = makeResolvedRoute({ path: '/users/:userId' });

@@ -33,7 +33,7 @@ interface ListRender {
 }
 
 interface ListOptions {
-  names: string[];
+  names?: string[];
   extendedFolderInfo?: boolean;
   jsonFormat?: 'names' | 'extended';
 }
@@ -52,6 +52,7 @@ export interface ListOptionsHtmlFormat extends ListOptions {
 // Passed on to `send`
 interface SendOptions {
   acceptRanges?: boolean;
+  contentType?: boolean;
   cacheControl?: boolean;
   dotfiles?: 'allow' | 'deny' | 'ignore';
   etag?: boolean;
@@ -60,6 +61,7 @@ interface SendOptions {
   index?: string[] | string | false;
   lastModified?: boolean;
   maxAge?: string | number;
+  onFile?: (path: string, stat: Stats) => void | Promise<void>;
   serveDotFiles?: boolean;
 }
 
@@ -73,6 +75,7 @@ export interface FastifyStaticOptions extends SendOptions {
   setHeaders?: (reply: FastifyReply, path: string, stat: Stats) => void;
   redirect?: boolean;
   wildcard?: boolean;
+  globIgnore?: string[];
   list?: boolean | ListOptionsJsonFormat | ListOptionsHtmlFormat;
   allowedPath?: (
     pathName: string,
@@ -84,9 +87,11 @@ export interface FastifyStaticOptions extends SendOptions {
    * Opt-in to looking for pre-compressed files
    */
   preCompressed?: boolean;
+  suppressWarning?: boolean;
 
   // Passed on to `send`
   acceptRanges?: boolean;
+  contentType?: boolean;
   cacheControl?: boolean;
   dotfiles?: 'allow' | 'deny' | 'ignore';
   etag?: boolean;
@@ -96,4 +101,5 @@ export interface FastifyStaticOptions extends SendOptions {
   lastModified?: boolean;
   maxAge?: string | number;
   constraints?: RouteOptions['constraints'];
+  logLevel?: NonNullable<RouteOptions['logLevel']>;
 }

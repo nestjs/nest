@@ -1,6 +1,12 @@
 import { Test } from '@nestjs/testing';
 
-import { Controller, Inject, Injectable, Module } from '@nestjs/common';
+import {
+  Controller,
+  forwardRef,
+  Inject,
+  Injectable,
+  Module,
+} from '@nestjs/common';
 
 class B {}
 
@@ -97,5 +103,101 @@ describe('Circular custom providers', () => {
       ],
     });
     await expect(builder.compile()).resolves.toBeDefined();
+  });
+
+  describe('when a factory injects a forward reference', () => {
+    const DATABASE = {
+      provide: 'DATABASE',
+      useFactory: () =>
+        new Promise(resolve => setImmediate(() => resolve({ name: 'db' }))),
+    };
+
+    @Injectable()
+    class UsersService {
+      constructor(
+        @Inject('DATABASE') readonly database: unknown,
+        @Inject(forwardRef(() => 'MAILER')) readonly mailer: unknown,
+      ) {}
+    }
+
+    it('should inject its result into the class it depends on', async () => {
+      const module = await Test.createTestingModule({
+        providers: [
+          DATABASE,
+          UsersService,
+          {
+            provide: 'MAILER',
+            useFactory: (users: UsersService) => ({ users }),
+            inject: [forwardRef(() => UsersService)],
+          },
+        ],
+      }).compile();
+
+      const usersService = module.get(UsersService);
+      expect(module.get('MAILER').users).toBe(usersService);
+      expect(usersService.mailer).toBe(module.get('MAILER'));
+    });
+
+    it('should inject its result when there is no cycle', async () => {
+      const module = await Test.createTestingModule({
+        providers: [
+          DATABASE,
+          {
+            provide: 'MAILER',
+            useFactory: (database: unknown) => ({ database }),
+            inject: [forwardRef(() => 'DATABASE')],
+          },
+          {
+            provide: 'NEWSLETTER',
+            useFactory: (mailer: unknown) => ({ mailer }),
+            inject: ['MAILER'],
+          },
+        ],
+      }).compile();
+
+      expect(module.get('NEWSLETTER').mailer).toBe(module.get('MAILER'));
+    });
+
+    it('should not wait for each other when the class injects it as a property', async () => {
+      @Injectable()
+      class OrdersService {
+        @Inject(forwardRef(() => 'MAILER')) readonly mailer: unknown;
+
+        constructor(@Inject('DATABASE') readonly database: unknown) {}
+      }
+
+      const builder = Test.createTestingModule({
+        providers: [
+          DATABASE,
+          OrdersService,
+          {
+            provide: 'MAILER',
+            useFactory: (orders: OrdersService) => ({ orders }),
+            inject: [forwardRef(() => OrdersService)],
+          },
+        ],
+      });
+      await expect(builder.compile()).resolves.toBeDefined();
+    });
+
+    it('should throw an exception (2 factories)', async () => {
+      const builder = Test.createTestingModule({
+        providers: [
+          {
+            provide: 'ABC',
+            useFactory: () => ({}),
+            inject: [forwardRef(() => 'DEF')],
+          },
+          {
+            provide: 'DEF',
+            useFactory: () => ({}),
+            inject: [forwardRef(() => 'ABC')],
+          },
+        ],
+      });
+      await expect(builder.compile()).rejects.toThrow(
+        'A circular dependency has been detected inside "ABC"',
+      );
+    });
   });
 });

@@ -1,6 +1,6 @@
 import * as GRPC from '@grpc/grpc-js';
 import * as ProtoLoader from '@grpc/proto-loader';
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, ValidationPipe } from '@nestjs/common';
 import {
   GrpcExceptionFilter,
   MicroserviceOptions,
@@ -225,5 +225,40 @@ describe('GRPC transport', () => {
 
   afterAll(async () => {
     await app.close();
+  });
+});
+
+describe('GRPC transport (global validation pipe)', () => {
+  it('should pass the messages of a stream to the handler', async () => {
+    const module = await Test.createTestingModule({
+      controllers: [GrpcController],
+    }).compile();
+    const protoPath = join(import.meta.dirname, '../src/grpc/math.proto');
+
+    const app = module.createNestMicroservice<MicroserviceOptions>({
+      transport: Transport.GRPC,
+      options: { package: 'math', protoPath },
+    });
+    app.useGlobalPipes(new ValidationPipe({ transform: true }));
+    await app.listen();
+
+    const proto = GRPC.loadPackageDefinition(
+      ProtoLoader.loadSync(protoPath),
+    ) as any;
+    const client = new proto.math.Math(
+      'localhost:5000',
+      GRPC.credentials.createInsecure(),
+    );
+    const response = await new Promise<any>(resolve => {
+      const call = client.sumStream({ deadline: Date.now() + 2000 });
+      call.on('data', resolve);
+      call.on('error', resolve);
+      call.write({ data: [1, 2, 3] });
+      call.end();
+    });
+    client.close();
+    await app.close();
+
+    expect(response).toEqual({ result: 6 });
   });
 });

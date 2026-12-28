@@ -917,6 +917,24 @@ describe('Logger', () => {
       );
     });
 
+    it('should print arrays and strings in full when their limits are null', () => {
+      const consoleLogger = new ConsoleLogger({
+        colors: false,
+        maxArrayLength: null,
+        maxStringLength: null,
+      });
+
+      consoleLogger.log({
+        items: Array(101).fill('item'),
+        text: 'x'.repeat(10001),
+      });
+
+      expect(processStdoutWriteSpy).toHaveBeenCalledOnce();
+      const output = processStdoutWriteSpy.mock.calls[0][0];
+      expect(output.match(/'item'/g)).toHaveLength(101);
+      expect(output).toContain('x'.repeat(10001));
+    });
+
     it('should print every level when depth is null', () => {
       const consoleLogger = new ConsoleLogger({
         colors: false,
@@ -2007,6 +2025,49 @@ describe('Logger', () => {
 
         expect(processStdoutWriteSpy).toHaveBeenCalledOnce();
         expect(processStdoutWriteSpy.mock.calls[0][0]).toContain('shown');
+      });
+    });
+
+    describe('when logging was disabled before', () => {
+      it('should log again at the given levels', () => {
+        const logger = new Logger('Ctx');
+        Logger.overrideLogger(false);
+        logger.error('hidden');
+        Logger.error('hidden');
+        expect(processStderrWriteSpy).not.toHaveBeenCalled();
+
+        Logger.overrideLogger(['error']);
+        logger.log('hidden');
+        Logger.log('hidden');
+        logger.error('from the instance');
+        Logger.error('from the class');
+
+        expect(processStdoutWriteSpy).not.toHaveBeenCalled();
+        expect(processStderrWriteSpy).toHaveBeenCalledTimes(2);
+        expect(processStderrWriteSpy.mock.calls[0][0]).toContain(
+          'from the instance',
+        );
+        expect(processStderrWriteSpy.mock.calls[1][0]).toContain(
+          'from the class',
+        );
+      });
+
+      it('should report the given levels as enabled', () => {
+        Logger.overrideLogger(false);
+        Logger.overrideLogger(['warn']);
+
+        expect(Logger.isLevelEnabled('log')).toBe(false);
+        expect(Logger.isLevelEnabled('warn')).toBe(true);
+        expect(Logger.isLevelEnabled('error')).toBe(true);
+      });
+
+      it('should stay disabled until levels or a logger are set', () => {
+        Logger.overrideLogger(['error']);
+        Logger.overrideLogger(false);
+        Logger.error('hidden');
+
+        expect(processStderrWriteSpy).not.toHaveBeenCalled();
+        expect(Logger.isLevelEnabled('error')).toBe(false);
       });
     });
 
