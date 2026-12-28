@@ -238,7 +238,10 @@ export class Injector {
       const settlementSignal = instanceHost.settlementSignal;
       if (
         resolutionContext.inquirer &&
-        settlementSignal?.isCycle(resolutionContext.inquirer.id)
+        settlementSignal?.isCycle(
+          resolutionContext.inquirer.id,
+          resolutionContext.inquirerSignal,
+        )
       ) {
         throw new CircularDependencyException(`"${wrapper.name}"`);
       }
@@ -1743,10 +1746,13 @@ export class Injector {
   ) {
     // A transient inquirer is loaded once per consumer and context, possibly
     // at the same time, so the edge belongs to the load of this resolution
-    const inquirerSignal = inquirer?.isTransient
-      ? (loadSignal ?? inquirer.settlementSignal)
-      : inquirer?.getInstanceByContextId(this.getContextId(contextId, inquirer))
-          .settlementSignal;
+    const inquirerSignal =
+      loadSignal ??
+      (inquirer?.isTransient
+        ? inquirer.settlementSignal
+        : inquirer?.getInstanceByContextId(
+            this.getContextId(contextId, inquirer),
+          ).settlementSignal);
     inquirerSignal?.insertRef(new HostSettlementRef(wrapper.id, instanceHost));
   }
 
@@ -2042,10 +2048,8 @@ export class Injector {
         // The root inquirer is the one of `inquirer`
         isSameInquirer ? resolutionContext.rootInquirer : undefined,
       ),
-      // So is the load the resolution belongs to
-      inquirerSignal: isSameInquirer
-        ? resolutionContext.inquirerSignal
-        : undefined,
+      // The load that waits is still the one of `inquirer`
+      inquirerSignal: resolutionContext.inquirerSignal,
     };
   }
 
