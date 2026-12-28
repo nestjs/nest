@@ -5,7 +5,7 @@ import {
 } from './route-conflict-detector.js';
 
 type SegmentKindOrMissing =
-  'literal' | 'mixed' | 'param' | 'wildcard' | 'end' | 'missing';
+  PathSegment['kind'] | 'optionalLiteral' | 'end' | 'missing';
 
 /**
  * Static utility class that orders resolved routes by specificity so the
@@ -19,9 +19,9 @@ export class RouteSpecificitySorter {
    * a named wildcard. A position that is absent on one side means the
    * path is shorter at that point. A shorter path with a wildcard is the
    * least specific of all (`missing`), as the wildcard can absorb the
-   * extra segments. Without one, it ranks after a literal but before the
-   * other kinds (`end`): those can sit in an optional group
-   * (`/users{/:id}`, `/{*path}`) and then also match the shorter path.
+   * extra segments. Otherwise the end of a path ranks after a required
+   * literal but before an optional one: /products{/page/:page} also
+   * matches /products.
    */
   private static readonly SEGMENT_KIND_RANK: Record<
     SegmentKindOrMissing,
@@ -29,10 +29,11 @@ export class RouteSpecificitySorter {
   > = {
     literal: 0,
     end: 1,
-    mixed: 2,
-    param: 3,
-    wildcard: 4,
-    missing: 5,
+    optionalLiteral: 2,
+    mixed: 3,
+    param: 4,
+    wildcard: 5,
+    missing: 6,
   };
 
   /**
@@ -76,11 +77,14 @@ export class RouteSpecificitySorter {
     Array.from({ length: longestPathLength }).forEach((_, segmentIndex) => {
       if (specificityDelta !== 0) return;
 
-      const leftKind = leftSegments[segmentIndex]?.kind ?? leftEndKind;
-      const rightKind = rightSegments[segmentIndex]?.kind ?? rightEndKind;
-
-      const leftRank = RouteSpecificitySorter.rankSegmentByKind(leftKind);
-      const rightRank = RouteSpecificitySorter.rankSegmentByKind(rightKind);
+      const leftRank = RouteSpecificitySorter.rankSegment(
+        leftSegments[segmentIndex],
+        leftEndKind,
+      );
+      const rightRank = RouteSpecificitySorter.rankSegment(
+        rightSegments[segmentIndex],
+        rightEndKind,
+      );
 
       if (leftRank !== rightRank) {
         specificityDelta = leftRank - rightRank;
@@ -100,7 +104,14 @@ export class RouteSpecificitySorter {
       : 'end';
   }
 
-  private static rankSegmentByKind(kind: SegmentKindOrMissing): number {
+  private static rankSegment(
+    segment: PathSegment | undefined,
+    endKind: SegmentKindOrMissing,
+  ): number {
+    const kind =
+      segment?.kind === 'literal' && segment.optional
+        ? 'optionalLiteral'
+        : (segment?.kind ?? endKind);
     return RouteSpecificitySorter.SEGMENT_KIND_RANK[kind];
   }
 }

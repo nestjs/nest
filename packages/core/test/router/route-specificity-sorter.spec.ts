@@ -137,6 +137,7 @@ describe('RouteSpecificitySorter', () => {
       ['/', '/{*path}'],
       ['/api', '/api{/*path}'],
       ['/users', '/users{/:userId}'],
+      ['/products', '/products{/page/:page}'],
       ['/files', '/files/{*path}'],
       ['/report', '/report{.:format}'],
     ])(
@@ -155,6 +156,17 @@ describe('RouteSpecificitySorter', () => {
         expect(pathsOf(sorted)).toEqual([exactPath, optionalGroupPath]);
       },
     );
+
+    it('should keep an optional literal ahead of a parameter and behind the exact path', () => {
+      const paths = ['/products', '/products/:slug', '/products{/sale}'];
+      const routes = paths.map(path => makeResolvedRoute({ path }));
+
+      expect(pathsOf(RouteSpecificitySorter.sort(routes))).toEqual([
+        '/products',
+        '/products{/sale}',
+        '/products/:slug',
+      ]);
+    });
 
     it('should put a literal before a segment that mixes text and params', () => {
       const mixedRoute = makeResolvedRoute({ path: '/v:version/items' });
