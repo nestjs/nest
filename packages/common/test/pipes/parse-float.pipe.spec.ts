@@ -17,6 +17,12 @@ describe('ParseFloatPipe', () => {
   });
   describe('transform', () => {
     describe('when validation passes', () => {
+      it('should preserve negative zero for both number and string inputs', async () => {
+        for (const value of [-0, '-0']) {
+          const result = await target.transform(value, {} as ArgumentMetadata);
+          expect(Object.is(result, -0)).toBe(true);
+        }
+      });
       it('should return number', async () => {
         const num = '3.33';
         expect(await target.transform(num, {} as ArgumentMetadata)).toBe(

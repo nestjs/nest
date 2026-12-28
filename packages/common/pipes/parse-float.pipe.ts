@@ -69,6 +69,9 @@ export class ParseFloatPipe implements PipeTransform {
         'Validation failed (numeric string is expected)',
       );
     }
+    if (typeof value === 'number') {
+      return value;
+    }
     return parseFloat(String(value));
   }
 

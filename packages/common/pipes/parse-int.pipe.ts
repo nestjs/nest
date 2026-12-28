@@ -73,6 +73,9 @@ export class ParseIntPipe implements PipeTransform {
         'Validation failed (numeric string is expected)',
       );
     }
+    if (typeof value === 'number') {
+      return value;
+    }
     return parseInt(String(value), 10);
   }
 
