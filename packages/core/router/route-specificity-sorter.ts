@@ -84,7 +84,11 @@ export class RouteSpecificitySorter {
 
       if (leftRank !== rightRank) {
         specificityDelta = leftRank - rightRank;
+        return;
       }
+      specificityDelta =
+        (rightSegments[segmentIndex]?.requiredTextLength ?? 0) -
+        (leftSegments[segmentIndex]?.requiredTextLength ?? 0);
     });
 
     return specificityDelta;

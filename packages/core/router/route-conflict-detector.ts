@@ -29,6 +29,7 @@ type SegmentKind = 'literal' | 'mixed' | 'param' | 'wildcard';
 export interface PathSegment {
   kind: SegmentKind;
   value: string;
+  requiredTextLength?: number;
 }
 
 /**
@@ -536,7 +537,12 @@ export class RouteConflictDetector {
     if (otherParts.length === 0 && onlyPart.token.type === 'param') {
       return { kind: 'param', value: onlyPart.token.name };
     }
-    return { kind: 'mixed', value: stringify(new TokenData(tokens)) };
+    return {
+      kind: 'mixed',
+      value: stringify(new TokenData(tokens)),
+      requiredTextLength: joinText(requiredParts.map(part => part.token))
+        .length,
+    };
   }
 
   /**

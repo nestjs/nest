@@ -66,18 +66,18 @@ describe('RouteConflictDetector', () => {
 
     it('should classify segments that mix text and params', () => {
       expect(RouteConflictDetector.tokenizePath('/v:version/items')).toEqual([
-        { kind: 'mixed', value: 'v:version' },
+        { kind: 'mixed', value: 'v:version', requiredTextLength: 1 },
         { kind: 'literal', value: 'items' },
       ]);
       expect(RouteConflictDetector.tokenizePath('/files/:name.:ext')).toEqual([
         { kind: 'literal', value: 'files' },
-        { kind: 'mixed', value: ':name.:ext' },
+        { kind: 'mixed', value: ':name.:ext', requiredTextLength: 1 },
       ]);
     });
 
     it('should classify a wildcard after text in the same segment as mixed', () => {
       expect(RouteConflictDetector.tokenizePath('/static*path')).toEqual([
-        { kind: 'mixed', value: 'static*path' },
+        { kind: 'mixed', value: 'static*path', requiredTextLength: 6 },
       ]);
     });
 
@@ -87,7 +87,7 @@ describe('RouteConflictDetector', () => {
         { kind: 'param', value: 'userId' },
       ]);
       expect(RouteConflictDetector.tokenizePath('/report{.:format}')).toEqual([
-        { kind: 'mixed', value: 'report.:format' },
+        { kind: 'mixed', value: 'report.:format', requiredTextLength: 6 },
       ]);
     });
 
