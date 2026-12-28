@@ -2740,7 +2740,8 @@ data: test
           response as unknown as ServerResponse,
           request as unknown as IncomingMessage,
         );
-        await new Promise(resolve => setTimeout(resolve, 10));
+        // The error event is only written once the headers are committed
+        await vi.waitFor(() => expect(response.content).toBe('\n'));
 
         result.next({ data: { value: 1n } });
         result.next({ data: 'after' });
