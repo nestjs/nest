@@ -97,12 +97,14 @@ export interface GrpcOptions {
      * Maximum number of responses of a streaming call that may wait for a
      * client that is not reading them (default: 1000). A handler's Observable
      * cannot be paused, so what it emits meanwhile is held in memory; once
-     * more than this many responses wait, the call is failed with
-     * RESOURCE_EXHAUSTED and the Observable is unsubscribed from. Responses
-     * a handler emits in one go while its client is keeping up, such as a
-     * result returned with `from(rows)`, are not counted. The limit applies
-     * to each call: to limit the calls a connection can have open at once,
-     * set "grpc.max_concurrent_streams" in "channelOptions".
+     * more than this many responses have been waiting for 30 seconds, the
+     * call is failed with RESOURCE_EXHAUSTED and the Observable is
+     * unsubscribed from. A handler can get ahead of its client by more than
+     * that for a shorter time, e.g. while it streams the rows of a database
+     * cursor. Responses a handler emits in one go while its client is keeping
+     * up, such as a result returned with `from(rows)`, are not counted. The
+     * limit applies to each call: to limit the calls a connection can have
+     * open at once, set "grpc.max_concurrent_streams" in "channelOptions".
      * Set to 0 to disable.
      */
     maxPendingResponses?: number;
