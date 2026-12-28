@@ -984,6 +984,36 @@ describe('RouteConflictDetector', () => {
       expect(loggedMessage).toContain('/users/:userId');
     });
 
+    it('should name the HTTP method of each route in a shadow message', () => {
+      const policy: RouteConflictPolicy = { shadow: 'warn' };
+      const allRoute = makeResolvedRoute({
+        path: '/users',
+        method: RequestMethod.ALL,
+        methodName: 'proxy',
+      });
+      const getRoute = makeResolvedRoute({
+        path: '/users',
+        method: RequestMethod.GET,
+        methodName: 'list',
+      });
+
+      RouteConflictDetector.handle(
+        [
+          { winner: allRoute, shadowed: getRoute, kind: 'shadow' },
+          { winner: getRoute, shadowed: allRoute, kind: 'shadow' },
+        ],
+        policy,
+        logger,
+      );
+
+      expect(warnSpy.mock.calls[0][0]).toContain(
+        'Route GET /users (UsersController#list) is shadowed by ALL /users (UsersController#proxy).',
+      );
+      expect(warnSpy.mock.calls[1][0]).toContain(
+        'Route ALL /users (UsersController#proxy) is shadowed by GET /users (UsersController#list).',
+      );
+    });
+
     it('should remain silent when the matching kind is set to "off"', () => {
       const policy: RouteConflictPolicy = {
         duplicate: 'warn',
