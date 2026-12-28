@@ -14,12 +14,17 @@ import {
   RedisStatus,
 } from '../events/redis.events.js';
 import {
+  parseMaxLimit,
+  quitRedisClient,
+  SERVER_NOT_INITIALIZED_ERROR,
+} from '../helpers/transport.helpers.js';
+import {
   IncomingRequest,
   RedisOptions,
   TransportId,
 } from '../interfaces/index.js';
 import { Server } from './server.js';
-import { isNil, isUndefined } from '@nestjs/common/internal';
+import { isUndefined } from '@nestjs/common/internal';
 
 // To enable type safety for Redis. This cant be uncommented by default
 // because it would require the user to install the ioredis package even if they dont use Redis
@@ -49,13 +54,10 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
 
   constructor(protected readonly options: Required<RedisOptions>['options']) {
     super();
-    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
-    // A value that is not a number (such as NaN from an unset environment
-    // variable) gets the default: no size compares greater than NaN
-    this.maxMessageSize =
-      maxMessageSize == null || isNaN(maxMessageSize)
-        ? REDIS_DEFAULT_MAX_MESSAGE_SIZE
-        : maxMessageSize;
+    this.maxMessageSize = parseMaxLimit(
+      this.getOptionsProp(this.options, 'maxMessageSize'),
+      REDIS_DEFAULT_MAX_MESSAGE_SIZE,
+    );
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -143,8 +145,8 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
         this.getOptionsProp(this.options, 'gracePeriod'),
       );
     }
-    this.pubClient && (await this.quitClient(this.pubClient));
-    this.subClient && (await this.quitClient(this.subClient));
+    this.pubClient && (await quitRedisClient(this.pubClient));
+    this.subClient && (await quitRedisClient(this.subClient));
     this.pendingEventListeners = [];
   }
 
@@ -161,17 +163,6 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
     } catch {
       // The command cannot be sent, so the subscriber is not connected and
       // receives nothing either way.
-    }
-  }
-
-  // `quit()` rejects when the command cannot be sent (e.g., while
-  // reconnecting with the offline queue disabled), which would leave the
-  // other client open. Close the connection right away instead.
-  private async quitClient(client: Redis) {
-    try {
-      await client.quit();
-    } catch {
-      client.disconnect();
     }
   }
 
@@ -275,16 +266,10 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
    * ("<channel>.reply"), as many times as the handler emits.
    */
   protected assertWildcardChannelLength(subscription: string, channel: string) {
-    const option = this.getOptionsProp(
-      this.options,
-      'maxWildcardChannelLength',
+    const maxLength = parseMaxLimit(
+      this.getOptionsProp(this.options, 'maxWildcardChannelLength'),
+      DEFAULT_MAX_WILDCARD_CHANNEL_LENGTH,
     );
-    // A value that is not a number (NaN, "1kb") gets the default limit
-    // rather than none
-    const maxLength =
-      isNil(option) || isNaN(option)
-        ? DEFAULT_MAX_WILDCARD_CHANNEL_LENGTH
-        : option;
     if (
       channel !== subscription &&
       maxLength > 0 &&
@@ -441,9 +426,7 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
 
   public unwrap<T>(): T {
     if (!this.pubClient || !this.subClient) {
-      throw new Error(
-        'Not initialized. Please call the "listen"/"startAllMicroservices" method before accessing the server.',
-      );
+      throw new Error(SERVER_NOT_INITIALIZED_ERROR);
     }
     return [this.pubClient, this.subClient] as T;
   }

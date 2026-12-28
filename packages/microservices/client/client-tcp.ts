@@ -11,11 +11,15 @@ import {
 import { TcpEvents, TcpEventsMap, TcpStatus } from '../events/tcp.events.js';
 import { JsonSocket, TcpSocket } from '../helpers/index.js';
 import {
-  IncomingResponse,
-  PacketId,
-  ReadPacket,
-  WritePacket,
-} from '../interfaces/index.js';
+  deserializeIncomingResponse,
+  dispatchIncomingResponse,
+} from '../helpers/pubsub-client.helper.js';
+import {
+  assertInitialized,
+  CLIENT_NOT_INITIALIZED_ERROR,
+  failPendingRequests,
+} from '../helpers/transport.helpers.js';
+import { PacketId, ReadPacket, WritePacket } from '../interfaces/index.js';
 import { TcpClientOptions } from '../interfaces/client-metadata.interface.js';
 import { ClientProxy } from './client-proxy.js';
 
@@ -122,34 +126,19 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
   }
 
   public async handleResponse(buffer: unknown): Promise<void> {
-    let incomingResponse: IncomingResponse;
-    try {
-      incomingResponse = await this.deserializer.deserialize(buffer);
-    } catch (error) {
-      // Only the deserializer knows the id, so no request can be failed here.
-      // Nobody awaits this listener, so a rejection would crash the process.
-      this.logger.error(
-        `Dropped a response that the deserializer failed on: ${error}`,
-        (error as Error)?.stack,
-      );
+    const incomingResponse = await deserializeIncomingResponse(
+      this.deserializer,
+      buffer,
+      this.logger,
+    );
+    if (!incomingResponse) {
       return;
     }
-    const { err, response, isDisposed, id } = incomingResponse;
-    const callback = this.routingMap.get(id);
-    if (!callback) {
-      return undefined;
-    }
-    if (isDisposed || err) {
-      return callback({
-        err,
-        response,
-        isDisposed: true,
-      });
-    }
-    callback({
-      err,
-      response,
-    });
+    return dispatchIncomingResponse(
+      this.routingMap.get(incomingResponse.id) as
+        ((packet: WritePacket) => any) | undefined,
+      incomingResponse,
+    );
   }
 
   public createSocket(): TcpSocket {
@@ -244,22 +233,7 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
   public handleClose() {
     this.socket = null;
     this.connectionPromise = null;
-
-    if (this.routingMap.size > 0) {
-      const err = new Error('Connection closed');
-      const callbacks = [...this.routingMap.values()];
-      this.routingMap.clear();
-
-      for (const callback of callbacks) {
-        try {
-          callback({ err });
-        } catch (callbackErr) {
-          // A failing callback must not keep the remaining requests pending
-          // nor prevent the connection from being closed.
-          this.logger.error(callbackErr);
-        }
-      }
-    }
+    failPendingRequests(this.routingMap, this.logger);
   }
 
   public on<
@@ -275,12 +249,8 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
   }
 
   public unwrap<T>(): T {
-    if (!this.socket) {
-      throw new Error(
-        'Not initialized. Please call the "connect" method first.',
-      );
-    }
-    return this.socket.netSocket as T;
+    return assertInitialized(this.socket, CLIENT_NOT_INITIALIZED_ERROR)
+      .netSocket as T;
   }
 
   protected publish(

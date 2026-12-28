@@ -30,6 +30,14 @@ import {
 import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import { MaxRmqShortStringLengthExceededException } from '../errors/max-rmq-short-string-length-exceeded.exception.js';
 import { RmqEvents, RmqEventsMap, RmqStatus } from '../events/rmq.events.js';
+import { dispatchIncomingResponse } from '../helpers/pubsub-client.helper.js';
+import {
+  assertInitialized,
+  CLIENT_NOT_INITIALIZED_ERROR,
+  closeRmqChannelAndConnection,
+  failPendingRequests,
+  parseMaxLimit,
+} from '../helpers/transport.helpers.js';
 import {
   IncomingResponse,
   PacketMetadata,
@@ -123,13 +131,10 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       this.getOptionsProp(this.options, 'noAssert') ??
       this.queueOptions.noAssert ??
       RMQ_DEFAULT_NO_ASSERT;
-    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
-    // A value that is not a number (such as NaN from an unset environment
-    // variable) gets the default: no size compares greater than NaN
-    this.maxMessageSize =
-      maxMessageSize == null || isNaN(maxMessageSize)
-        ? RMQ_DEFAULT_MAX_MESSAGE_SIZE
-        : maxMessageSize;
+    this.maxMessageSize = parseMaxLimit(
+      this.getOptionsProp(this.options, 'maxMessageSize'),
+      RMQ_DEFAULT_MAX_MESSAGE_SIZE,
+    );
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -157,39 +162,11 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
     connectionSubscription?.unsubscribe();
     connection$?.complete();
 
-    // The channel goes first, as amqplib settles its close on the broker's
-    // reply, which never arrives once the connection is closed. The
-    // connection is still closed when the channel close fails, otherwise it
-    // stays open after close() reported the error.
-    const results = [
-      ...(await Promise.allSettled([channel?.close()])),
-      ...(await Promise.allSettled([client?.close()])),
-    ];
-    const [failure, ...otherFailures] = results.filter(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    otherFailures.forEach(({ reason }) => this.logger.error(reason));
-    if (failure) {
-      throw failure.reason;
-    }
+    await closeRmqChannelAndConnection(channel, client, this.logger);
   }
 
   public handleClose() {
-    if (this.routingMap.size > 0) {
-      const err = new Error('Connection closed');
-      const callbacks = [...this.routingMap.values()];
-      this.routingMap.clear();
-
-      for (const callback of callbacks) {
-        try {
-          callback({ err });
-        } catch (callbackErr) {
-          // A failing callback must not keep the remaining requests pending
-          // nor prevent the connection from being closed.
-          this.logger.error(callbackErr);
-        }
-      }
-    }
+    failPendingRequests(this.routingMap, this.logger);
     // The listeners expect a message to parse, so they cannot carry the error.
     this.responseEmitter?.removeAllListeners();
   }
@@ -543,12 +520,7 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
   }
 
   public unwrap<T>(): T {
-    if (!this.client) {
-      throw new Error(
-        'Not initialized. Please call the "connect" method first.',
-      );
-    }
-    return this.client as T;
+    return assertInitialized(this.client, CLIENT_NOT_INITIALIZED_ERROR) as T;
   }
 
   public async handleMessage(
@@ -578,18 +550,7 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       // Nobody awaits this listener, so a rejection would crash the process.
       return callback?.({ err: error, isDisposed: true });
     }
-    const { err, response, isDisposed } = incomingResponse;
-    if (isDisposed || err) {
-      return callback?.({
-        err,
-        response,
-        isDisposed: true,
-      });
-    }
-    callback?.({
-      err,
-      response,
-    });
+    return dispatchIncomingResponse(callback, incomingResponse);
   }
 
   protected publish(

@@ -22,9 +22,12 @@ import { GRPC_DEFAULT_PROTO_LOADER, GRPC_DEFAULT_URL } from '../constants.js';
 import { GrpcMethodStreamingType } from '../decorators/index.js';
 import { GrpcStatus, Transport } from '../enums/index.js';
 import { InvalidGrpcPackageException } from '../errors/invalid-grpc-package.exception.js';
-import { InvalidProtoDefinitionException } from '../errors/invalid-proto-definition.exception.js';
-import { ChannelOptions } from '../external/grpc-options.interface.js';
-import { getGrpcPackageDefinition } from '../helpers/index.js';
+import {
+  buildGrpcChannelOptions,
+  getGrpcKeepaliveOptions,
+  loadGrpcProto,
+  lookupGrpcPackage,
+} from '../helpers/grpc-transport.helper.js';
 import { MessageHandler, PacketMetadata } from '../interfaces/index.js';
 import {
   GrpcOptions,
@@ -248,31 +251,7 @@ export class ServerGrpc extends Server<never, never> {
   }
 
   public getKeepaliveOptions() {
-    if (!isObject(this.options.keepalive)) {
-      return {};
-    }
-    const keepaliveKeys: Record<string, string> = {
-      keepaliveTimeMs: 'grpc.keepalive_time_ms',
-      keepaliveTimeoutMs: 'grpc.keepalive_timeout_ms',
-      keepalivePermitWithoutCalls: 'grpc.keepalive_permit_without_calls',
-      http2MaxPingsWithoutData: 'grpc.http2.max_pings_without_data',
-      http2MinTimeBetweenPingsMs: 'grpc.http2.min_time_between_pings_ms',
-      http2MinPingIntervalWithoutDataMs:
-        'grpc.http2.min_ping_interval_without_data_ms',
-      http2MaxPingStrikes: 'grpc.http2.max_ping_strikes',
-    };
-
-    const keepaliveOptions = {};
-    for (const [optionKey, optionValue] of Object.entries(
-      this.options.keepalive,
-    )) {
-      const key = keepaliveKeys[optionKey];
-      if (key === undefined) {
-        continue;
-      }
-      keepaliveOptions[key] = optionValue;
-    }
-    return keepaliveOptions;
+    return getGrpcKeepaliveOptions(this.options.keepalive);
   }
 
   /**
@@ -1164,21 +1143,7 @@ export class ServerGrpc extends Server<never, never> {
 
   public async createClient() {
     await this.loadGrpcPackage();
-    // A copy, so the limits below never reach an object the caller may share
-    const channelOptions: ChannelOptions = {
-      ...this.options?.channelOptions,
-    };
-    if (this.options && this.options.maxSendMessageLength) {
-      channelOptions['grpc.max_send_message_length'] =
-        this.options.maxSendMessageLength;
-    }
-    if (this.options && this.options.maxReceiveMessageLength) {
-      channelOptions['grpc.max_receive_message_length'] =
-        this.options.maxReceiveMessageLength;
-    }
-    if (this.options && this.options.maxMetadataSize) {
-      channelOptions['grpc.max_metadata_size'] = this.options.maxMetadataSize;
-    }
+    const channelOptions = buildGrpcChannelOptions(this.options);
     // grpc-js takes the receive limit whenever the key is there, and no size
     // compares greater than undefined, NaN or a string such as "16mb", so the
     // limit would be gone (as with an unset environment variable). Such a
@@ -1214,19 +1179,7 @@ export class ServerGrpc extends Server<never, never> {
   }
 
   public lookupPackage(root: any, packageName: string) {
-    /** Reference: https://github.com/kondi/rxjs-grpc */
-    let pkg = root;
-
-    if (packageName) {
-      for (const name of packageName.split(/\./)) {
-        if (!pkg) {
-          break;
-        }
-        pkg = pkg[name];
-      }
-    }
-
-    return pkg;
+    return lookupGrpcPackage(root, packageName);
   }
 
   private async loadGrpcPackage() {
@@ -1238,28 +1191,18 @@ export class ServerGrpc extends Server<never, never> {
   }
 
   public loadProto(): any {
-    try {
-      const packageDefinition = getGrpcPackageDefinition(
-        this.options,
-        grpcProtoLoaderPackage,
-      );
-
-      if (this.options.onLoadPackageDefinition) {
-        this.options.onLoadPackageDefinition(
+    return loadGrpcProto(
+      this.options,
+      grpcProtoLoaderPackage,
+      grpcPackage,
+      this.logger,
+      packageDefinition => {
+        this.options.onLoadPackageDefinition?.(
           packageDefinition,
           this.grpcClient,
         );
-      }
-
-      return grpcPackage.loadPackageDefinition(packageDefinition);
-    } catch (err) {
-      const invalidProtoError = new InvalidProtoDefinitionException(err.path);
-      const message =
-        err && err.message ? err.message : invalidProtoError.message;
-
-      this.logger.error(message, invalidProtoError.stack);
-      throw invalidProtoError;
-    }
+      },
+    );
   }
 
   /**

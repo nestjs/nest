@@ -5,11 +5,14 @@ import { EventEmitter } from 'events';
 import { NATS_DEFAULT_URL } from '../constants.js';
 import { NatsResponseJSONDeserializer } from '../deserializers/nats-response-json.deserializer.js';
 import { EmptyResponseException } from '../errors/empty-response.exception.js';
+import { NatsEvents, NatsStatus } from '../events/nats.events.js';
+import { handleNatsStatusUpdates } from '../helpers/nats-status.helper.js';
+import { dispatchIncomingResponse } from '../helpers/pubsub-client.helper.js';
 import {
-  NatsEvents,
-  NatsEventsMap,
-  NatsStatus,
-} from '../events/nats.events.js';
+  assertInitialized,
+  CLIENT_NOT_INITIALIZED_ERROR,
+  failPendingRequests,
+} from '../helpers/transport.helpers.js';
 import {
   IncomingResponse,
   NatsOptions,
@@ -72,21 +75,7 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
   }
 
   public handleClose() {
-    if (this.routingMap.size > 0) {
-      const err = new Error('Connection closed');
-      const callbacks = [...this.routingMap.values()];
-      this.routingMap.clear();
-
-      for (const callback of callbacks) {
-        try {
-          callback({ err });
-        } catch (callbackErr) {
-          // A failing callback must not keep the remaining requests pending
-          // nor prevent the connection from being closed.
-          this.logger.error(callbackErr);
-        }
-      }
-    }
+    failPendingRequests(this.routingMap, this.logger);
   }
 
   public async connect(): Promise<any> {
@@ -154,99 +143,32 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
   }
 
   public async handleStatusUpdates(client: Client) {
-    for await (const status of client.status()) {
-      if (this.natsClient !== client) {
-        return;
-      }
-      try {
-        switch (status.type) {
-          case 'error':
-            this.logger.error(
-              `NatsError: type: "${status.type}", error: "${status.error}".`,
-            );
-            break;
-
-          case 'disconnect':
-            this.connectionPromise = Promise.reject(
-              'Error: Connection lost. Trying to reconnect...',
-            );
-            // Prevent unhandled promise rejection
-            this.connectionPromise.catch(() => {});
-
-            this.logger.error(`NatsError: type: "${status.type}".`);
-
-            this._status$.next(NatsStatus.DISCONNECTED);
-            this.statusEventEmitter.emit(
-              NatsEventsMap.DISCONNECT,
-              status.server as string,
-            );
-            break;
-
-          case 'reconnecting':
-            this._status$.next(NatsStatus.RECONNECTING);
-            break;
-
-          case 'reconnect':
-            this.connectionPromise = Promise.resolve(client);
-            this.logger.log(`NatsStatus: type: "${status.type}".`);
-
-            this._status$.next(NatsStatus.CONNECTED);
-            this.statusEventEmitter.emit(
-              NatsEventsMap.RECONNECT,
-              status.server as string,
-            );
-            break;
-
-          case 'ping':
-            if (this.options.debug) {
-              this.logger.debug(
-                `NatsStatus: type: "${status.type}", pending pings: "${status.pendingPings}".`,
-              );
-            }
-            break;
-
-          case 'update':
-            this.logger.log(
-              `NatsStatus: type: "${status.type}", added: "${status.added}", deleted: "${status.deleted}".`,
-            );
-            this.statusEventEmitter.emit(NatsEventsMap.UPDATE, {
-              added: status.added,
-              deleted: status.deleted,
-            });
-            break;
-
-          default: {
-            const data =
-              'data' in status && isObject(status.data)
-                ? JSON.stringify(status.data)
-                : 'data' in status
-                  ? status.data
-                  : '';
-            this.logger.log(
-              `NatsStatus: type: "${status.type}", data: "${data}".`,
-            );
-            break;
-          }
+    return handleNatsStatusUpdates({
+      client,
+      logger: this.logger,
+      status$: this._status$,
+      statusEventEmitter: this.statusEventEmitter,
+      debug: this.options.debug,
+      shouldContinue: () => this.natsClient === client,
+      onDisconnect: () => {
+        this.connectionPromise = Promise.reject(
+          'Error: Connection lost. Trying to reconnect...',
+        );
+        this.connectionPromise.catch(() => {});
+      },
+      onReconnect: () => {
+        this.connectionPromise = Promise.resolve(client);
+      },
+      onComplete: () => {
+        if (this.natsClient === client) {
+          this.natsClient = null;
+          this.connectionPromise = null;
+          this._status$.next(NatsStatus.DISCONNECTED);
+          // Fail pending requests after resetting state so retries reconnect
+          this.handleClose();
         }
-      } catch (err) {
-        // A throwing listener must neither end the status updates nor
-        // escape as an unhandled rejection
-        this.logger.error(err);
-      }
-    }
-    // The status iterator only completes once the client has given up: it was
-    // closed, or it exhausted `maxReconnectAttempts` and is not coming back.
-    // The promise the "disconnect" case cached is never reset in that case, so
-    // every later `connect()` call would replay the same rejection. Drop the
-    // client and the cached promise so the next call starts over.
-    if (this.natsClient === client) {
-      this.natsClient = null;
-      this.connectionPromise = null;
-      this._status$.next(NatsStatus.DISCONNECTED);
-      // nats never calls back the reply subscriptions it closes. Fail them
-      // after the reset, so that a request retried from its callback reconnects.
-      this.handleClose();
-    }
+      },
+    });
   }
 
   public on<
@@ -257,12 +179,10 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
   }
 
   public unwrap<T>(): T {
-    if (!this.natsClient) {
-      throw new Error(
-        'Not initialized. Please call the "connect" method first.',
-      );
-    }
-    return this.natsClient as T;
+    return assertInitialized(
+      this.natsClient,
+      CLIENT_NOT_INITIALIZED_ERROR,
+    ) as T;
   }
 
   public createSubscriptionHandler(
@@ -294,18 +214,7 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
       // The inbox belongs to this request alone, so whatever arrives on it is
       // its reply. The "id" is not compared: in a reply from a service that is
       // not a Nest app, it is part of the payload.
-      const { err, response, isDisposed } = message;
-      if (isDisposed || err) {
-        return callback({
-          err,
-          response,
-          isDisposed: true,
-        });
-      }
-      callback({
-        err,
-        response,
-      });
+      return dispatchIncomingResponse(callback, message);
     };
   }
 

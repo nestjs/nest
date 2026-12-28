@@ -10,7 +10,6 @@ import {
   MQTT_WILDCARD_SINGLE,
 } from '../constants.js';
 import { InvalidMqttTopicNameException } from '../errors/invalid-mqtt-topic-name.exception.js';
-import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import { MaxMqttTopicLengthExceededException } from '../errors/max-mqtt-topic-length-exceeded.exception.js';
 import {
   MqttEvents,
@@ -18,7 +17,16 @@ import {
   MqttStatus,
 } from '../events/mqtt.events.js';
 import {
-  IncomingResponse,
+  createPubSubResponseHandler,
+  publishPubSubPacket,
+} from '../helpers/pubsub-client.helper.js';
+import {
+  assertInitialized,
+  CLIENT_NOT_INITIALIZED_ERROR,
+  failPendingRequests,
+  parseMaxLimit,
+} from '../helpers/transport.helpers.js';
+import {
   MqttOptions,
   PacketMetadata,
   ReadPacket,
@@ -109,13 +117,10 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   constructor(protected readonly options: Required<MqttOptions>['options']) {
     super();
     this.url = this.getOptionsProp(this.options, 'url') ?? MQTT_DEFAULT_URL;
-    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
-    // A value that is not a number (such as NaN from an unset environment
-    // variable) gets the default: no size compares greater than NaN
-    this.maxMessageSize =
-      maxMessageSize == null || isNaN(maxMessageSize)
-        ? MQTT_DEFAULT_MAX_MESSAGE_SIZE
-        : maxMessageSize;
+    this.maxMessageSize = parseMaxLimit(
+      this.getOptionsProp(this.options, 'maxMessageSize'),
+      MQTT_DEFAULT_MAX_MESSAGE_SIZE,
+    );
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -172,21 +177,7 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   }
 
   public handleClose() {
-    if (this.routingMap.size > 0) {
-      const err = new Error('Connection closed');
-      const callbacks = [...this.routingMap.values()];
-      this.routingMap.clear();
-
-      for (const callback of callbacks) {
-        try {
-          callback({ err });
-        } catch (callbackErr) {
-          // A failing callback must not keep the remaining requests pending
-          // nor prevent the connection from being closed.
-          this.logger.error(callbackErr);
-        }
-      }
-    }
+    failPendingRequests(this.routingMap, this.logger);
   }
 
   public async connect(): Promise<any> {
@@ -398,105 +389,51 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
   }
 
   public unwrap<T>(): T {
-    if (!this.mqttClient) {
-      throw new Error(
-        'Not initialized. Please call the "connect" method first.',
-      );
-    }
-    return this.mqttClient as T;
+    return assertInitialized(this.mqttClient, CLIENT_NOT_INITIALIZED_ERROR);
   }
 
   public createResponseCallback(): (channel: string, buffer: Buffer) => any {
-    return async (channel: string, buffer: Buffer) => {
-      if (buffer.length > this.maxMessageSize) {
-        // Decoding it could exhaust the heap, which ends the process. The id
-        // is inside the reply, so the request fails when it times out.
-        this.logger.error(
-          `Dropped a response: ${new MaxPacketLengthExceededException(buffer.length).message}`,
-        );
-        return;
-      }
-      let packet: any;
-      try {
-        packet = JSON.parse(buffer.toString());
-      } catch (err) {
-        this.logger.debug(
-          'MQTT response packet is not in json format, bypassing...',
-        );
-        packet = buffer.toString();
-      }
-      let incomingResponse: IncomingResponse;
-      try {
-        incomingResponse = await this.deserializer.deserialize(packet);
-      } catch (error) {
-        // Only the deserializer knows the id, so no request can be failed here.
-        // Nobody awaits this listener, so a rejection would crash the process.
-        this.logger.error(
-          `Dropped a response that the deserializer failed on: ${error}`,
-          (error as Error)?.stack,
-        );
-        return;
-      }
-      const { err, response, isDisposed, id } = incomingResponse;
-
-      const callback = this.routingMap.get(id);
-      if (!callback) {
-        return undefined;
-      }
-      if (isDisposed || err) {
-        return callback({
-          err,
-          response,
-          isDisposed: true,
-        });
-      }
-      callback({
-        err,
-        response,
-      });
-    };
+    return createPubSubResponseHandler<Buffer>({
+      maxMessageSize: this.maxMessageSize,
+      getDeserializer: () => this.deserializer,
+      routingMap: this.routingMap,
+      logger: this.logger,
+      transportName: 'MQTT',
+      stringifyBuffer: true,
+    });
   }
 
   protected publish(
     partialPacket: ReadPacket,
     callback: (packet: WritePacket) => any,
   ): () => void {
-    let undoBookkeeping = () => {};
     try {
       const packet = this.assignPacketId(partialPacket);
       const pattern = this.normalizePattern(partialPacket.pattern);
+      const requestChannel = this.getRequestPattern(pattern);
       const responseChannel = this.getResponsePattern(pattern);
-      this.assertTopicName(this.getRequestPattern(pattern));
+      this.assertTopicName(requestChannel);
       this.assertTopicName(responseChannel);
-      this.assertTopicLength(this.getRequestPattern(pattern));
+      this.assertTopicLength(requestChannel);
       this.assertTopicLength(responseChannel);
+      const needsSubscribe =
+        (this.subscriptionsCount.get(responseChannel) || 0) <= 0;
 
-      // Counted right away rather than once published: a request that waits
-      // for the broker to acknowledge the subscription depends on it as well,
-      // so a concurrent request that finishes first must not unsubscribe.
-      const subscriptionsCount =
-        this.subscriptionsCount.get(responseChannel) || 0;
-      this.subscriptionsCount.set(responseChannel, subscriptionsCount + 1);
-      let isCounted = true;
-
-      undoBookkeeping = () => {
-        if (!isCounted) {
-          return;
-        }
-        isCounted = false;
-        this.setSubscriptionsCount(
-          responseChannel,
-          (this.subscriptionsCount.get(responseChannel) || 1) - 1,
-        );
-        this.routingMap.delete(packet.id);
-      };
-
-      const publishPacket = () => {
-        if (!isCounted) {
-          return;
-        }
-
-        try {
+      return publishPubSubPacket({
+        packetId: packet.id,
+        responseChannel,
+        routingMap: this.routingMap,
+        subscriptionsCount: this.subscriptionsCount,
+        callback,
+        setCount: (channel, count) =>
+          this.setSubscriptionsCount(channel, count),
+        unsubscribe: channel => this.unsubscribeFromChannel(channel),
+        subscribe: needsSubscribe
+          ? onSubscribed =>
+              this.mqttClient!.subscribe(responseChannel, onSubscribed)
+          : undefined,
+        unsubscribeOnSubscribeError: true,
+        send: onDone => {
           const options =
             isObject(packet?.data) && packet.data instanceof MqttRecord
               ? packet.data.options
@@ -505,65 +442,15 @@ export class ClientMqtt extends ClientProxy<MqttEvents, MqttStatus> {
           const { metadata, ...outgoingPacket } = packet;
           const serializedPacket: string | Buffer =
             this.serializer.serialize(outgoingPacket);
-
           this.mqttClient!.publish(
-            this.getRequestPattern(pattern),
+            requestChannel,
             serializedPacket,
             this.mergePacketOptions(options, metadata),
-            (err?: Error) => {
-              if (err && isCounted) {
-                cleanup();
-                callback({ err });
-              }
-            },
+            onDone,
           );
-        } catch (err) {
-          // The broker can acknowledge the subscription later, so this runs
-          // outside the outer catch and has to undo its own work. The
-          // subscription is part of that work, as long as no other request
-          // still counts on it: a pattern may be made of request data, in
-          // which case nothing would ever reuse the topic, while mqtt.js
-          // would subscribe to it again on every reconnect.
-          cleanup();
-          callback({ err });
-        }
-      };
-
-      const cleanup = () => {
-        if (!isCounted) {
-          return;
-        }
-        isCounted = false;
-        this.unsubscribeFromChannel(responseChannel);
-        this.routingMap.delete(packet.id);
-      };
-
-      // Registered before the subscription is acknowledged, so that
-      // `handleClose()` fails a request that still waits for it as well
-      this.routingMap.set(packet.id, callback);
-
-      if (subscriptionsCount <= 0) {
-        this.mqttClient!.subscribe(responseChannel, (err: any) => {
-          if (!isCounted) {
-            // Torn down meanwhile (e.g., failed by `handleClose()`)
-            return;
-          }
-          if (err) {
-            // A subscription that is lost with the connection, rather than
-            // refused, stays on the list mqtt.js subscribes to again on each
-            // reconnect, so the topic has to be given up here too
-            cleanup();
-            return callback({ err });
-          }
-          publishPacket();
-        });
-      } else {
-        publishPacket();
-      }
-
-      return cleanup;
+        },
+      });
     } catch (err) {
-      undoBookkeeping();
       callback({ err });
       return () => {};
     }

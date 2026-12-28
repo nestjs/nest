@@ -18,6 +18,11 @@ import {
   MqttStatus,
 } from '../events/mqtt.events.js';
 import {
+  assertInitialized,
+  parseMaxLimit,
+  SERVER_NOT_INITIALIZED_ERROR,
+} from '../helpers/transport.helpers.js';
+import {
   IncomingRequest,
   MessageHandler,
   PacketId,
@@ -62,13 +67,10 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   constructor(private readonly options: Required<MqttOptions>['options']) {
     super();
     this.url = this.getOptionsProp(options, 'url', MQTT_DEFAULT_URL);
-    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
-    // A value that is not a number (such as NaN from an unset environment
-    // variable) gets the default: no size compares greater than NaN
-    this.maxMessageSize =
-      maxMessageSize == null || isNaN(maxMessageSize)
-        ? MQTT_DEFAULT_MAX_MESSAGE_SIZE
-        : maxMessageSize;
+    this.maxMessageSize = parseMaxLimit(
+      this.getOptionsProp(this.options, 'maxMessageSize'),
+      MQTT_DEFAULT_MAX_MESSAGE_SIZE,
+    );
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -516,12 +518,7 @@ export class ServerMqtt extends Server<MqttEvents, MqttStatus> {
   }
 
   public unwrap<T>(): T {
-    if (!this.mqttClient) {
-      throw new Error(
-        'Not initialized. Please call the "listen"/"startAllMicroservices" method before accessing the server.',
-      );
-    }
-    return this.mqttClient as T;
+    return assertInitialized(this.mqttClient, SERVER_NOT_INITIALIZED_ERROR);
   }
 
   public on<

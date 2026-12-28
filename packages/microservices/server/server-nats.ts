@@ -9,11 +9,12 @@ import { NATS_DEFAULT_URL, NO_MESSAGE_HANDLER } from '../constants.js';
 import { NatsContext } from '../ctx-host/nats.context.js';
 import { NatsRequestJSONDeserializer } from '../deserializers/nats-request-json.deserializer.js';
 import { Transport } from '../enums/index.js';
+import { NatsEvents, NatsStatus } from '../events/nats.events.js';
+import { handleNatsStatusUpdates } from '../helpers/nats-status.helper.js';
 import {
-  NatsEvents,
-  NatsEventsMap,
-  NatsStatus,
-} from '../events/nats.events.js';
+  assertInitialized,
+  SERVER_NOT_INITIALIZED_ERROR,
+} from '../helpers/transport.helpers.js';
 import { MessageHandler } from '../interfaces/message-handler.interface.js';
 import {
   NatsOptions,
@@ -401,93 +402,25 @@ export class ServerNats<
   }
 
   public async handleStatusUpdates(client: Client) {
-    for await (const status of client.status()) {
-      try {
-        switch (status.type) {
-          case 'error':
-            this.logger.error(
-              `NatsError: type: "${status.type}", error: "${status.error}".`,
-            );
-            break;
-
-          case 'disconnect':
-            this.logger.error(`NatsError: type: "${status.type}".`);
-
-            this._status$.next(NatsStatus.DISCONNECTED as S);
-            this.statusEventEmitter.emit(
-              NatsEventsMap.DISCONNECT,
-              status.server,
-            );
-            break;
-
-          case 'ping':
-            if (this.options.debug) {
-              this.logger.debug!(
-                `NatsStatus: type: "${status.type}", pending pings: "${status.pendingPings}".`,
-              );
-            }
-            break;
-
-          case 'reconnecting':
-            this._status$.next(NatsStatus.RECONNECTING as S);
-            break;
-
-          case 'reconnect':
-            this.logger.log(`NatsStatus: type: "${status.type}".`);
-
-            this._status$.next(NatsStatus.CONNECTED as S);
-            this.statusEventEmitter.emit(
-              NatsEventsMap.RECONNECT,
-              status.server,
-            );
-            break;
-
-          case 'update':
-            this.logger.log(
-              `NatsStatus: type: "${status.type}", added: "${status.added}", deleted: "${status.deleted}".`,
-            );
-            this.statusEventEmitter.emit(NatsEventsMap.UPDATE, {
-              added: status.added,
-              deleted: status.deleted,
-            });
-            break;
-
-          default: {
-            const data =
-              'data' in status && isObject(status.data)
-                ? JSON.stringify(status.data)
-                : 'data' in status
-                  ? status.data
-                  : '';
-            this.logger.log(
-              `NatsStatus: type: "${status.type}", data: "${data}".`,
-            );
-            break;
-          }
+    return handleNatsStatusUpdates({
+      client,
+      logger: this.logger,
+      status$: this._status$,
+      statusEventEmitter: this.statusEventEmitter,
+      debug: this.options.debug,
+      onComplete: () => {
+        if (this.natsClient === client) {
+          this._status$.next(NatsStatus.DISCONNECTED as S);
+          this.logger.error(
+            'The connection to the NATS server is closed and will not be reopened (see the "maxReconnectAttempts" option). The microservice no longer receives messages.',
+          );
         }
-      } catch (err) {
-        // A throwing listener must neither end the status updates nor
-        // escape as an unhandled rejection
-        this.logger.error(err);
-      }
-    }
-    // The status iterator only completes once the client is closed for good.
-    // Unless close() closed it, the server no longer receives any message.
-    if (this.natsClient === client) {
-      this._status$.next(NatsStatus.DISCONNECTED as S);
-      this.logger.error(
-        'The connection to the NATS server is closed and will not be reopened (see the "maxReconnectAttempts" option). The microservice no longer receives messages.',
-      );
-    }
+      },
+    });
   }
 
   public unwrap<T>(): T {
-    if (!this.natsClient) {
-      throw new Error(
-        'Not initialized. Please call the "listen"/"startAllMicroservices" method before accessing the server.',
-      );
-    }
-    return this.natsClient as T;
+    return assertInitialized(this.natsClient, SERVER_NOT_INITIALIZED_ERROR);
   }
 
   public on<

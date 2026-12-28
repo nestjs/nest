@@ -2,10 +2,7 @@ import {
   catchError,
   defaultIfEmpty,
   forkJoin,
-  from as fromPromise,
-  isObservable,
   map,
-  mergeMap,
   Observable,
   ObservedValueOf,
   of,
@@ -23,6 +20,7 @@ import {
 import { BaseRpcContext } from './ctx-host/base-rpc.context.js';
 import { Transport } from './enums/index.js';
 import { RpcExceptionsHandler } from './exceptions/rpc-exceptions-handler.js';
+import { transformResultToObservable } from './helpers/observable.helper.js';
 import {
   MessageHandler,
   PatternMetadata,
@@ -447,16 +445,6 @@ export class ListenersController {
     ? Observable<T>
     : Observable<ObservedValueOf<T>>;
   public transformToObservable(resultOrDeferred: any) {
-    if (resultOrDeferred instanceof Promise) {
-      return fromPromise(resultOrDeferred).pipe(
-        mergeMap(val => (isObservable(val) ? val : of(val))),
-      );
-    }
-
-    if (isObservable(resultOrDeferred)) {
-      return resultOrDeferred;
-    }
-
-    return of(resultOrDeferred);
+    return transformResultToObservable(resultOrDeferred);
   }
 }

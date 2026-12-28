@@ -29,6 +29,12 @@ import { MaxPacketLengthExceededException } from '../errors/max-packet-length-ex
 import { isInternalErrorReply } from '../exceptions/internal-error-reply.js';
 import { RpcException } from '../exceptions/rpc-exception.js';
 import { RmqEvents, RmqEventsMap, RmqStatus } from '../events/rmq.events.js';
+import {
+  assertInitialized,
+  closeRmqChannelAndConnection,
+  parseMaxLimit,
+  SERVER_NOT_INITIALIZED_ERROR,
+} from '../helpers/transport.helpers.js';
 import { RmqUrl } from '../external/rmq-url.interface.js';
 import {
   MessageHandler,
@@ -99,13 +105,10 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
     this.queue =
       this.getOptionsProp(this.options, 'queue') || RMQ_DEFAULT_QUEUE;
     this.noAck = this.getOptionsProp(this.options, 'noAck', RMQ_DEFAULT_NOACK);
-    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
-    // A value that is not a number (such as NaN from an unset environment
-    // variable) gets the default: no size compares greater than NaN
-    this.maxMessageSize =
-      maxMessageSize == null || isNaN(maxMessageSize)
-        ? RMQ_DEFAULT_MAX_MESSAGE_SIZE
-        : maxMessageSize;
+    this.maxMessageSize = parseMaxLimit(
+      this.getOptionsProp(this.options, 'maxMessageSize'),
+      RMQ_DEFAULT_MAX_MESSAGE_SIZE,
+    );
     this.queueOptions =
       this.getOptionsProp(this.options, 'queueOptions') ||
       RMQ_DEFAULT_QUEUE_OPTIONS;
@@ -148,22 +151,11 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
           this.getOptionsProp(this.options, 'gracePeriod'),
         );
       }
-      // The channel goes first, as amqplib settles its close on the broker's
-      // reply, which never arrives once the connection is closed. The
-      // connection is still closed when the channel close fails, otherwise
-      // the connection manager keeps reconnecting after close() rejected.
-      const results = [
-        ...(await Promise.allSettled([this.channel?.close()])),
-        ...(await Promise.allSettled([this.server?.close()])),
-      ];
-      const [failure, ...otherFailures] = results.filter(
-        (result): result is PromiseRejectedResult =>
-          result.status === 'rejected',
+      await closeRmqChannelAndConnection(
+        this.channel,
+        this.server,
+        this.logger,
       );
-      otherFailures.forEach(({ reason }) => this.logger.error(reason));
-      if (failure) {
-        throw failure.reason;
-      }
     } finally {
       this.consumer = null;
       this.pendingEventListeners = [];
@@ -746,12 +738,7 @@ export class ServerRMQ extends Server<RmqEvents, RmqStatus> {
   }
 
   public unwrap<T>(): T {
-    if (!this.server) {
-      throw new Error(
-        'Not initialized. Please call the "listen"/"startAllMicroservices" method before accessing the server.',
-      );
-    }
-    return this.server as T;
+    return assertInitialized(this.server, SERVER_NOT_INITIALIZED_ERROR) as T;
   }
 
   public on<

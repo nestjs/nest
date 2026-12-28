@@ -18,6 +18,10 @@ import { TcpContext } from '../ctx-host/tcp.context.js';
 import { Transport } from '../enums/index.js';
 import { TcpEvents, TcpEventsMap, TcpStatus } from '../events/tcp.events.js';
 import { JsonSocket, TcpSocket } from '../helpers/index.js';
+import {
+  assertInitialized,
+  SERVER_NOT_INITIALIZED_ERROR,
+} from '../helpers/transport.helpers.js';
 import { InvalidTcpDataReceptionException } from '../errors/invalid-tcp-data-reception.exception.js';
 import {
   IncomingRequest,
@@ -428,12 +432,7 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
   }
 
   public unwrap<T>(): T {
-    if (!this.server) {
-      throw new Error(
-        'Not initialized. Please call the "listen"/"startAllMicroservices" method before accessing the server.',
-      );
-    }
-    return this.server as T;
+    return assertInitialized(this.server, SERVER_NOT_INITIALIZED_ERROR) as T;
   }
 
   public on<

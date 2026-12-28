@@ -1,7 +1,6 @@
 import {
   connectable,
   EMPTY,
-  from as fromPromise,
   isObservable,
   Observable,
   ObservedValueOf,
@@ -11,12 +10,7 @@ import {
   Subscription,
   throwError,
 } from 'rxjs';
-import {
-  catchError,
-  distinctUntilChanged,
-  finalize,
-  mergeMap,
-} from 'rxjs/operators';
+import { catchError, distinctUntilChanged, finalize } from 'rxjs/operators';
 import {
   DEFAULT_GRACE_PERIOD,
   EVENT_HANDLER_REPLY_DEPRECATED,
@@ -28,6 +22,7 @@ import { BaseRpcContext } from '../ctx-host/base-rpc.context.js';
 import { IncomingRequestDeserializer } from '../deserializers/incoming-request.deserializer.js';
 import { Transport } from '../enums/index.js';
 import { InvalidPacketIdException } from '../errors/invalid-packet-id.exception.js';
+import { transformResultToObservable } from '../helpers/observable.helper.js';
 import { ConsumerDeserializer } from '../interfaces/deserializer.interface.js';
 import {
   ClientOptions,
@@ -537,17 +532,7 @@ export abstract class Server<
     ? Observable<T>
     : Observable<ObservedValueOf<T>>;
   public transformToObservable(resultOrDeferred: any) {
-    if (resultOrDeferred instanceof Promise) {
-      return fromPromise(resultOrDeferred).pipe(
-        mergeMap(val => (isObservable(val) ? val : of(val))),
-      );
-    }
-
-    if (isObservable(resultOrDeferred)) {
-      return resultOrDeferred;
-    }
-
-    return of(resultOrDeferred);
+    return transformResultToObservable(resultOrDeferred);
   }
 
   public getOptionsProp<

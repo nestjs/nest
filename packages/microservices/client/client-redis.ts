@@ -3,18 +3,22 @@ import {
   REDIS_DEFAULT_MAX_MESSAGE_SIZE,
   REDIS_DEFAULT_PORT,
 } from '../constants.js';
-import { MaxPacketLengthExceededException } from '../errors/max-packet-length-exceeded.exception.js';
 import {
   RedisEvents,
   RedisEventsMap,
   RedisStatus,
 } from '../events/redis.events.js';
 import {
-  IncomingResponse,
-  ReadPacket,
-  RedisOptions,
-  WritePacket,
-} from '../interfaces/index.js';
+  createPubSubResponseHandler,
+  publishPubSubPacket,
+} from '../helpers/pubsub-client.helper.js';
+import {
+  CLIENT_NOT_INITIALIZED_ERROR,
+  failPendingRequests,
+  parseMaxLimit,
+  quitRedisClient,
+} from '../helpers/transport.helpers.js';
+import { ReadPacket, RedisOptions, WritePacket } from '../interfaces/index.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
 import { isNumber, isString, loadPackage } from '@nestjs/common/internal';
@@ -48,13 +52,10 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
 
   constructor(protected readonly options: Required<RedisOptions>['options']) {
     super();
-    const maxMessageSize = this.getOptionsProp(this.options, 'maxMessageSize');
-    // A value that is not a number (such as NaN from an unset environment
-    // variable) gets the default: no size compares greater than NaN
-    this.maxMessageSize =
-      maxMessageSize == null || isNaN(maxMessageSize)
-        ? REDIS_DEFAULT_MAX_MESSAGE_SIZE
-        : maxMessageSize;
+    this.maxMessageSize = parseMaxLimit(
+      this.getOptionsProp(this.options, 'maxMessageSize'),
+      REDIS_DEFAULT_MAX_MESSAGE_SIZE,
+    );
 
     this.initializeSerializer(options);
     this.initializeDeserializer(options);
@@ -82,19 +83,8 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     // their events are ignored, so a `connect()` call made while they quit
     // must not be treated as closed
     this.isManuallyClosed = false;
-    pubClient && (await this.quitClient(pubClient));
-    subClient && (await this.quitClient(subClient));
-  }
-  // `quit()` rejects when the command cannot be sent (e.g., while
-  // reconnecting with the offline queue disabled), which would leave the
-  // other client open and `close()` half done. Close the connection right
-  // away instead.
-  private async quitClient(client: Redis) {
-    try {
-      await client.quit();
-    } catch {
-      client.disconnect();
-    }
+    pubClient && (await quitRedisClient(pubClient));
+    subClient && (await quitRedisClient(subClient));
   }
 
   public connect(): Promise<any> {
@@ -272,21 +262,7 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
   }
 
   public handleClose() {
-    if (this.routingMap.size > 0) {
-      const err = new Error('Connection closed');
-      const callbacks = [...this.routingMap.values()];
-      this.routingMap.clear();
-
-      for (const callback of callbacks) {
-        try {
-          callback({ err });
-        } catch (callbackErr) {
-          // A failing callback must not keep the remaining requests pending
-          // nor prevent the connection from being closed.
-          this.logger.error(callbackErr);
-        }
-      }
-    }
+    failPendingRequests(this.routingMap, this.logger);
     this.subscriptionsCount.clear();
     this.pendingSubscriptions.clear();
   }
@@ -320,9 +296,7 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
 
   public unwrap<T>(): T {
     if (!this.pubClient || !this.subClient) {
-      throw new Error(
-        'Not initialized. Please call the "connect" method first.',
-      );
+      throw new Error(CLIENT_NOT_INITIALIZED_ERROR);
     }
     return [this.pubClient, this.subClient] as T;
   }
@@ -348,44 +322,18 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
     channel: string,
     buffer: string,
   ) => Promise<void> {
-    return async (channel: string, buffer: string) => {
-      if (buffer.length > this.maxMessageSize) {
-        // Decoding it could exhaust the heap, which ends the process. The id
-        // is inside the reply, so the request fails when it times out.
-        this.logger.error(
-          `Dropped a response: ${new MaxPacketLengthExceededException(buffer.length).message}`,
-        );
-        return;
-      }
-      let packet: any;
-      try {
-        packet = JSON.parse(buffer);
-      } catch (err) {
-        this.logger.debug(
-          'Redis response packet is not in json format, bypassing...',
-        );
-        packet = buffer;
-      }
-      let incomingResponse: IncomingResponse;
-      try {
-        incomingResponse = await this.deserializer.deserialize(packet);
-      } catch (error) {
-        // Only the deserializer knows the id, so no request can be failed here.
-        // Nobody awaits this listener, so a rejection would crash the process.
-        this.logger.error(
-          `Dropped a response that the deserializer failed on: ${error}`,
-          (error as Error)?.stack,
-        );
-        return;
-      }
-      const { err, response, isDisposed, id } = incomingResponse;
-
-      const callback = this.routingMap.get(id);
-      if (!callback) {
-        if (Buffer.isBuffer(buffer))
+    return createPubSubResponseHandler<string>({
+      maxMessageSize: this.maxMessageSize,
+      getDeserializer: () => this.deserializer,
+      routingMap: this.routingMap,
+      logger: this.logger,
+      transportName: 'Redis',
+      onMissingCallback: (id, buffer) => {
+        if (Buffer.isBuffer(buffer)) {
           this.logger.debug(
             'You have to parse your buffer on your own to get id from it, because it is not in json format',
           );
+        }
         // Whoever can publish on the reply channel chooses the id. Request
         // ids are strings, and an object can throw when converted to one
         // (`{"toString":1}`), so only a string or a number is printed.
@@ -394,126 +342,52 @@ export class ClientRedis extends ClientProxy<RedisEvents, RedisStatus> {
         this.logger.debug(
           `No matching callback found for Redis response packet with id: ${printableId}`,
         );
-        return;
-      }
-      if (isDisposed || err) {
-        return callback({
-          err,
-          response,
-          isDisposed: true,
-        });
-      }
-      callback({
-        err,
-        response,
-      });
-    };
+      },
+    });
   }
 
   protected publish(
     partialPacket: ReadPacket,
     callback: (packet: WritePacket) => any,
   ): () => void {
-    let undoBookkeeping = () => {};
     try {
       const packet = this.assignPacketId(partialPacket);
       const pattern = this.normalizePattern(partialPacket.pattern);
       const serializedPacket = this.serializer.serialize(packet);
       const responseChannel = this.getReplyPattern(pattern);
-
-      // Counted right away rather than once published, as in ClientMqtt: a
-      // request that waits for Redis to acknowledge the subscription depends
-      // on it as well. Torn down meanwhile, it gives the subscription up, and
-      // a concurrent request that finishes first does not unsubscribe.
-      const subscriptionsCount =
-        this.subscriptionsCount.get(responseChannel) || 0;
-      this.subscriptionsCount.set(responseChannel, subscriptionsCount + 1);
-      let isCounted = true;
-
-      undoBookkeeping = () => {
-        if (!isCounted) {
-          return;
-        }
-        isCounted = false;
-        this.setSubscriptionsCount(
-          responseChannel,
-          (this.subscriptionsCount.get(responseChannel) || 1) - 1,
-        );
-        this.routingMap.delete(packet.id);
-      };
-
-      const publishPacket = () => {
-        if (!isCounted) {
-          return;
-        }
-
-        try {
-          this.pubClient.publish(
-            this.getRequestPattern(pattern),
-            JSON.stringify(serializedPacket),
-            err => {
-              if (err && isCounted) {
-                cleanup();
-                callback({ err });
-              }
-            },
-          );
-        } catch (err) {
-          // The broker can acknowledge the subscription later, so this runs
-          // outside the outer catch and has to undo its own work. As in
-          // ClientMqtt, the subscription is part of that work, as long as no
-          // other request still counts on it: a pattern may be made of
-          // request data, in which case nothing would ever use the channel
-          // again.
-          cleanup();
-          callback({ err });
-        }
-      };
-
-      const cleanup = () => {
-        if (!isCounted) {
-          return;
-        }
-        isCounted = false;
-        // Sent on the connection that subscribes, so after the SUBSCRIBE of
-        // a request that is torn down before its acknowledgement
-        this.unsubscribeFromChannel(responseChannel);
-        this.routingMap.delete(packet.id);
-      };
-
-      // Registered before the subscription is acknowledged, so that
-      // `handleClose()` fails a request that still waits for it as well
-      this.routingMap.set(packet.id, callback);
-
       // Requests are published on another connection than the one that
       // subscribes, so a request that finds the channel still waiting for its
       // acknowledgement subscribes as well rather than publishing right away,
       // which the reply could overtake.
-      if (
-        subscriptionsCount <= 0 ||
-        this.pendingSubscriptions.has(responseChannel)
-      ) {
-        this.pendingSubscriptions.add(responseChannel);
-        this.subClient.subscribe(responseChannel, (err: any) => {
-          if (!isCounted) {
-            // Torn down meanwhile (e.g., failed by `handleClose()`), which
-            // gave the subscription up
-            return;
-          }
-          if (err) {
-            undoBookkeeping();
-            return callback({ err });
-          }
-          this.pendingSubscriptions.delete(responseChannel);
-          publishPacket();
-        });
-      } else {
-        publishPacket();
-      }
+      const needsSubscribe =
+        (this.subscriptionsCount.get(responseChannel) || 0) <= 0 ||
+        this.pendingSubscriptions.has(responseChannel);
 
-      return cleanup;
+      return publishPubSubPacket({
+        packetId: packet.id,
+        responseChannel,
+        routingMap: this.routingMap,
+        subscriptionsCount: this.subscriptionsCount,
+        callback,
+        setCount: (channel, count) =>
+          this.setSubscriptionsCount(channel, count),
+        unsubscribe: channel => this.unsubscribeFromChannel(channel),
+        subscribe: needsSubscribe
+          ? onSubscribed => {
+              this.pendingSubscriptions.add(responseChannel);
+              this.subClient.subscribe(responseChannel, onSubscribed);
+            }
+          : undefined,
+        send: onDone => {
+          this.pendingSubscriptions.delete(responseChannel);
+          this.pubClient.publish(
+            this.getRequestPattern(pattern),
+            JSON.stringify(serializedPacket),
+            onDone,
+          );
+        },
+      });
     } catch (err) {
-      undoBookkeeping();
       callback({ err });
       return () => {};
     }

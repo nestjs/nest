@@ -4,20 +4,18 @@ import { GRPC_DEFAULT_PROTO_LOADER, GRPC_DEFAULT_URL } from '../constants.js';
 import { GrpcStatus } from '../enums/index.js';
 import { InvalidGrpcPackageException } from '../errors/invalid-grpc-package.exception.js';
 import { InvalidGrpcServiceException } from '../errors/invalid-grpc-service.exception.js';
-import { InvalidProtoDefinitionException } from '../errors/invalid-proto-definition.exception.js';
-import { ChannelOptions } from '../external/grpc-options.interface.js';
-import { getGrpcPackageDefinition } from '../helpers/index.js';
+import {
+  buildGrpcChannelOptions,
+  getGrpcKeepaliveOptions,
+  loadGrpcProto,
+  lookupGrpcPackage,
+} from '../helpers/grpc-transport.helper.js';
 import { ClientGrpc, GrpcOptions } from '../interfaces/index.js';
 import { observeInSubscriberContext } from '../utils/observe-in-subscriber-context.utils.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
-import {
-  loadPackageSync,
-  isFunction,
-  isNil,
-  isObject,
-} from '@nestjs/common/internal';
+import { loadPackageSync, isFunction, isNil } from '@nestjs/common/internal';
 
 const GRPC_CANCELLED = 'Cancelled';
 
@@ -138,22 +136,7 @@ export class ClientGrpcProxy
       throw new InvalidGrpcServiceException(name);
     }
 
-    // A copy, so the limits below never reach an object the caller may share
-    const channelOptions: ChannelOptions = {
-      ...this.options?.channelOptions,
-    };
-    if (this.options && this.options.maxSendMessageLength) {
-      channelOptions['grpc.max_send_message_length'] =
-        this.options.maxSendMessageLength;
-    }
-    if (this.options && this.options.maxReceiveMessageLength) {
-      channelOptions['grpc.max_receive_message_length'] =
-        this.options.maxReceiveMessageLength;
-    }
-    if (this.options && this.options.maxMetadataSize) {
-      channelOptions['grpc.max_metadata_size'] = this.options.maxMetadataSize;
-    }
-
+    const channelOptions = buildGrpcChannelOptions(this.options);
     const keepaliveOptions = this.getKeepaliveOptions();
     const options: Record<string, string | number> = {
       ...channelOptions,
@@ -169,34 +152,7 @@ export class ClientGrpcProxy
   }
 
   public getKeepaliveOptions() {
-    if (!isObject(this.options.keepalive)) {
-      return {};
-    }
-    const keepaliveKeys: Record<
-      keyof NonNullable<GrpcOptions['options']['keepalive']>,
-      string
-    > = {
-      keepaliveTimeMs: 'grpc.keepalive_time_ms',
-      keepaliveTimeoutMs: 'grpc.keepalive_timeout_ms',
-      keepalivePermitWithoutCalls: 'grpc.keepalive_permit_without_calls',
-      http2MaxPingsWithoutData: 'grpc.http2.max_pings_without_data',
-      http2MinTimeBetweenPingsMs: 'grpc.http2.min_time_between_pings_ms',
-      http2MinPingIntervalWithoutDataMs:
-        'grpc.http2.min_ping_interval_without_data_ms',
-      http2MaxPingStrikes: 'grpc.http2.max_ping_strikes',
-    };
-
-    const keepaliveOptions = {};
-    for (const [optionKey, optionValue] of Object.entries(
-      this.options.keepalive,
-    )) {
-      const key = keepaliveKeys[optionKey];
-      if (key === undefined) {
-        continue;
-      }
-      keepaliveOptions[key] = optionValue;
-    }
-    return keepaliveOptions;
+    return getGrpcKeepaliveOptions(this.options.keepalive);
   }
 
   public createServiceMethod(
@@ -456,36 +412,16 @@ export class ClientGrpcProxy
   }
 
   public loadProto(): any {
-    try {
-      const packageDefinition = getGrpcPackageDefinition(
-        this.options,
-        grpcProtoLoaderPackage,
-      );
-      return grpcPackage.loadPackageDefinition(packageDefinition);
-    } catch (err) {
-      const invalidProtoError = new InvalidProtoDefinitionException(err.path);
-      const message =
-        err && err.message ? err.message : invalidProtoError.message;
-
-      this.logger.error(message, invalidProtoError.stack);
-      throw invalidProtoError;
-    }
+    return loadGrpcProto(
+      this.options,
+      grpcProtoLoaderPackage,
+      grpcPackage,
+      this.logger,
+    );
   }
 
   public lookupPackage(root: any, packageName: string) {
-    /** Reference: https://github.com/kondi/rxjs-grpc */
-    let pkg = root;
-
-    if (packageName) {
-      for (const name of packageName.split('.')) {
-        if (!pkg) {
-          break;
-        }
-        pkg = pkg[name];
-      }
-    }
-
-    return pkg;
+    return lookupGrpcPackage(root, packageName);
   }
 
   public close() {

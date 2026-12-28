@@ -1,17 +1,7 @@
-import {
-  PATTERN_EXTRAS_METADATA,
-  PATTERN_HANDLER_METADATA,
-  PATTERN_METADATA,
-  TRANSPORT_METADATA,
-} from '../constants.js';
 import { Transport } from '../enums/index.js';
 import { PatternHandler } from '../enums/pattern-handler.enum.js';
-import {
-  InvalidGrpcDecoratorException,
-  RpcDecoratorMetadata,
-} from '../errors/invalid-grpc-message-decorator.exception.js';
 import { PatternMetadata } from '../interfaces/pattern-metadata.interface.js';
-import { isNil, isNumber, isObject, isSymbol } from '@nestjs/common/internal';
+import { createPatternDecorator } from './pattern-metadata.util.js';
 
 export enum GrpcMethodStreamingType {
   NO_STREAMING = 'no_stream',
@@ -49,52 +39,35 @@ export const MessagePattern: {
   metadata?: T,
   transportOrExtras?: Transport | symbol | Record<string, any>,
   maybeExtras?: Record<string, any>,
-): MethodDecorator => {
-  let transport: Transport | symbol;
-  let extras: Record<string, any>;
-  if (
-    (isNumber(transportOrExtras) || isSymbol(transportOrExtras)) &&
-    isNil(maybeExtras)
-  ) {
-    transport = transportOrExtras;
-  } else if (isObject(transportOrExtras) && isNil(maybeExtras)) {
-    extras = transportOrExtras;
-  } else {
-    transport = transportOrExtras as Transport | symbol;
-    extras = maybeExtras!;
-  }
+): MethodDecorator =>
+  createPatternDecorator(
+    PatternHandler.MESSAGE,
+    metadata,
+    transportOrExtras,
+    maybeExtras,
+    true,
+  );
 
+function createGrpcMethodDecorator(
+  service: string | undefined,
+  method: string | undefined,
+  streaming: GrpcMethodStreamingType,
+): MethodDecorator {
   return (
     target: object,
     key: string | symbol,
     descriptor: PropertyDescriptor,
   ) => {
-    try {
-      Reflect.defineMetadata(
-        PATTERN_METADATA,
-        ([] as any[]).concat(metadata),
-        descriptor.value,
-      );
-      Reflect.defineMetadata(
-        PATTERN_HANDLER_METADATA,
-        PatternHandler.MESSAGE,
-        descriptor.value,
-      );
-      Reflect.defineMetadata(TRANSPORT_METADATA, transport, descriptor.value);
-      Reflect.defineMetadata(
-        PATTERN_EXTRAS_METADATA,
-        {
-          ...Reflect.getMetadata(PATTERN_EXTRAS_METADATA, descriptor.value),
-          ...extras,
-        },
-        descriptor.value,
-      );
-      return descriptor;
-    } catch (err) {
-      throw new InvalidGrpcDecoratorException(metadata as RpcDecoratorMetadata);
-    }
+    const metadata = createGrpcMethodMetadata(
+      target,
+      key,
+      service,
+      method,
+      streaming,
+    );
+    return MessagePattern(metadata, Transport.GRPC)(target, key, descriptor);
   };
-};
+}
 
 /**
  * Registers gRPC method handler for specified service.
@@ -105,14 +78,11 @@ export function GrpcMethod(
   service: string | undefined,
   method?: string,
 ): MethodDecorator {
-  return (
-    target: object,
-    key: string | symbol,
-    descriptor: PropertyDescriptor,
-  ) => {
-    const metadata = createGrpcMethodMetadata(target, key, service, method);
-    return MessagePattern(metadata, Transport.GRPC)(target, key, descriptor);
-  };
+  return createGrpcMethodDecorator(
+    service,
+    method,
+    GrpcMethodStreamingType.NO_STREAMING,
+  );
 }
 
 /**
@@ -201,20 +171,11 @@ export function GrpcStreamCall(
   service: string | undefined,
   method?: string,
 ): MethodDecorator {
-  return (
-    target: object,
-    key: string | symbol,
-    descriptor: PropertyDescriptor,
-  ) => {
-    const metadata = createGrpcMethodMetadata(
-      target,
-      key,
-      service,
-      method,
-      GrpcMethodStreamingType.PT_STREAMING,
-    );
-    return MessagePattern(metadata, Transport.GRPC)(target, key, descriptor);
-  };
+  return createGrpcMethodDecorator(
+    service,
+    method,
+    GrpcMethodStreamingType.PT_STREAMING,
+  );
 }
 
 export function createGrpcMethodMetadata(
@@ -227,16 +188,9 @@ export function createGrpcMethodMetadata(
   const capitalizeFirstLetter = (str: string) =>
     str.charAt(0).toUpperCase() + str.slice(1);
 
-  if (!service) {
-    const { name } = target.constructor;
-    return {
-      service: name,
-      rpc: capitalizeFirstLetter(key as string),
-      streaming,
-    };
-  }
-  if (service && !method) {
-    return { service, rpc: capitalizeFirstLetter(key as string), streaming };
-  }
-  return { service, rpc: method, streaming };
+  return {
+    service: service || target.constructor.name,
+    rpc: (service && method) || capitalizeFirstLetter(key as string),
+    streaming,
+  };
 }
