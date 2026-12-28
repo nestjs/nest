@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { DefaultValuePipe } from '../../pipes/default-value.pipe.js';
 
 describe('DefaultValuePipe', () => {
@@ -17,6 +18,14 @@ describe('DefaultValuePipe', () => {
     });
 
     describe('when the default value is an array or a plain object', () => {
+      it('should copy arrays from another realm on every call', () => {
+        const defaults: string[][] = runInNewContext('[["pending"]]');
+        const pipe = new DefaultValuePipe<string[][], string[][]>(defaults);
+        pipe.transform(undefined)[0].push('review');
+
+        expect(pipe.transform(undefined)).toEqual([['pending']]);
+      });
+
       it('should return a new copy of it on every call', () => {
         const target = new DefaultValuePipe<string[], string[]>([]);
         target.transform(undefined).push('first');

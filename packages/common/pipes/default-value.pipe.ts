@@ -41,7 +41,7 @@ export class DefaultValuePipe<T = any, R = any> implements PipeTransform<
    */
   protected copyDefaultValue<V>(value: V, copies?: Map<unknown, unknown>): V {
     const isArray =
-      Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype;
+      Array.isArray(value) && Array.isArray(Object.getPrototypeOf(value));
     if (!isArray && !isPlainObject(value)) {
       return value;
     }
