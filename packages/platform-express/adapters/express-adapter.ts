@@ -221,13 +221,24 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         this.removeTrailerHeader(response);
       }
       const stream = body.getStream();
+      // A file closed before EOF can emit 'close' without 'error' or 'end',
+      // leaving the response waiting for a chunk that will never arrive.
+      const onSourceClose = () => {
+        const err = getEarlyStreamError(stream);
+        if (err) {
+          this.handleStreamError(body, err, response);
+        }
+      };
+      stream.once('close', onSourceClose);
       stream.once('error', err => {
+        stream.removeListener('close', onSourceClose);
         this.handleStreamError(body, err, response);
       });
       // pipe() leaves the source open when the client disconnects early,
       // also before reply() runs ("close" has already fired by then), or
       // while the response waits behind others pipelined on the connection
       onResponseClose(response, () => {
+        stream.removeListener('close', onSourceClose);
         if (!stream.readableEnded) {
           stream.destroy();
         }
