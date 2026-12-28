@@ -1181,6 +1181,29 @@ describe('NodeAdapter', () => {
         expect(res.text).toBe('Bad Request');
       });
 
+      it('should send an object of the error handler as JSON', async () => {
+        const source = new Readable({
+          read() {
+            this.destroy(new Error('ENOENT'));
+          },
+        });
+
+        const res = await replyWith(
+          new StreamableFile(source, {
+            type: 'application/pdf',
+          }).setErrorHandler((_err, response) => {
+            response.statusCode = 404;
+            response.send({ message: 'missing' } as any);
+          }),
+        );
+
+        expect(res.status).toBe(404);
+        expect(res.headers['content-type']).toBe(
+          'application/json; charset=utf-8',
+        );
+        expect(res.text).toBe('{"message":"missing"}');
+      });
+
       it('should answer a stream error without the headers of the file', async () => {
         const source = new Readable({
           read() {

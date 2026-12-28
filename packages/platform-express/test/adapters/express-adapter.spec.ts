@@ -684,6 +684,48 @@ describe('ExpressAdapter', () => {
         },
       );
 
+      describe.each(['before', 'after'])(
+        'when a source fails %s the reply and has its own error handler',
+        moment => {
+          const answerWith = (answer: (res: any) => void) => {
+            expressAdapter.getInstance().get('/', async (_req, res) => {
+              const source = new PassThrough();
+              const file = new StreamableFile(source, {
+                type: 'application/pdf',
+              }).setErrorHandler((_err, response) => answer(response));
+              if (moment === 'before') {
+                source.destroy(new Error('ENOENT'));
+                await new Promise(resolve => setImmediate(resolve));
+              }
+              expressAdapter.reply(res, file);
+              source.destroy(new Error('ENOENT'));
+            });
+            return request(expressAdapter.getInstance()).get('/').timeout(2000);
+          };
+
+          it.each([
+            ['res.json()', (res: any) => res.status(404).json({ a: 1 })],
+            ['res.send()', (res: any) => res.status(404).send({ a: 1 })],
+          ])('should send an object as JSON (%s)', (_, answer) =>
+            answerWith(answer)
+              .expect(404, '{"a":1}')
+              .expect('Content-Type', 'application/json; charset=utf-8'),
+          );
+
+          it('should send a string as plain text', () =>
+            answerWith(res => res.status(404).send('<b>ENOENT</b>'))
+              .expect(404, '<b>ENOENT</b>')
+              .expect('Content-Type', 'text/plain; charset=utf-8'));
+
+          it('should keep the type the error handler sets', () =>
+            answerWith(res =>
+              res.status(404).type('application/problem+json').json({ a: 1 }),
+            )
+              .expect(404, '{"a":1}')
+              .expect('Content-Type', /^application\/problem\+json/));
+        },
+      );
+
       it('should destroy the response when the error handler throws', async () => {
         const logger = vi
           .spyOn((expressAdapter as any).logger, 'error')

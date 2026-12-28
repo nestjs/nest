@@ -1135,7 +1135,10 @@ export class NodeAdapter extends AbstractHttpAdapter<
         // Replaces the headers describing the file (its length, notably), and
         // goes through a res.send() a middleware wrapped, as with Express
         CONTENT_HEADERS.forEach(name => response.removeHeader(name));
-        response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        // Typed as a string, but res.send() sends an object as JSON
+        if (!isObject(body)) {
+          response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        }
         response.send(body);
       },
       end: () => response.end(),
