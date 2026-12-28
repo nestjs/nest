@@ -10,10 +10,12 @@ import {
   type PipeTransform,
   type SecurityHeadersOptions,
   type VersioningOptions,
+  RequestMethod,
   VersioningType,
   type WebSocketAdapter,
 } from '@nestjs/common';
 import { iterate } from 'iterare';
+import type { Socket } from 'net';
 import { platform } from 'os';
 import { Server as TlsServer } from 'tls';
 import { AbstractHttpAdapter } from './adapters/index.js';
@@ -43,6 +45,7 @@ import {
   isString,
 } from '@nestjs/common/internal';
 import { ResolvedRoute } from './router/interfaces/resolved-route.interface.js';
+import { RouteConflict } from './router/interfaces/route-conflict.interface.js';
 import { RouteConflictDetector } from './router/route-conflict-detector.js';
 import { RouteSpecificitySorter } from './router/route-specificity-sorter.js';
 import { CrossOriginProtection } from './security/cross-origin-protection.js';
@@ -52,6 +55,9 @@ import { resolveSecurityHeaders } from './security/security-headers.js';
 // Leaves clients time to reuse a connection right after a response, but less
 // than the few seconds after which browsers reconnect an `EventSource`
 const SHUTDOWN_KEEP_ALIVE_TIMEOUT = 1_000;
+
+// How often a closing application looks for connections nobody has used yet
+const UNUSED_CONNECTIONS_CHECK_INTERVAL = 100;
 
 /**
  * @publicApi
@@ -72,6 +78,7 @@ export class NestApplication
   private readonly routesResolver: Resolver;
   private readonly microservices: any[] = [];
   private httpServer: any;
+  private readonly connections = new Set<Socket>();
   private isListening = false;
   private isWsModuleRegistered = false;
   private readonly enabledSecurityFeatures = new Set<string>();
@@ -113,20 +120,58 @@ export class NestApplication
     // Before the gateways, as closing a Socket.IO server also closes the HTTP
     // server it is attached to
     this.shortenKeepAlive();
-    await this.socketModule?.close();
-    await this.microservicesModule?.close();
-    // The HTTP server waits for the requests still running, so the connected
-    // microservices are closed meanwhile rather than after it: their
-    // providers have already been through their shutdown hooks
+    const unusedConnectionsCheck = setInterval(
+      () => this.closeUnusedConnections(),
+      UNUSED_CONNECTIONS_CHECK_INTERVAL,
+    );
+    // The gateways and the HTTP server may wait for the requests still running,
+    // so the connected microservices are closed meanwhile rather than after
+    // them: their providers have already been through their shutdown hooks
     const microservicesClosed = Promise.all(
       iterate(this.microservices).map(async microservice => {
         microservice.setIsTerminated(true);
         await microservice.close();
       }),
     );
-    await Promise.all([this.httpAdapter?.close(), microservicesClosed]);
+    try {
+      await Promise.all([this.closeServers(), microservicesClosed]);
+    } finally {
+      clearInterval(unusedConnectionsCheck);
+    }
     this.isListening = false;
     this.container.getHttpAdapterHostRef().listening = false;
+  }
+
+  private async closeServers() {
+    await this.socketModule?.close();
+    await this.microservicesModule?.close();
+    await this.httpAdapter?.close();
+  }
+
+  /**
+   * Before Node.js 26.4, closing an HTTP server closes its idle connections, but
+   * not those that have yet to send a first request (e.g. the ones browsers open
+   * in advance), and waits for them for as long as their clients keep them open.
+   */
+  private closeUnusedConnections() {
+    if (this.httpServer?.listening !== false) {
+      return;
+    }
+    for (const socket of this.connections) {
+      if (socket.bytesRead === 0) {
+        socket.destroy();
+      }
+    }
+  }
+
+  private trackConnections() {
+    const track = (socket: Socket) => {
+      this.connections.add(socket);
+      socket.once('close', () => this.connections.delete(socket));
+    };
+    this.httpServer?.on?.('connection', track);
+    // The socket above has read the TLS handshake, this one only what follows
+    this.httpServer?.on?.('secureConnection', track);
   }
 
   /**
@@ -155,6 +200,7 @@ export class NestApplication
 
   public registerHttpServer() {
     this.httpServer = this.createServer();
+    this.trackConnections();
   }
 
   public getUnderlyingHttpServer<T>(): T {
@@ -367,7 +413,8 @@ export class NestApplication
           : conflicts.filter(conflict =>
               conflict.kind === 'duplicate'
                 ? routesToSkip.has(conflict.shadowed)
-                : RouteConflictDetector.pathsHaveSameShape(
+                : !this.isHeadAfterGet(conflict) &&
+                  RouteConflictDetector.pathsHaveSameShape(
                     conflict.winner.path,
                     conflict.shadowed.path,
                   ),
@@ -384,6 +431,13 @@ export class NestApplication
       if (routesToSkip.has(route)) return;
       this.routesResolver.registerResolvedRoute(this.httpAdapter, route);
     });
+  }
+
+  private isHeadAfterGet({ winner, shadowed }: RouteConflict): boolean {
+    return (
+      winner.method === RequestMethod.GET &&
+      shadowed.method === RequestMethod.HEAD
+    );
   }
 
   private hasRouteConstraints(route: ResolvedRoute): boolean {

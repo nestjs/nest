@@ -105,6 +105,7 @@ export type HeaderStream = WritableHeaderStream & ReadHeaders;
  */
 export class SseStream extends Transform {
   private lastEventId: number | null = null;
+  private hasExplicitId = false;
   private _headersCommitted = false;
   private _destination: WritableHeaderStream | null = null;
   private _statusCode: StatusCodeSource | undefined;
@@ -223,9 +224,15 @@ export class SseStream extends Transform {
   writeMessage(
     message: MessageEvent,
     cb: (error: Error | null | undefined) => void,
+    options?: { preserveExplicitId?: boolean },
   ) {
     let event = message;
-    if (isNil(message.id) && !isCommentOnly(message)) {
+    const hasId = !isNil(message.id);
+    if (
+      !hasId &&
+      !isCommentOnly(message) &&
+      !(options?.preserveExplicitId && this.hasExplicitId)
+    ) {
       this.lastEventId!++;
       // The generated id goes on a copy: the message can be the handler's own
       // object, emitted more than once or frozen. Fields are copied one by one,
@@ -248,6 +255,10 @@ export class SseStream extends Transform {
     } catch (err) {
       process.nextTick(cb, err as Error);
       return;
+    }
+    // A comment without an id leaves the client's last event id unchanged.
+    if (hasId || event !== message) {
+      this.hasExplicitId = hasId;
     }
     if (!this.write(chunk, 'utf-8')) {
       this.once('drain', cb);

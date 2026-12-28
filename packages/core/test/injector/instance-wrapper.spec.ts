@@ -905,6 +905,15 @@ describe('InstanceWrapper', () => {
 
         expect(wrapper.cloneStaticInstance({ id: 0 }).instance).toBeUndefined();
       });
+
+      it('should not share the dependents of the static instance', () => {
+        const wrapper = new InstanceWrapper({ scope: Scope.REQUEST });
+        wrapper.getInstanceByContextId(STATIC_CONTEXT).dependents = [];
+
+        expect(
+          wrapper.cloneStaticInstance({ id: 0 }).dependents,
+        ).toBeUndefined();
+      });
     });
   });
 
@@ -1592,6 +1601,18 @@ describe('InstanceWrapper', () => {
       const clone = wrapper.cloneTransientInstance(contextId, 'inquirer');
       expect(clone.instance).toBeDefined();
       expect(clone.isResolved).toBe(false);
+    });
+
+    it('should not share the dependents of the static instance', () => {
+      const wrapper = new InstanceWrapper({ scope: Scope.TRANSIENT });
+      wrapper.getInstanceByContextId(STATIC_CONTEXT).dependents = [];
+
+      const clone = wrapper.cloneTransientInstance(
+        createContextId(),
+        'inquirer',
+      );
+
+      expect(clone.dependents).toBeUndefined();
     });
   });
 

@@ -125,7 +125,19 @@ export class IoAdapter extends AbstractWsAdapter {
    */
   public createIOServer(
     port: number | undefined,
+    options?: Partial<ServerOptions>,
+  ): Server;
+  /**
+   * Kept last so `Parameters` and the types of a mock continue to see the full
+   * `ServerOptions`.
+   */
+  public createIOServer(
+    port: number | undefined,
     options?: ServerOptions,
+  ): Server;
+  public createIOServer(
+    port: number | undefined,
+    options?: Partial<ServerOptions>,
   ): Server {
     const serverOptions =
       options && this.guardCors(this.guardAllowRequest(options));

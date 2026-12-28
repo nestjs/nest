@@ -917,6 +917,24 @@ describe('Logger', () => {
       );
     });
 
+    it('should print arrays and strings in full when their limits are null', () => {
+      const consoleLogger = new ConsoleLogger({
+        colors: false,
+        maxArrayLength: null,
+        maxStringLength: null,
+      });
+
+      consoleLogger.log({
+        items: Array(101).fill('item'),
+        text: 'x'.repeat(10001),
+      });
+
+      expect(processStdoutWriteSpy).toHaveBeenCalledOnce();
+      const output = processStdoutWriteSpy.mock.calls[0][0];
+      expect(output.match(/'item'/g)).toHaveLength(101);
+      expect(output).toContain('x'.repeat(10001));
+    });
+
     it('should print every level when depth is null', () => {
       const consoleLogger = new ConsoleLogger({
         colors: false,

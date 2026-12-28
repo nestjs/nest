@@ -154,7 +154,7 @@ For more common dependency resolution issues, see: https://docs.nestjs.com/faq/c
 
 export const DURABLE_REQUEST_WITHOUT_PAYLOAD_MESSAGE = (
   token: string,
-) => `${token} is durable and injects "REQUEST", directly or through a transient provider, but attach() supplied no payload for this request, so it is built with whatever the entry point that first registered "REQUEST" for that request left there: that request itself when that entry point (a middleware, a controller, a message handler, ...) is not durable, and undefined when it is.
+) => `${token} is durable and injects "REQUEST", directly or through a transient provider, but attach() supplied no payload for this request, so it is built with whatever the entry point that first registered "REQUEST" for that request left there: that request itself when that entry point (a middleware, a controller, a message handler, ...) is not durable, and undefined when it is, until one that is not durable runs.
 
 A durable instance is shared by every request mapped to its context. When it holds a request, that request outlives its own caller: every later caller of that context is served an instance reading the first caller's data.
 
@@ -374,13 +374,14 @@ export const DUPLICATE_ROUTE_MESSAGE = (
   `Duplicate route: ${method} ${path} is registered by both ${firstHandlerLabel} and ${secondHandlerLabel}.`;
 
 export const SHADOWED_ROUTE_MESSAGE = (
-  method: string,
+  shadowedMethod: string,
   shadowedPath: string,
   shadowedHandlerLabel: string,
+  winnerMethod: string,
   winnerPath: string,
   winnerHandlerLabel: string,
 ) =>
-  `Route ${method} ${shadowedPath} (${shadowedHandlerLabel}) is shadowed by ${method} ${winnerPath} (${winnerHandlerLabel}). The first-registered route will match all matching requests on order-sensitive adapters.`;
+  `Route ${shadowedMethod} ${shadowedPath} (${shadowedHandlerLabel}) is shadowed by ${winnerMethod} ${winnerPath} (${winnerHandlerLabel}). The first-registered route will match all matching requests on order-sensitive adapters.`;
 
 export const INVALID_MIDDLEWARE_CONFIGURATION = `An invalid middleware configuration has been passed inside the module 'configure()' method.`;
 export const UNHANDLED_RUNTIME_EXCEPTION = `Unhandled Runtime Exception.`;

@@ -35,12 +35,12 @@ export type MicroserviceOptions =
 export type TransportId = Transport | symbol;
 
 export type AsyncMicroserviceOptions = {
-  inject: InjectionToken[];
+  inject?: InjectionToken[];
   useFactory: (...args: any[]) => MicroserviceOptions;
 };
 
 export type AsyncOptions<T extends object> = {
-  inject: InjectionToken[];
+  inject?: InjectionToken[];
   useFactory: (...args: any[]) => T;
 };
 
