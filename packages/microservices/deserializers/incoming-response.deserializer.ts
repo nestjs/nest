@@ -1,3 +1,4 @@
+import { isUndefined } from '@nestjs/common/internal';
 import { IncomingResponse, ProducerDeserializer } from '../interfaces/index.js';
 
 /**
@@ -33,7 +34,15 @@ export class IncomingResponseDeserializer implements ProducerDeserializer {
     }
     // Nest packets never carry extra keys, unlike a foreign payload that
     // happens to contain `response` / `err` / `isDisposed`.
-    return keys.some(key => !ENVELOPE_KEYS.has(key));
+    if (keys.some(key => !ENVELOPE_KEYS.has(key))) {
+      return true;
+    }
+    return (
+      'status' in value &&
+      isUndefined(value.err) &&
+      isUndefined(value.response) &&
+      isUndefined(value.isDisposed)
+    );
   }
 
   mapToSchema(value: any): IncomingResponse {
