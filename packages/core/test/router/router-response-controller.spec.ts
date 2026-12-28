@@ -2659,6 +2659,34 @@ data: test
         request.destroy();
       });
 
+      it.each([
+        ['42', ['id: 42']],
+        ['', ['id: ']],
+        [undefined, ['id: 1', 'id: 2']],
+      ] as const)(
+        'should preserve the reconnect cursor on error after id %j',
+        async (id, ids) => {
+          const response = new PassThrough();
+          const request = new PassThrough();
+          const result = concat(
+            of({ id, data: 'order' }),
+            throwError(() => new BadRequestException('feed ended')),
+          );
+
+          await routerResponseController.sse(
+            result,
+            response as unknown as ServerResponse,
+            request as unknown as IncomingMessage,
+          );
+          await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+          const content = response.read().toString();
+          expect(content).toContain('event: error');
+          expect(content.match(/^id: .*$/gm)).toEqual(ids);
+          request.destroy();
+        },
+      );
+
       it('should write an error event and end the stream when a message field cannot be serialized', async () => {
         class Sink extends Writable {
           private readonly chunks: string[] = [];
