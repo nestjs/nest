@@ -815,22 +815,24 @@ export class RouteConflictDetector {
   }
 
   private static describeConflict(conflict: RouteConflict): string {
-    const method = RequestMethod[conflict.winner.method];
+    const winnerMethod = RequestMethod[conflict.winner.method];
+    const shadowedMethod = RequestMethod[conflict.shadowed.method];
     const winnerLabel = `${conflict.winner.instanceWrapper.name}#${conflict.winner.methodName}`;
     const shadowedLabel = `${conflict.shadowed.instanceWrapper.name}#${conflict.shadowed.methodName}`;
 
     if (conflict.kind === 'duplicate') {
       return DUPLICATE_ROUTE_MESSAGE(
-        method,
+        winnerMethod,
         conflict.winner.path,
         winnerLabel,
         shadowedLabel,
       );
     }
     return SHADOWED_ROUTE_MESSAGE(
-      method,
+      shadowedMethod,
       conflict.shadowed.path,
       shadowedLabel,
+      winnerMethod,
       conflict.winner.path,
       winnerLabel,
     );

@@ -374,13 +374,14 @@ export const DUPLICATE_ROUTE_MESSAGE = (
   `Duplicate route: ${method} ${path} is registered by both ${firstHandlerLabel} and ${secondHandlerLabel}.`;
 
 export const SHADOWED_ROUTE_MESSAGE = (
-  method: string,
+  shadowedMethod: string,
   shadowedPath: string,
   shadowedHandlerLabel: string,
+  winnerMethod: string,
   winnerPath: string,
   winnerHandlerLabel: string,
 ) =>
-  `Route ${method} ${shadowedPath} (${shadowedHandlerLabel}) is shadowed by ${method} ${winnerPath} (${winnerHandlerLabel}). The first-registered route will match all matching requests on order-sensitive adapters.`;
+  `Route ${shadowedMethod} ${shadowedPath} (${shadowedHandlerLabel}) is shadowed by ${winnerMethod} ${winnerPath} (${winnerHandlerLabel}). The first-registered route will match all matching requests on order-sensitive adapters.`;
 
 export const INVALID_MIDDLEWARE_CONFIGURATION = `An invalid middleware configuration has been passed inside the module 'configure()' method.`;
 export const UNHANDLED_RUNTIME_EXCEPTION = `Unhandled Runtime Exception.`;
