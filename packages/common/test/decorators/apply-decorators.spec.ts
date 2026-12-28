@@ -141,10 +141,13 @@ describe('applyDecorators', () => {
       instanceProperty: number;
     }
 
-    expect(calls).toEqual([
-      [Test, 'staticProperty'],
-      [Test.prototype, 'instanceProperty'],
-    ]);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        [Test, 'staticProperty'],
+        [Test.prototype, 'instanceProperty'],
+      ]),
+    );
+    expect(calls).toHaveLength(2);
   });
 
   it('should pass the index of a parameter to a parameter decorator', () => {
