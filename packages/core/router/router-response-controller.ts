@@ -202,7 +202,7 @@ function concatMapWrites<T>(
       let tail: WaitingValue<T> | undefined;
       let isWriting = false;
       let isYielding = false;
-      let isSourceComplete = false;
+      let onDrained: (() => void) | undefined;
       let writesLeftInThisTurn = MAX_WRITES_PER_TURN;
 
       const writeNext = () => {
@@ -212,9 +212,7 @@ function concatMapWrites<T>(
         if (!head) {
           isWriting = false;
           writesLeftInThisTurn = MAX_WRITES_PER_TURN;
-          if (isSourceComplete) {
-            subscriber.complete();
-          }
+          onDrained?.();
           return;
         }
         const { value } = head;
@@ -236,6 +234,16 @@ function concatMapWrites<T>(
         );
       };
 
+      // A producer error, like completion, follows the events already queued.
+      // A failed write still stops the queue immediately.
+      const finish = (notify: () => void) => {
+        if (isWriting) {
+          onDrained = notify;
+        } else {
+          notify();
+        }
+      };
+
       subscriber.add(
         source.subscribe({
           next: value => {
@@ -250,13 +258,8 @@ function concatMapWrites<T>(
               writeNext();
             }
           },
-          error: err => subscriber.error(err),
-          complete: () => {
-            isSourceComplete = true;
-            if (!isWriting) {
-              writeNext();
-            }
-          },
+          error: err => finish(() => subscriber.error(err)),
+          complete: () => finish(() => subscriber.complete()),
         }),
       );
     });

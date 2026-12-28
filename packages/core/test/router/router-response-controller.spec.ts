@@ -2593,6 +2593,32 @@ data: test
         },
       );
 
+      it('should write queued events before the producer error', async () => {
+        const response = new PassThrough();
+        const request = new PassThrough();
+        const result = concat(
+          of({ data: 'paid' }, { data: 'packed' }, { data: 'shipped' }),
+          throwError(() => new BadRequestException('feed ended')),
+        );
+
+        await routerResponseController.sse(
+          result,
+          response as unknown as ServerResponse,
+          request as unknown as IncomingMessage,
+        );
+        await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+        const content = response.read().toString();
+        expect(content.match(/^(?:data|event): .*$/gm)).toEqual([
+          'data: paid',
+          'data: packed',
+          'data: shipped',
+          'event: error',
+          'data: feed ended',
+        ]);
+        request.destroy();
+      });
+
       it('should write an error event and end the stream when a message cannot be serialized', async () => {
         class Sink extends Writable {
           private readonly chunks: string[] = [];
