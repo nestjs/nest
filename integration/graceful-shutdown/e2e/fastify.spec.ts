@@ -364,4 +364,25 @@ describe('Graceful Shutdown (Fastify)', () => {
       agent.destroy();
     }
   }, 10000);
+
+  it('should not wait for a connection that has not sent a request, with a gateway on the same port', async () => {
+    app = await NestFactory.create<NestFastifyApplication>(
+      GatewayModule,
+      new FastifyAdapter(),
+      { logger: false },
+    );
+    await app.listen(0, '127.0.0.1');
+    const server = app.getHttpServer();
+    const connected = once(server, 'connection');
+    const { port } = server.address() as net.AddressInfo;
+    const client = net.connect(port, '127.0.0.1');
+    client.on('error', () => {});
+
+    try {
+      await connected;
+      await app.close();
+    } finally {
+      client.destroy();
+    }
+  }, 10000);
 });
