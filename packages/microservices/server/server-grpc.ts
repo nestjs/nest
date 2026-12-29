@@ -43,6 +43,10 @@ import { MESSAGES } from '@nestjs/core/internal';
 
 const CANCELLED_EVENT = 'cancelled';
 const DEFAULT_MAX_PENDING_RESPONSES = 1000;
+// How long more than "maxPendingResponses" responses may wait, in milliseconds
+const PENDING_RESPONSES_TIMEOUT = 30_000;
+// How many times as many as "maxPendingResponses" fail the call at once
+const PENDING_RESPONSES_HARD_LIMIT_FACTOR = 100;
 // Half of a surrogate pair without the other half
 const LONE_SURROGATE =
   /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
@@ -576,7 +580,7 @@ export class ServerGrpc extends Server<never, never> {
    * that come from an observable to a GRPC call. On a bidirectional call, the
    * requests stop being read while the client is not reading the responses.
    * The observable itself cannot be paused, so a call whose client leaves more
-   * than "maxPendingResponses" of them waiting is failed.
+   * than "maxPendingResponses" of them waiting for too long is failed.
    * The value a promise resolves to is written in the order it was emitted.
    *
    * @param source The observable we want to write out to the GRPC call.
@@ -629,11 +633,12 @@ export class ServerGrpc extends Server<never, never> {
 
       // The observable cannot be held back, so what it emits while the client
       // is not reading waits here, and the call is failed once more than
-      // "maxPendingResponses" values wait. Not counted are the values it
-      // emits in one go when the client has caught up: a result it already
-      // holds, such as from(rows), or a batch of a live stream. Such a batch
-      // starts when a value has to wait while nothing else does, and ends with
-      // the turn of the event loop. Its values are written first.
+      // "maxPendingResponses" values have been waiting for a while. Not counted
+      // are the values it emits in one go when the client has caught up: a
+      // result it already holds, such as from(rows), or a batch of a live
+      // stream. Such a batch starts when a value has to wait while nothing else
+      // does, and ends with the turn of the event loop. Its values are written
+      // first.
       let isEmittingBatch = false;
       let batchEnd: ReturnType<typeof setImmediate> | undefined;
       let batchValuesWaiting = 0;
@@ -646,15 +651,18 @@ export class ServerGrpc extends Server<never, never> {
       };
       subscription.add(() => clearImmediate(batchEnd));
 
-      const failIfTooManyWaiting = () => {
-        const waitingCount =
-          valuesWaitingToBeDrained.length - nextIndex - batchValuesWaiting;
-        if (
-          !this.maxPendingResponses ||
-          waitingCount <= this.maxPendingResponses
-        ) {
-          return;
-        }
+      // The call takes only a few values at a time ("writableHighWaterMark"),
+      // so an observable that emits quickly (e.g. the rows of a database
+      // cursor) gets ahead of a client that reads all it is sent as well. Only
+      // a client that has not caught up in time fails the call.
+      let waitingTimer: ReturnType<typeof setTimeout> | undefined;
+      const stopWaitingTimer = () => {
+        clearTimeout(waitingTimer);
+        waitingTimer = undefined;
+      };
+      subscription.add(stopWaitingTimer);
+
+      const failTooManyWaiting = () => {
         this.logger.warn(
           `The client of a gRPC call is not reading its responses: more than ${this.maxPendingResponses} of them are waiting for it, so the call is failed`,
         );
@@ -666,6 +674,31 @@ export class ServerGrpc extends Server<never, never> {
         emitResponseError(call, this.createTooManyPendingResponsesError());
         unsubscribe();
         resolve();
+      };
+
+      const checkWaitingValues = () => {
+        const waitingCount =
+          valuesWaitingToBeDrained.length - nextIndex - batchValuesWaiting;
+        if (
+          !this.maxPendingResponses ||
+          waitingCount <= this.maxPendingResponses ||
+          // Nothing more is going to wait
+          shouldResolveAfterDraining ||
+          shouldErrorAfterDraining
+        ) {
+          stopWaitingTimer();
+        } else if (
+          waitingCount >
+          this.maxPendingResponses * PENDING_RESPONSES_HARD_LIMIT_FACTOR
+        ) {
+          // A fast handler could fill the memory before the timer fires
+          failTooManyWaiting();
+        } else {
+          waitingTimer ??= setTimeout(
+            failTooManyWaiting,
+            PENDING_RESPONSES_TIMEOUT,
+          );
+        }
       };
 
       // In all cases, when we finalize, end the writable stream
@@ -710,6 +743,7 @@ export class ServerGrpc extends Server<never, never> {
           valuesWaitingToBeDrained.splice(0, nextIndex);
           nextIndex = 0;
         }
+        checkWaitingValues();
         if (responseError) {
           emitResponseError(call, responseError);
           unsubscribe();
@@ -813,10 +847,7 @@ export class ServerGrpc extends Server<never, never> {
               // (or for a promise queued ahead of it to settle)
               enqueue(value);
             }
-            failIfTooManyWaiting();
-            if (subscription.closed) {
-              return;
-            }
+            checkWaitingValues();
             if (
               !requestsPaused &&
               call.pause &&
@@ -840,6 +871,7 @@ export class ServerGrpc extends Server<never, never> {
               // error so it can be handled after everything is drained.
               shouldErrorAfterDraining = true;
               error = err;
+              stopWaitingTimer();
             }
           },
           complete() {
@@ -850,6 +882,7 @@ export class ServerGrpc extends Server<never, never> {
               resolve();
             } else {
               shouldResolveAfterDraining = true;
+              stopWaitingTimer();
             }
           },
         }),
