@@ -446,6 +446,23 @@ describe('ClientTCP', () => {
       ]);
     });
 
+    it('should retry a refused connection before the failed socket closes', async () => {
+      const refused = Object.assign(new Error('refused'), {
+        code: ECONNREFUSED,
+      });
+      const first = client.connect();
+      socketA.netSocket.emit('error', refused);
+      await expect(first).rejects.toBe(refused);
+
+      const retry = client.connect();
+      socketA.netSocket.emit('close');
+      socketB.netSocket.emit('connect');
+
+      await expect(retry).resolves.toBeUndefined();
+      expect(client.unwrap()).toBe(socketB.netSocket);
+      expect(client.connect()).toBe(retry);
+    });
+
     it('should report the disconnection when a closed socket finishes closing', async () => {
       await connectWith(socketA);
       client.close();
