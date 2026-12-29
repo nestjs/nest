@@ -304,21 +304,29 @@ export const mapToClass = <T extends Function | Type<any>>(
     if (excludedRoutes.length <= 0) {
       return middleware;
     }
+    const runUnlessExcluded = (use: Function, params: unknown[]) => {
+      const [req, _, next] = params as [Record<string, any>, any, Function];
+      const isExcluded = isMiddlewareRouteExcluded(
+        req,
+        excludedRoutes,
+        httpAdapter,
+        matchingOptions,
+        versioningOptions,
+        getServedRoutes,
+      );
+      return isExcluded ? next() : use(...params);
+    };
     const MiddlewareHost = class extends middleware {
-      use(...params: unknown[]) {
-        const [req, _, next] = params as [Record<string, any>, any, Function];
-        const isExcluded = isMiddlewareRouteExcluded(
-          req,
-          excludedRoutes,
-          httpAdapter,
-          matchingOptions,
-          versioningOptions,
-          getServedRoutes,
-        );
-        if (isExcluded) {
-          return next();
+      constructor(...args: any[]) {
+        super(...args);
+        if (Object.hasOwn(this, 'use') && isFunction(this.use)) {
+          const use = this.use.bind(this);
+          this.use = (...params: unknown[]) => runUnlessExcluded(use, params);
         }
-        return super.use(...params);
+      }
+
+      use(...params: unknown[]) {
+        return runUnlessExcluded(super.use.bind(this), params);
       }
     };
     // The metadata bound to the "use" method (e.g. its exception filters) is
