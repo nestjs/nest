@@ -17,6 +17,46 @@ describe('RpcProxy', () => {
   });
 
   describe('create', () => {
+    it('should pass rejected event emissions to the exception filter', async () => {
+      const error = new Error('write failed');
+      const write = Promise.reject(error);
+      const handle = vi.spyOn(handler, 'handle').mockReturnValue(EMPTY);
+      const proxy = routerProxy.create(async () => of(write), handler, true);
+
+      await expect(
+        lastValueFrom((await proxy()).pipe(toArray())),
+      ).resolves.toEqual([]);
+      expect(handle).toHaveBeenCalledWith(error, expect.anything(), true);
+    });
+
+    it('should keep the event stream open until all writes settle', async () => {
+      let finish!: () => void;
+      const write = new Promise<void>(resolve => {
+        finish = resolve;
+      });
+      const proxy = routerProxy.create(
+        async () => of(write, Promise.resolve()),
+        handler,
+        true,
+      );
+      const complete = vi.fn();
+
+      (await proxy()).subscribe({ complete });
+      await Promise.resolve();
+      expect(complete).not.toHaveBeenCalled();
+      finish();
+      await write;
+      expect(complete).toHaveBeenCalledOnce();
+    });
+
+    it('should leave promise emissions for the request transport to handle', async () => {
+      const reply = Promise.resolve('ok');
+      const proxy = routerProxy.create(async () => of(reply), handler);
+
+      const [value] = await lastValueFrom((await proxy()).pipe(toArray()));
+      expect(value).toBe(reply);
+    });
+
     it('should method return thunk', async () => {
       const proxy = routerProxy.create(async data => of(true), handler);
       expect(typeof proxy === 'function').toBe(true);

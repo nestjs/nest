@@ -39,18 +39,26 @@ export class RpcProxy {
     return async (...args: unknown[]) => {
       try {
         const result = await targetCallback(...args);
-        return !isObservable(result)
-          ? result
-          : result.pipe(
-              catchError(error =>
-                this.handleStreamError(
-                  exceptionsHandler,
-                  args,
-                  error,
-                  reportUnhandledErrors,
-                ),
-              ),
-            );
+        if (!isObservable(result)) {
+          return result;
+        }
+        // Fire-and-forget transports discard event emissions. Observe promises
+        // here so their rejections reach the handler's exception filters.
+        const stream = reportUnhandledErrors
+          ? result.pipe(
+              mergeMap(value => (value instanceof Promise ? value : of(value))),
+            )
+          : result;
+        return stream.pipe(
+          catchError(error =>
+            this.handleStreamError(
+              exceptionsHandler,
+              args,
+              error,
+              reportUnhandledErrors,
+            ),
+          ),
+        );
       } catch (error) {
         // A filter that throws or rejects here rejects the handler promise,
         // which the transport answers as an unknown error and logs
