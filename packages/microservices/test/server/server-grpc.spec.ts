@@ -1357,6 +1357,21 @@ describe('ServerGrpc', () => {
       expect(written).toEqual([0, 1]);
     });
 
+    it('should fail the call at once when far more responses wait than allowed', async () => {
+      const { grpcServer, warn } = createServer(3);
+      const { feed, errors } = await watch(grpcServer, 300);
+
+      expect(errors).toEqual([]);
+      expect(feed.observed).toBe(true);
+
+      feed.next(300);
+      await tick();
+
+      expect(errors).toEqual([tooManyPendingResponsesError]);
+      expect(feed.observed).toBe(false);
+      expect(warn).toHaveBeenCalledOnce();
+    });
+
     it('should fail the call of a client that reads but does not catch up', async () => {
       const { grpcServer } = createServer(3);
       const { feed, errors, written, readOnce, result } = await watch(

@@ -101,7 +101,8 @@ export interface GrpcOptions {
      * call is failed with RESOURCE_EXHAUSTED and the Observable is
      * unsubscribed from. A handler can get ahead of its client by more than
      * that for a shorter time, e.g. while it streams the rows of a database
-     * cursor. Responses a handler emits in one go while its client is keeping
+     * cursor. Once 100 times as many responses wait, the call is failed at
+     * once. Responses a handler emits in one go while its client is keeping
      * up, such as a result returned with `from(rows)`, are not counted. The
      * limit applies to each call: to limit the calls a connection can have
      * open at once, set "grpc.max_concurrent_streams" in "channelOptions".

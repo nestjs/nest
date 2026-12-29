@@ -45,6 +45,8 @@ const CANCELLED_EVENT = 'cancelled';
 const DEFAULT_MAX_PENDING_RESPONSES = 1000;
 // How long more than "maxPendingResponses" responses may wait, in milliseconds
 const PENDING_RESPONSES_TIMEOUT = 30_000;
+// How many times as many as "maxPendingResponses" fail the call at once
+const PENDING_RESPONSES_HARD_LIMIT_FACTOR = 100;
 // Half of a surrogate pair without the other half
 const LONE_SURROGATE =
   /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
@@ -662,7 +664,7 @@ export class ServerGrpc extends Server<never, never> {
 
       const failTooManyWaiting = () => {
         this.logger.warn(
-          `The client of a gRPC call is not reading its responses: more than ${this.maxPendingResponses} of them have been waiting for it for ${PENDING_RESPONSES_TIMEOUT} ms, so the call is failed`,
+          `The client of a gRPC call is not reading its responses: more than ${this.maxPendingResponses} of them are waiting for it, so the call is failed`,
         );
         // grpc-js sends the status after the responses it already holds for
         // the call. Nothing more is held for it meanwhile.
@@ -685,6 +687,12 @@ export class ServerGrpc extends Server<never, never> {
           shouldErrorAfterDraining
         ) {
           stopWaitingTimer();
+        } else if (
+          waitingCount >
+          this.maxPendingResponses * PENDING_RESPONSES_HARD_LIMIT_FACTOR
+        ) {
+          // A fast handler could fill the memory before the timer fires
+          failTooManyWaiting();
         } else {
           waitingTimer ??= setTimeout(
             failTooManyWaiting,
