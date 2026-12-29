@@ -14,6 +14,11 @@ describe('loadAdapter', () => {
     vi.restoreAllMocks();
   });
 
+  const missingPackage = (name: string) =>
+    Object.assign(new Error(`Cannot find package '${name}' imported from x`), {
+      code: 'ERR_MODULE_NOT_FOUND',
+    });
+
   it('should return the module when import succeeds', async () => {
     const result = await loadAdapter('path', 'TestTransport');
     expect(result).toBeDefined();
@@ -39,8 +44,8 @@ describe('loadAdapter', () => {
     expect(exitSpy).toHaveBeenCalledWith(1);
   });
 
-  it('should log error and exit when loaderFn throws', async () => {
-    const loaderFn = vi.fn().mockRejectedValue(new Error('boom'));
+  it('should log error and exit when loaderFn does not find the package', async () => {
+    const loaderFn = vi.fn().mockRejectedValue(missingPackage('anything'));
 
     await loadAdapter('anything', 'TestTransport', loaderFn);
 
@@ -51,7 +56,9 @@ describe('loadAdapter', () => {
   });
 
   it('should include install instruction in error message', async () => {
-    const loaderFn = vi.fn().mockRejectedValue(new Error('boom'));
+    const loaderFn = vi
+      .fn()
+      .mockRejectedValue(missingPackage('@nestjs/platform-express'));
 
     await loadAdapter('@nestjs/platform-express', 'HTTP', loaderFn);
 
@@ -60,10 +67,30 @@ describe('loadAdapter', () => {
     );
   });
 
+  it.each([
+    ['a missing dependency of its own', missingPackage('express')],
+    ['an error it throws', new Error('Unsupported Node.js version')],
+  ])(
+    'should print why an installed package failed to load for %s',
+    async (_, error) => {
+      const loaderFn = vi.fn().mockRejectedValue(error);
+
+      await loadAdapter('@nestjs/platform-express', 'HTTP', loaderFn);
+
+      expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+        'The "@nestjs/platform-express" package, the default driver (HTTP), failed to load.',
+        error.stack,
+      );
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    },
+  );
+
   it('should print the error before it exits when logs are buffered', async () => {
     errorSpy.mockRestore();
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
-    const loaderFn = vi.fn().mockRejectedValue(new Error('boom'));
+    const loaderFn = vi
+      .fn()
+      .mockRejectedValue(missingPackage('@nestjs/platform-socket.io'));
     Logger.attachBuffer();
 
     try {

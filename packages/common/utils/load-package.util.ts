@@ -20,7 +20,7 @@ const packageCache = new Map<string, any>();
  * Whether the package itself is not installed. One that is installed can fail
  * to load too, e.g. when a dependency of its own is missing.
  */
-function isPackageMissing(packageName: string, error: any): boolean {
+export function isPackageMissing(packageName: string, error: any): boolean {
   return (
     ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'].includes(error?.code) &&
     String(error.message).includes(`'${packageName}'`)
