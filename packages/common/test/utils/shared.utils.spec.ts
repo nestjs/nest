@@ -1,5 +1,6 @@
 import {
   addLeadingSlash,
+  isClass,
   isConstructor,
   isEmpty,
   isEmptyArray,
@@ -41,6 +42,33 @@ describe('Shared utils', () => {
     it('should return false when object is not function', () => {
       expect(isFunction(null)).toBe(false);
       expect(isFunction(undefined)).toBe(false);
+    });
+  });
+
+  describe('isClass', () => {
+    // Built from a string, as the test transform would reformat the source.
+    const evaluate = (source: string) => new Function(`return ${source}`)();
+
+    it.each([
+      'class A {}',
+      'class {}',
+      'class{}',
+      'class extends Map{}',
+      'class\nA{}',
+    ])('should return true for %j', source => {
+      expect(isClass(evaluate(source))).toBe(true);
+    });
+    it.each([
+      '() => {}',
+      'function A() {}',
+      '({ class() {} }).class',
+      '({ classify() {} }).classify',
+    ])('should return false for %j', source => {
+      expect(isClass(evaluate(source))).toBe(false);
+    });
+    it('should return false when object is not a function', () => {
+      expect(isClass('class A {}')).toBe(false);
+      expect(isClass(undefined)).toBe(false);
     });
   });
 

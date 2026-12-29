@@ -1568,6 +1568,17 @@ describe('Logger', () => {
         expect(json.message).toBe('Test');
       });
 
+      it("should print a minified class's name", () => {
+        const logger = new ConsoleLogger({ json: true });
+        // Built from a string, as the test transform would reformat the source.
+        const Test = new Function('const Test=class{};return Test')();
+
+        logger.log(Test);
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.message).toBe('Test');
+      });
+
       it('should evaluate a lazy message when compact is false', () => {
         const logger = new ConsoleLogger({ json: true, compact: false });
 

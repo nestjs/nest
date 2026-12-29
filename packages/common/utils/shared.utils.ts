@@ -1,3 +1,5 @@
+import type { Type } from '../interfaces/type.interface.js';
+
 export const isUndefined = (obj: unknown): obj is undefined =>
   typeof obj === 'undefined';
 
@@ -43,6 +45,10 @@ export const stripEndSlash = (path: string): string =>
 
 export const isFunction = (val: unknown): val is Function =>
   typeof val === 'function';
+
+// Minifiers emit an anonymous class as `class{...}`, without a space.
+export const isClass = (val: unknown): val is Type<unknown> =>
+  isFunction(val) && /^class[\s{]/.test(Function.prototype.toString.call(val));
 
 export const isString = (val: unknown): val is string =>
   typeof val === 'string';
