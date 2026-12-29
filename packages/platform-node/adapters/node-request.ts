@@ -773,8 +773,8 @@ function sendStream(res: ServerResponse, stream: Readable) {
   if (!res.hasHeader('Content-Type')) {
     res.setHeader('Content-Type', 'application/octet-stream');
   }
-  stream.on('error', (err: Error) => {
-    if (res.destroyed) {
+  const onError = (err?: Error) => {
+    if (res.destroyed || res.writableEnded) {
       return;
     }
     if (!res.headersSent) {
@@ -782,6 +782,14 @@ function sendStream(res: ServerResponse, stream: Readable) {
       removeContentHeaders(res);
     }
     respondWithError(res, err);
+  };
+  stream.on('error', onError);
+  stream.once('close', () => {
+    // destroy() without an error leaves pipe() waiting for an end event. Some
+    // streams emit "close" themselves while their last data is yet to be read.
+    if (stream.destroyed && !stream.readableEnded && !stream.errored) {
+      onError();
+    }
   });
   // Node discards the body of a HEAD response without applying backpressure,
   // so piping would read the whole source. The response ends once the source

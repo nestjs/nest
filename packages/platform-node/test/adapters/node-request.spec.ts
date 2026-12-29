@@ -1296,6 +1296,52 @@ describe('NodeResponse', () => {
         expect(response.body.toString()).toBe('Internal Server Error');
       });
 
+      for (const method of ['GET', 'HEAD']) {
+        it(`should answer ${method} with a 500 when the stream closes without ending`, async () => {
+          const response = await respond(
+            (req, res) => {
+              const source = new PassThrough();
+              res.setHeader('Content-Length', '5');
+              res.send(source);
+              source.destroy();
+            },
+            { method, signal: AbortSignal.timeout(2000) },
+          );
+
+          expect(response.statusCode).toBe(500);
+          expect(response.body.toString()).toBe(
+            method === 'HEAD' ? '' : 'Internal Server Error',
+          );
+        });
+      }
+
+      it('should send a stream that emits "close" before its data is read', async () => {
+        const response = await respond((req, res) => {
+          const source = new Readable({ read() {} });
+          res.send(source);
+          source.push('hello');
+          source.push(null);
+          source.emit('close');
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(response.body.toString()).toBe('hello');
+      });
+
+      it('should abort a partial response when the stream closes without ending', async () => {
+        const sending = respond(
+          (req, res) => {
+            const source = new PassThrough();
+            res.send(source);
+            source.write('partial');
+            setImmediate(() => source.destroy());
+          },
+          { signal: AbortSignal.timeout(2000) },
+        );
+
+        await expect(sending).rejects.toMatchObject({ code: 'ECONNRESET' });
+      });
+
       it('should answer with a 500 when the stream was destroyed before send()', async () => {
         const source = new PassThrough();
         source.write('partial');
