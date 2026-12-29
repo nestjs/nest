@@ -362,22 +362,51 @@ export class ClientGrpcProxy
     upstream: any,
     observer: Subscriber<unknown>,
   ): Subscription {
+    let pending: Promise<void> | undefined;
     let isFailed = false;
+    const fail = (err: unknown) => {
+      if (!observer.closed) {
+        observer.error(this.serializeError(err));
+      }
+    };
+    const write = (value: unknown) => {
+      if (isFailed) {
+        return;
+      }
+      if (value === null) {
+        isFailed = true;
+        return fail(this.createNullRequestError());
+      }
+      call.write(value);
+    };
+    const end = () => {
+      if (!isFailed && !observer.closed) {
+        call.end();
+      }
+    };
     return upstream.subscribe(
-      (val: unknown) => {
-        if (isFailed) {
-          return;
+      (value: unknown) => {
+        if (!pending && !(value instanceof Promise)) {
+          return write(value);
         }
-        if (val === null) {
-          isFailed = true;
-          return observer.error(
-            this.serializeError(this.createNullRequestError()),
-          );
-        }
-        call.write(val);
+        // An async map can reject while an earlier write is pending.
+        // Observe both immediately, but only write in emission order.
+        pending = Promise.all([pending, value])
+          .then(([, request]) => {
+            if (!observer.closed) {
+              write(request);
+            }
+          })
+          .catch(fail);
       },
-      (err: unknown) => observer.error(this.serializeError(err)),
-      () => !isFailed && call.end(),
+      fail,
+      () => {
+        if (pending) {
+          void pending.then(end).catch(fail);
+        } else {
+          end();
+        }
+      },
     );
   }
 

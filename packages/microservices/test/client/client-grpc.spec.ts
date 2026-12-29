@@ -541,7 +541,7 @@ describe('ClientGrpcProxy', () => {
     });
   });
 
-  describe('when the request stream emits null', () => {
+  describe('writing the request stream', () => {
     const nullRequestError = {
       code: GrpcStatus.INTERNAL,
       details: 'The request stream emitted a null value',
@@ -581,6 +581,61 @@ describe('ClientGrpcProxy', () => {
           }),
         };
         callFn = client[factory](obj, methodName);
+      });
+
+      it('should write resolved requests in order before ending the call', async () => {
+        let release!: (value: string) => void;
+        const first = new Promise<string>(resolve => (release = resolve));
+        callFn(of(first, Promise.resolve('b'), 'c')).subscribe({
+          error: errorSpy,
+        });
+
+        expect(call.written).toEqual([]);
+        expect(call.writableEnded).toBe(false);
+        release('a');
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(call.written).toEqual(['a', 'b', 'c']);
+        expect(call.writableEnded).toBe(true);
+        expect(errorSpy).not.toHaveBeenCalled();
+      });
+
+      it('should cancel on a queued rejection without ending a partial upload', async () => {
+        let release!: (value: string) => void;
+        const first = new Promise<string>(resolve => (release = resolve));
+        const error = new Error('lookup failed');
+        callFn(of(first, Promise.reject(error), 'c')).subscribe({
+          error: errorSpy,
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        expect(errorSpy).toHaveBeenCalledExactlyOnceWith(error);
+        release('a');
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(call.written).toEqual([]);
+        expect(call.cancel).toHaveBeenCalled();
+        expect(call.writableEnded).toBe(false);
+      });
+
+      it('should skip late writes after unsubscribe', async () => {
+        const subscription = callFn(of(Promise.resolve('late'))).subscribe();
+        subscription.unsubscribe();
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(call.written).toEqual([]);
+        expect(call.writableEnded).toBe(false);
+      });
+
+      it('should reject a request that resolves to null', async () => {
+        callFn(of(Promise.resolve(null), 'after')).subscribe({
+          error: errorSpy,
+        });
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(errorSpy.mock.calls[0][0]).toMatchObject(nullRequestError);
+        expect(call.written).toEqual([]);
+        expect(call.writableEnded).toBe(false);
+        expect(call.cancel).toHaveBeenCalled();
       });
 
       it('should fail the call instead of writing null', () => {
