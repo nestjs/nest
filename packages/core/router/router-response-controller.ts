@@ -18,7 +18,7 @@ import {
   isObservable,
   type OperatorFunction,
 } from 'rxjs';
-import { catchError, map, tap } from 'rxjs/operators';
+import { catchError, map } from 'rxjs/operators';
 import { Socket } from 'net';
 import { Readable } from 'stream';
 import type { AbstractHttpAdapter } from '../adapters/http-adapter.js';
@@ -707,48 +707,65 @@ export class RouterResponseController {
               onClose();
             }
           };
+          const prepare = (message: unknown): MessageEvent => {
+            const event = isObject(message)
+              ? (message as MessageEvent)
+              : { data: message as object | string };
+            // The SseStream only receives string data. Serializing here
+            // turns a JSON.stringify error (BigInts, circular references)
+            // into an error of this pipeline, handled by catchError below,
+            // instead of a throw that leaves the stream stuck mid-write.
+            // Capture the fields before the event waits for a write.
+            // The producer may reuse it, and a spread would miss getters.
+            const { type, id, retry, comment, data } = event;
+            const prepared = {
+              type,
+              id,
+              retry,
+              comment,
+              data: isNil(data) || isString(data) ? data : JSON.stringify(data),
+            };
+
+            pendingDataLength += getDataLength(prepared);
+            dropIfNotReading();
+            return prepared;
+          };
+          const write = (message: MessageEvent) =>
+            new Promise<void>((resolve, reject) => {
+              stream.writeMessage(message, err => {
+                pendingDataLength -= getDataLength(message);
+                return err ? reject(err) : resolve();
+              });
+              // A synchronous producer emits all of its events before
+              // the first write, while the stream is not backed up yet,
+              // and none after it. They are checked again once a write
+              // backs the stream up.
+              dropIfNotReading();
+            });
           const subscribeProducer = () => {
             subscription = observableResult
               .pipe(
-                map((message): MessageEvent => {
-                  const event = isObject(message)
-                    ? (message as MessageEvent)
-                    : { data: message as object | string };
-                  // The SseStream only receives string data. Serializing here
-                  // turns a JSON.stringify error (BigInts, circular references)
-                  // into an error of this pipeline, handled by catchError below,
-                  // instead of a throw that leaves the stream stuck mid-write.
-                  // Capture the fields before the event waits for a write.
-                  // The producer may reuse it, and a spread would miss getters.
-                  const { type, id, retry, comment, data } = event;
-                  return {
-                    type,
-                    id,
-                    retry,
-                    comment,
-                    data:
-                      isNil(data) || isString(data)
-                        ? data
-                        : JSON.stringify(data),
-                  };
-                }),
-                tap(message => {
-                  pendingDataLength += getDataLength(message);
+                map(message => {
+                  if (!(message instanceof Promise)) {
+                    return prepare(message);
+                  }
+                  // Count the event while it waits, then its actual size.
+                  pendingDataLength += MIN_PENDING_EVENT_LENGTH;
+                  const pending = message.then(value => {
+                    pendingDataLength -= MIN_PENDING_EVENT_LENGTH;
+                    if (!settled) return prepare(value);
+                  });
+                  // A later lookup may reject before its turn in the queue.
+                  void pending.catch(() => undefined);
                   dropIfNotReading();
+                  return pending;
                 }),
-                concatMapWrites(
-                  message =>
-                    new Promise<void>((resolve, reject) => {
-                      stream.writeMessage(message, err => {
-                        pendingDataLength -= getDataLength(message);
-                        return err ? reject(err) : resolve();
-                      });
-                      // A synchronous producer emits all of its events before
-                      // the first write, while the stream is not backed up yet,
-                      // and none after it. They are checked again once a write
-                      // backs the stream up.
-                      dropIfNotReading();
-                    }),
+                concatMapWrites(message =>
+                  message instanceof Promise
+                    ? message.then(event => {
+                        if (event && !settled) return write(event);
+                      })
+                    : write(message),
                 ),
                 catchError(err => {
                   if (!stream.headersCommitted) {
