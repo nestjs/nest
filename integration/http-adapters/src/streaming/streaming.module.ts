@@ -470,6 +470,18 @@ export class GeneratorController {
     yield 'a generator';
   }
 
+  @Get('reused-buffer')
+  async *reusedBuffer() {
+    const bytes = Buffer.alloc(3);
+    bytes.write('abc');
+    yield bytes;
+    bytes.write('def');
+    yield new DataView(bytes.buffer, bytes.byteOffset + 1, 2);
+    bytes.write('ghi');
+    yield bytes.buffer;
+    bytes.fill(0);
+  }
+
   @Get('bytes')
   async *bytes() {
     yield encoder.encode('from ');
