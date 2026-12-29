@@ -591,7 +591,7 @@ export class ConsoleLogger implements LoggerService {
       stack: error.stack,
     };
     for (const [key, value] of Object.entries(error)) {
-      if (key in serialized || key === 'cause' || key === 'errors') {
+      if (key in serialized || key === 'cause') {
         continue;
       }
       const isPrimitive =

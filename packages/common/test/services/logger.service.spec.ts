@@ -1679,6 +1679,18 @@ describe('Logger', () => {
         expect(json.error.socket).toBeUndefined();
       });
 
+      it('should keep a primitive "errors" property on an error', () => {
+        const logger = new ConsoleLogger({ json: true });
+        const error = Object.assign(new Error('Import failed'), {
+          rows: 20,
+          errors: 3,
+        });
+
+        logger.error(error);
+
+        expect(parseStderr().error).toMatchObject({ rows: 20, errors: 3 });
+      });
+
       it('should serialize the "cause" chain recursively', () => {
         const logger = new ConsoleLogger({ json: true });
         const root = new Error('root');
