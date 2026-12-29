@@ -43,8 +43,7 @@ const tlsFixtures = new URL(
 let server: http.Server | https.Server | undefined;
 let handlerError: unknown;
 
-afterEach(async () => {
-  handlerError = undefined;
+async function closeServer() {
   if (!server) {
     return;
   }
@@ -52,6 +51,11 @@ afterEach(async () => {
   server = undefined;
   closing.closeAllConnections();
   await new Promise(resolve => closing.close(resolve));
+}
+
+afterEach(async () => {
+  handlerError = undefined;
+  await closeServer();
 });
 
 // A throwing handler resets the connection, and "request()" rethrows its
@@ -68,6 +72,7 @@ function guard(handler: Handler) {
 }
 
 async function start(created: http.Server | https.Server) {
+  await closeServer();
   server = created;
   await new Promise<void>(resolve => created.listen(0, '127.0.0.1', resolve));
   return (created.address() as AddressInfo).port;

@@ -1690,7 +1690,7 @@ describe('NodeAdapter', () => {
           res.setHeader('Trailer', 'Content-MD5');
           answer(res);
         });
-        return startServer();
+        return port;
       };
       const file = () => new StreamableFile(Buffer.from('data'));
       const chunkedFile = () =>
@@ -1845,7 +1845,6 @@ describe('NodeAdapter', () => {
           new StreamableFile(Buffer.from('data')).setErrorHandler(errorHandler),
         );
       });
-      const port = await startServer();
 
       await expect(request(port, { method: 'HEAD' })).rejects.toThrow();
       expect(errorHandler).toHaveBeenCalledWith(endError, expect.anything());

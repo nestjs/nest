@@ -88,7 +88,9 @@ export default defineConfig({
         'packages/common/services/*.ts',
       ],
     },
-    setupFiles: ['reflect-metadata'],
+    // See vitest.config.mts
+    isolate: false,
+    setupFiles: ['reflect-metadata', './vitest.setup.mts'],
     // Allow tests to fail — we only want the coverage data
     passWithNoTests: true,
   },
