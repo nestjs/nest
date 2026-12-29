@@ -311,6 +311,15 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
       ...packet,
       pattern,
     });
-    return this.socket!.sendMessage(serializedPacket);
+    const socket = this.socket!;
+    // Custom sockets may ignore the optional write callback.
+    if (this.socketClass !== JsonSocket) {
+      return socket.sendMessage(serializedPacket);
+    }
+    return new Promise<void>((resolve, reject) => {
+      socket.sendMessage(serializedPacket, err =>
+        err ? reject(err) : resolve(),
+      );
+    });
   }
 }
