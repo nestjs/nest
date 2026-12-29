@@ -2,18 +2,25 @@ import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.js';
 
-declare const module: any;
-
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  if (import.meta.webpackHot?.data?.closePromise) {
+    // wait for the previous application instance to fully shut down
+    await import.meta.webpackHot.data.closePromise;
+  }
+
+  const app = await NestFactory.create(AppModule, {
+    forceCloseConnections: !!import.meta.webpackHot,
+  });
   app.useGlobalPipes(new ValidationPipe());
 
   await app.listen(process.env.PORT ?? 3000);
   console.log(`Application is running on: ${await app.getUrl()}`);
 
-  if (module.hot) {
-    module.hot.accept();
-    module.hot.dispose(() => app.close());
+  if (import.meta.webpackHot) {
+    import.meta.webpackHot.accept();
+    import.meta.webpackHot.dispose(data => {
+      data.closePromise = app.close();
+    });
   }
 }
 await bootstrap();

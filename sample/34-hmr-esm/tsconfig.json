@@ -13,7 +13,8 @@
     "moduleResolution": "nodenext",
     "types": [
       "vitest/globals",
-      "node"
+      "node",
+      "webpack-env"
     ],
     "rootDir": "./src",
     "useDefineForClassFields": false,
