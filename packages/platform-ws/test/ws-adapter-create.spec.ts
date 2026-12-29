@@ -4,6 +4,18 @@ import { type AddressInfo, connect } from 'net';
 import { WebSocket, WebSocketServer } from 'ws';
 import { WsAdapter } from '../adapters/ws-adapter.js';
 
+const host = '127.0.0.1';
+
+// Without a host, port 0 can give a port that another process holds on
+// 127.0.0.1 (macOS), and a client would reach that process
+const getFreePort = async () => {
+  const probe = createServer();
+  await new Promise<void>(resolve => probe.listen(0, host, resolve));
+  const { port } = probe.address() as AddressInfo;
+  await new Promise(resolve => probe.close(resolve));
+  return port;
+};
+
 describe('WsAdapter create options', () => {
   let adapter: WsAdapter;
   let server: WebSocketServer | undefined;
@@ -21,10 +33,10 @@ describe('WsAdapter create options', () => {
       const path = mode === 'explicit' ? '/live' : '/';
       server =
         mode === 'omitted'
-          ? adapter.create(0)
+          ? adapter.create(await getFreePort())
           : mode === 'undefined'
-            ? adapter.create(0, undefined)
-            : adapter.create(0, { path });
+            ? adapter.create(await getFreePort(), undefined)
+            : adapter.create(0, { path, host });
       server!.on('connection', client => client.send('ready'));
       await once(server!, 'listening');
       const port = (server!.address() as { port: number }).port;
@@ -73,28 +85,28 @@ describe('WsAdapter maxPayload', () => {
 
   it('should close a client that sends a message larger than 1 MB by default', async () => {
     adapter = new WsAdapter();
-    server = adapter.create(0);
+    server = adapter.create(0, { host });
 
     expect(await sendOfSize(limit + 1)).toBe(1009);
   });
 
   it('should take a message of 1 MB by default', async () => {
     adapter = new WsAdapter();
-    server = adapter.create(0);
+    server = adapter.create(0, { host });
 
     expect(await sendOfSize(limit)).toBe('open');
   });
 
   it('should take the limit from the adapter options', async () => {
     adapter = new WsAdapter(undefined, { maxPayload: 1024 });
-    server = adapter.create(0);
+    server = adapter.create(0, { host });
 
     expect(await sendOfSize(1025)).toBe(1009);
   });
 
   it('should use the default limit for a "maxPayload" that is not a number', async () => {
     adapter = new WsAdapter(undefined, { maxPayload: NaN });
-    server = adapter.create(0);
+    server = adapter.create(0, { host });
 
     expect(await sendOfSize(limit + 1)).toBe(1009);
   });
@@ -128,11 +140,11 @@ describe('WsAdapter maxPayload', () => {
 
   it('should let the "maxPayload" of a gateway take precedence', async () => {
     adapter = new WsAdapter(undefined, { maxPayload: 1024 });
-    const options = { maxPayload: 2 * limit };
+    const options = { host, maxPayload: 2 * limit };
     server = adapter.create(0, options);
 
     expect(await sendOfSize(limit + 1)).toBe('open');
-    expect(options).toEqual({ maxPayload: 2 * limit });
+    expect(options).toEqual({ host, maxPayload: 2 * limit });
   });
 
   it('should apply the limit to a gateway on the HTTP server', () => {
@@ -197,13 +209,6 @@ describe('WsAdapter allowRequest', () => {
 });
 
 describe('WsAdapter on a port of its own', () => {
-  const getFreePort = async () => {
-    const probe = createServer();
-    await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
-    const { port } = probe.address() as AddressInfo;
-    await new Promise(resolve => probe.close(resolve));
-    return port;
-  };
   // A client that connects and never sends a request
   const connectSilently = async (port: number) => {
     const socket = connect(port, '127.0.0.1');

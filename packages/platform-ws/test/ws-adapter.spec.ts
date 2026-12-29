@@ -530,7 +530,7 @@ describe('WsAdapter', () => {
 
       it('should pace a real client that reads its replies slowly', async () => {
         const adapter = new WsAdapter();
-        const server = adapter.create(0);
+        const server = adapter.create(0, { host: '127.0.0.1' });
         const reply = 'x'.repeat(64 * 1024);
         server.on('connection', (client: any) =>
           bindHandler(adapter, client, () => reply),
@@ -1097,13 +1097,6 @@ describe('WsAdapter', () => {
   });
 
   describe('upgrade hooks', () => {
-    const getFreePort = async () => {
-      const probe = createServer();
-      await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
-      const { port } = probe.address() as AddressInfo;
-      await new Promise(resolve => probe.close(resolve));
-      return port;
-    };
     // How the handshake of a client ended: 'open', or the status it got, or
     // 'closed' when the server cut the connection
     const connect = (url: string, protocols?: string[]) =>
@@ -1142,7 +1135,7 @@ describe('WsAdapter', () => {
     // upgrades itself, or the HTTP server of the application
     const layouts = {
       'on a port of its own': async (options: Record<string, any>) => {
-        const server = adapter.create(await getFreePort(), options);
+        const server = adapter.create(0, { ...options, host: '127.0.0.1' });
         cleanUp.push(() => adapter.close(server));
         await once(server, 'listening');
         return { server, url: `ws://127.0.0.1:${server.address().port}` };
@@ -1280,7 +1273,7 @@ describe('WsAdapter', () => {
     afterEach(() => adapter.dispose());
 
     it('should answer a request that is not an upgrade with 426', async () => {
-      adapter.create(port, { path: '/chat' });
+      adapter.create(port, { path: '/chat', host: '127.0.0.1' });
       const httpServer = adapter['httpServersRegistry'].get(port);
       if (!httpServer.listening) {
         await once(httpServer, 'listening');
