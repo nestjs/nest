@@ -44,7 +44,7 @@ export class SerializedGraph {
     Reflector,
     SerializedGraph,
     HttpAdapterHost.name,
-    'Reflector',
+    Reflector.name,
     REQUEST,
     INQUIRER,
   ];
