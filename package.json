@@ -129,7 +129,7 @@
     "lerna-changelog": "2.2.0",
     "light-my-request": "6.8.4",
     "lint-staged": "17.7.1",
-    "mongoose": "9.13.4",
+    "mongoose": "9.13.6",
     "mqtt": "5.18.0",
     "multer": "2.5.0",
     "mysql2": "3.26.6",
