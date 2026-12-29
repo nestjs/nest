@@ -59,4 +59,22 @@ describe('loadAdapter', () => {
       expect.stringContaining('$ npm install @nestjs/platform-express'),
     );
   });
+
+  it('should print the error before it exits when logs are buffered', async () => {
+    errorSpy.mockRestore();
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const loaderFn = vi.fn().mockRejectedValue(new Error('boom'));
+    Logger.attachBuffer();
+
+    try {
+      await loadAdapter('@nestjs/platform-socket.io', 'WebSockets', loaderFn);
+    } finally {
+      Logger.detachBuffer();
+    }
+
+    expect(stderrSpy).toHaveBeenCalledWith(
+      expect.stringContaining('No driver (WebSockets) has been selected'),
+    );
+    expect(stderrSpy).toHaveBeenCalledBefore(exitSpy as any);
+  });
 });

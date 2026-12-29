@@ -17,6 +17,7 @@ export async function loadAdapter(
     return loaderFn ? await loaderFn() : await import(defaultPlatform);
   } catch (e) {
     logger.error(MISSING_REQUIRED_DEPENDENCY(defaultPlatform, transport));
+    Logger.flush();
     process.exit(1);
   }
 }
