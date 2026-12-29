@@ -1252,10 +1252,16 @@ describe('NodeResponse', () => {
       it('should answer with a 500 when the stream fails before sending anything', async () => {
         const response = await respond((req, res) => {
           res.setHeader('Content-Length', '5');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Disposition', 'attachment');
+          res.setHeader('Cache-Control', 'no-store');
           res.send(createReadStream(join(dir, 'missing.txt')));
         });
 
         expect(response.statusCode).toBe(500);
+        expect(response.headers['content-encoding']).toBeUndefined();
+        expect(response.headers['content-disposition']).toBeUndefined();
+        expect(response.headers['cache-control']).toBe('no-store');
         expect(response.headers['content-type']).toBe(
           'text/plain; charset=utf-8',
         );
@@ -1272,10 +1278,16 @@ describe('NodeResponse', () => {
 
         const response = await respond((req, res) => {
           res.setHeader('Content-Length', '5');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Disposition', 'attachment');
+          res.setHeader('Cache-Control', 'no-store');
           res.send(source);
         });
 
         expect(response.statusCode).toBe(500);
+        expect(response.headers['content-encoding']).toBeUndefined();
+        expect(response.headers['content-disposition']).toBeUndefined();
+        expect(response.headers['cache-control']).toBe('no-store');
         expect(response.body.toString()).toBe('Internal Server Error');
       });
 
