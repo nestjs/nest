@@ -316,7 +316,6 @@ export class NestFactoryStatic {
     const proxy = this.createExceptionProxy(abortOnError);
     return new Proxy(target, {
       get: proxy,
-      set: proxy,
     });
   }
 

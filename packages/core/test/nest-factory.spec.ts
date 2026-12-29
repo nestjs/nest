@@ -159,6 +159,28 @@ describe('NestFactory', () => {
     });
   });
 
+  describe('property assignment on created instances', () => {
+    it('should forward property writes on an HTTP application', async () => {
+      const app = await NestFactory.create(TestModule, new FastifyAdapter(), {
+        logger: false,
+      });
+
+      (app as any).customProperty = 'value';
+      expect((app as any).customProperty).toBe('value');
+      await app.close();
+    });
+
+    it('should forward property writes on a microservice', async () => {
+      const app = await NestFactory.createMicroservice(TestModule, {
+        logger: false,
+      });
+
+      (app as any).customProperty = 'value';
+      expect((app as any).customProperty).toBe('value');
+      await app.close();
+    });
+  });
+
   describe('when passed module metadata', () => {
     it('should create an application from the metadata', async () => {
       const app = await NestFactory.create(
