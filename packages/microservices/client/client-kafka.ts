@@ -48,6 +48,7 @@ import {
   KafkaRequestSerializer,
 } from '../serializers/kafka-request.serializer.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
+import { subscribeToKafkaTopics } from '../utils/subscribe-to-kafka-topics.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
 import { loadPackage, isNil, isUndefined } from '@nestjs/common/internal';
@@ -337,10 +338,17 @@ export class ClientKafka
     const consumerSubscribeOptions = this.options.subscribe || {};
 
     if (this.responsePatterns.length > 0) {
-      await consumer.subscribe({
-        ...consumerSubscribeOptions,
-        topics: this.responsePatterns,
-      });
+      await subscribeToKafkaTopics(
+        consumer,
+        {
+          ...consumerSubscribeOptions,
+          topics: this.responsePatterns,
+        },
+        {
+          allowAutoTopicCreation: this.options.consumer?.allowAutoTopicCreation,
+          isClosed: () => this._consumer !== consumer,
+        },
+      );
       // `close()` may have disconnected the consumer while it was subscribing,
       // and a newer attempt may have replaced it.
       if (this._consumer !== consumer) {
