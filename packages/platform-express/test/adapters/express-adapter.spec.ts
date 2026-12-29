@@ -649,6 +649,27 @@ describe('ExpressAdapter', () => {
         },
       );
 
+      it('should not report a source without "readableEnded" that closes after its end', async () => {
+        // e.g. a streamx stream, such as the archives of tar-stream. The file is
+        // too large for the socket to take before the source closes.
+        const content = Buffer.alloc(8 * 1024 * 1024, 'a');
+        const source = new Readable({ read() {} });
+        source.push(content);
+        source.push(null);
+        Object.defineProperty(source, 'readableEnded', { value: undefined });
+        const errorLogger = vi.fn();
+        const file = new StreamableFile(source).setErrorLogger(errorLogger);
+        expressAdapter.getInstance().get('/', (_req, res) => {
+          expressAdapter.reply(res, file);
+        });
+
+        const res = await request(expressAdapter.getInstance()).get('/');
+
+        expect(res.status).toBe(200);
+        expect(content.equals(res.body)).toBe(true);
+        expect(errorLogger).not.toHaveBeenCalled();
+      });
+
       it.each(['image/', 'pdf', 'image/png'])(
         'should answer a source that fails with a plain-text 400 (type "%s")',
         async type => {
