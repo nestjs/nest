@@ -14,6 +14,7 @@ import {
   PipeTransform,
 } from '../interfaces/features/pipe-transform.interface.js';
 import { Type } from '../interfaces/type.interface.js';
+import { Logger } from '../services/logger.service.js';
 import {
   ErrorHttpStatusCode,
   HttpErrorByCode,
@@ -75,6 +76,8 @@ export interface ValidationPipeOptions extends ValidatorOptions {
   maxErrorMessagesLength?: number;
 }
 
+const logger = new Logger('ValidationPipe');
+
 // Metadata types of class-validator ("ValidationTypes")
 const NESTED_VALIDATION = 'nestedValidation';
 const CONDITIONAL_VALIDATION = 'conditionalValidation';
@@ -125,6 +128,13 @@ export class ValidationPipe implements PipeTransform {
 
     // @see [https://github.com/nestjs/nest/issues/10683#issuecomment-1413690508](https://github.com/nestjs/nest/issues/10683#issuecomment-1413690508)
     this.validatorOptions = { forbidUnknownValues: false, ...validatorOptions };
+
+    // class-validator only reads "forbidNonWhitelisted" with "whitelist"
+    if (validatorOptions.forbidNonWhitelisted && !validatorOptions.whitelist) {
+      logger.warn(
+        'The "forbidNonWhitelisted" option has no effect without "whitelist: true", so properties without a validation decorator are accepted. Set "whitelist: true" as well to reject them.',
+      );
+    }
 
     this.isTransformEnabled = !!transform;
     this.transformOptions = transformOptions;
