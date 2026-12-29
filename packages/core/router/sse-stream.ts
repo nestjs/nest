@@ -105,7 +105,7 @@ export type HeaderStream = WritableHeaderStream & ReadHeaders;
  */
 export class SseStream extends Transform {
   private lastEventId: number | null = null;
-  private hasExplicitId = false;
+  private hasExplicitId: boolean;
   private _headersCommitted = false;
   private _destination: WritableHeaderStream | null = null;
   private _statusCode: StatusCodeSource | undefined;
@@ -133,6 +133,9 @@ export class SseStream extends Transform {
       req.socket.setNoDelay?.(true);
       req.socket.setTimeout?.(0);
     }
+    // On reconnect, an error before the first data event must leave the
+    // client's cursor intact, even if the feed has only sent a heartbeat.
+    this.hasExplicitId = !!req?.headers?.['last-event-id'];
   }
 
   get headersCommitted(): boolean {
