@@ -173,4 +173,47 @@ describe('serializeCookie', () => {
       'a=b; Path=/; Secure; Partitioned',
     );
   });
+
+  it('should require "secure" for "__Secure-" cookies, which browsers reject otherwise', () => {
+    expect(() => serializeCookie('__Secure-id', 'b')).toThrow(TypeError);
+    expect(() => serializeCookie('__secure-id', 'b')).toThrow(TypeError);
+    expect(serializeCookie('__Secure-id', 'b', { secure: true })).toBe(
+      '__Secure-id=b; Path=/; Secure',
+    );
+  });
+
+  it('should require "secure", path "/" and no domain for "__Host-" cookies', () => {
+    expect(() => serializeCookie('__Host-id', 'b')).toThrow(TypeError);
+    expect(() =>
+      serializeCookie('__Host-id', 'b', { secure: true, path: '/app' }),
+    ).toThrow(TypeError);
+    expect(() =>
+      serializeCookie('__Host-id', 'b', {
+        secure: true,
+        domain: 'example.com',
+      }),
+    ).toThrow(TypeError);
+    expect(serializeCookie('__Host-id', 'b', { secure: true })).toBe(
+      '__Host-id=b; Path=/; Secure',
+    );
+  });
+
+  it('should require "secure" and "httpOnly" for "__Http-"/"__Host-Http-" cookies', () => {
+    expect(() => serializeCookie('__Http-id', 'b')).toThrow(TypeError);
+    expect(() => serializeCookie('__Http-id', 'b', { secure: true })).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      serializeCookie('__Host-Http-id', 'b', { secure: true }),
+    ).toThrow(TypeError);
+    expect(
+      serializeCookie('__Http-id', 'b', { secure: true, httpOnly: true }),
+    ).toBe('__Http-id=b; Path=/; HttpOnly; Secure');
+    expect(
+      serializeCookie('__Host-Http-id', 'b', {
+        secure: true,
+        httpOnly: true,
+      }),
+    ).toBe('__Host-Http-id=b; Path=/; HttpOnly; Secure');
+  });
 });

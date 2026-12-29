@@ -32,8 +32,9 @@ const PRIORITY_VALUES = new Map([
  * contains RFC 6265 `cookie-octet`s. `path` defaults to `/`. Throws a
  * `TypeError` when the name, the value or an attribute would produce an
  * invalid header or smuggle extra attributes (`;`, CR, LF, ...), and when
- * `sameSite: 'none'` or `partitioned` is set without `secure`, since browsers
- * reject such cookies.
+ * `sameSite: 'none'` or `partitioned` is set without `secure`, or a
+ * `__Secure-`/`__Host-`/`__Http-`/`__Host-Http-` name is used without the
+ * attributes its prefix requires, since browsers reject such cookies.
  *
  * Signing is not handled here: pass an already signed value.
  */
@@ -57,6 +58,38 @@ export function serializeCookie(
     // Lone UTF-16 surrogates cannot be percent-encoded.
     throw new TypeError(
       `Invalid value for cookie "${name}": not a well-formed string`,
+    );
+  }
+  // Browsers reject a "__Secure-" cookie without "Secure", a "__Host-"
+  // cookie without "Secure", with a path other than "/" or with a domain
+  // (RFC 6265bis, section 4.1.3), and a "__Http-"/"__Host-Http-" cookie
+  // without "Secure" and "HttpOnly". Prefixes are matched
+  // case-insensitively, as user agents match them.
+  const lowerName = name.toLowerCase();
+  if (lowerName.startsWith('__host-')) {
+    if (
+      !options.secure ||
+      (options.path ?? '/') !== '/' ||
+      options.domain !== undefined ||
+      (lowerName.startsWith('__host-http-') && !options.httpOnly)
+    ) {
+      throw new TypeError(
+        `Invalid options for cookie "${name}": "__Host-" cookies require "secure: true", path "/" and no domain` +
+          (lowerName.startsWith('__host-http-')
+            ? ', and "__Host-Http-" cookies also require "httpOnly: true"'
+            : ''),
+      );
+    }
+  } else if (lowerName.startsWith('__secure-') && !options.secure) {
+    throw new TypeError(
+      `Invalid options for cookie "${name}": "__Secure-" cookies require "secure: true"`,
+    );
+  } else if (
+    lowerName.startsWith('__http-') &&
+    (!options.secure || !options.httpOnly)
+  ) {
+    throw new TypeError(
+      `Invalid options for cookie "${name}": "__Http-" cookies require "secure: true" and "httpOnly: true"`,
     );
   }
   let header = `${name}=${encodedValue}`;
