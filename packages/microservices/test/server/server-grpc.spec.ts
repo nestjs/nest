@@ -1012,6 +1012,18 @@ describe('ServerGrpc', () => {
       details: 'Too many responses are waiting for the client to read them',
     };
 
+    // How long more responses than allowed may wait, in milliseconds
+    const timeout = 30_000;
+    let clock: sinon.SinonFakeTimers;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
     const tick = () => new Promise(resolve => setImmediate(resolve));
 
     // Like a grpc-js call: a response is written once the client reads it.
@@ -1034,13 +1046,16 @@ describe('ServerGrpc', () => {
         { request: {}, metadata: {}, cancelled: false },
       );
       call.on('error', err => errors.push(err));
+      const readOnce = async () => {
+        pendingWrites.splice(0).forEach(write => write());
+        await tick();
+      };
       const readResponses = async () => {
         while (pendingWrites.length > 0) {
-          pendingWrites.splice(0).forEach(write => write());
-          await tick();
+          await readOnce();
         }
       };
-      return { call, written, errors, readResponses };
+      return { call, written, errors, readOnce, readResponses };
     }
 
     function createServer(maxPendingResponses?: number) {
@@ -1091,6 +1106,7 @@ describe('ServerGrpc', () => {
         grpcServer,
         3,
       );
+      clock.tick(timeout);
 
       expect(errors).to.deep.equal([]);
       expect(feed.observed).to.be.true;
@@ -1103,12 +1119,20 @@ describe('ServerGrpc', () => {
       expect(errors).to.deep.equal([]);
     });
 
-    it('should fail the call once more responses wait than allowed', async () => {
+    it('should fail the call once more responses than allowed have waited for too long', async () => {
       const { grpcServer, warn } = createServer(3);
       const { feed, errors, written, readResponses, result } = await watch(
         grpcServer,
         4,
       );
+      clock.tick(timeout - 1);
+
+      expect(errors).to.deep.equal([]);
+      expect(feed.observed).to.be.true;
+      expect(warn.called).to.be.false;
+
+      clock.tick(1);
+      await tick();
 
       expect(errors).to.deep.equal([tooManyPendingResponsesError]);
       expect(feed.observed).to.be.false;
@@ -1120,12 +1144,102 @@ describe('ServerGrpc', () => {
       expect(written).to.deep.equal([0, 1]);
     });
 
+    it('should fail the call at once when far more responses wait than allowed', async () => {
+      const { grpcServer, warn } = createServer(3);
+      const { feed, errors } = await watch(grpcServer, 300);
+
+      expect(errors).to.deep.equal([]);
+      expect(feed.observed).to.be.true;
+
+      feed.next(300);
+      await tick();
+
+      expect(errors).to.deep.equal([tooManyPendingResponsesError]);
+      expect(feed.observed).to.be.false;
+      expect(warn.calledOnce).to.be.true;
+    });
+
+    it('should fail the call of a client that reads but does not catch up', async () => {
+      const { grpcServer } = createServer(3);
+      const { feed, errors, written, readOnce, result } = await watch(
+        grpcServer,
+        4,
+      );
+      for (let elapsed = 0; elapsed < timeout; elapsed += 1000) {
+        for (let n = 0; n < 4; n++) {
+          feed.next(n);
+        }
+        await readOnce();
+        clock.tick(1000);
+      }
+      await tick();
+
+      expect(written.length).to.be.greaterThan(2);
+      expect(errors).to.deep.equal([tooManyPendingResponsesError]);
+      expect(feed.observed).to.be.false;
+      await result;
+    });
+
+    it('should keep the call while its client catches up in time', async () => {
+      const { grpcServer, warn } = createServer(3);
+      const { feed, errors, written, readResponses, result } = await watch(
+        grpcServer,
+        20,
+      );
+      for (let n = 0; n < 3; n++) {
+        clock.tick(timeout - 1);
+        await readResponses();
+        for (let i = 0; i < 20; i++) {
+          feed.next(i);
+          await tick();
+        }
+      }
+
+      expect(errors).to.deep.equal([]);
+      expect(feed.observed).to.be.true;
+
+      feed.complete();
+      await readResponses();
+      await result;
+      expect(written).to.have.length(82);
+      expect(warn.called).to.be.false;
+      expect(clock.countTimers()).to.equal(0);
+    });
+
+    (
+      [
+        ['completes', (feed: Subject<number>) => feed.complete(), []],
+        [
+          'fails',
+          (feed: Subject<number>) =>
+            feed.error({ code: GRPC_STATUS_INVALID_ARGUMENT }),
+          [{ code: GRPC_STATUS_INVALID_ARGUMENT }],
+        ],
+      ] as const
+    ).forEach(([description, settle, expectedErrors]) => {
+      it(`should send what waits when the handler ${description}`, async () => {
+        const { grpcServer } = createServer(3);
+        const { feed, errors, written, readResponses, result } = await watch(
+          grpcServer,
+          20,
+        );
+        settle(feed);
+        clock.tick(timeout);
+        await readResponses();
+        await result;
+
+        expect(written).to.have.length(22);
+        expect(errors).to.deep.equal(expectedErrors);
+      });
+    });
+
     it('should not fail the call when the limit is disabled', async () => {
       const { grpcServer } = createServer(0);
       const { feed, errors, written, readResponses, result } = await watch(
         grpcServer,
         20,
       );
+      clock.tick(timeout);
 
       expect(errors).to.deep.equal([]);
       expect(feed.observed).to.be.true;
@@ -1157,6 +1271,8 @@ describe('ServerGrpc', () => {
         const result = grpcServer
           .createStreamServiceMethod(() => toResponses(rows))(call, sinon.spy())
           .then(() => (isSettled = true));
+        await tick();
+        clock.tick(timeout);
         while (!isSettled) {
           await tick();
           await readResponses();
@@ -1183,6 +1299,7 @@ describe('ServerGrpc', () => {
         for (let n = 0; n < 10; n++) {
           feed.next(batch * 10 + n);
         }
+        clock.tick(timeout);
         await readResponses();
       }
       feed.complete();
@@ -1198,6 +1315,8 @@ describe('ServerGrpc', () => {
       for (let n = 0; n < 3; n++) {
         feed.next(n + 3);
       }
+      clock.tick(timeout);
+      await tick();
 
       expect(errors).to.deep.equal([tooManyPendingResponsesError]);
       expect(feed.observed).to.be.false;
@@ -1231,6 +1350,8 @@ describe('ServerGrpc', () => {
         feed.next(n + 2);
         await tick();
       }
+      clock.tick(timeout);
+      await tick();
 
       expect(errors).to.deep.equal([tooManyPendingResponsesError]);
       expect(feed.observed).to.be.false;
