@@ -5,6 +5,13 @@ import { FileValidator } from './file-validator.interface.js';
 import { IFile } from './interfaces/index.js';
 
 const logger = new Logger('FileTypeValidator');
+
+/**
+ * The MIME types of XML documents: `text/xml` and the ones with the "+xml"
+ * suffix (e.g. `image/svg+xml`).
+ */
+const XML_MIME_TYPE_REGEX = /^text\/xml$|\+xml$/i;
+
 type FileTypeValidatorContext = FileValidatorContext<
   Omit<FileTypeValidatorOptions, 'errorMessage'>
 >;
@@ -56,6 +63,8 @@ export type FileTypeValidatorOptions = {
 
   /**
    * If `true`, and magic number check fails, fallback to mimetype comparison.
+   * This includes a file detected only as XML whose mimetype is an XML one
+   * (e.g. `image/svg+xml`).
    * @default false
    */
   fallbackToMimetype?: boolean;
@@ -193,11 +202,22 @@ export class FileTypeValidator extends FileValidator<
       this.detectedMimeTypes.set(file, fileType?.mime ?? null);
 
       if (fileType) {
+        const declaredMimeType = file.mimetype;
         if (this.validationOptions.overrideMimeType) {
           file.mimetype = fileType.mime;
         }
         // Match detected mime type against allowed type
-        return this.matchesFileType(fileType.mime);
+        if (this.matchesFileType(fileType.mime)) {
+          return true;
+        }
+        // An XML declaration says that a file is XML, but not which kind, so an
+        // SVG image that starts with one is detected as "application/xml".
+        return (
+          !!this.validationOptions.fallbackToMimetype &&
+          fileType.mime === 'application/xml' &&
+          XML_MIME_TYPE_REGEX.test(declaredMimeType) &&
+          this.matchesFileType(declaredMimeType)
+        );
       }
 
       /**
