@@ -572,6 +572,9 @@ export class NestApplication
     const httpAdapterHost = this.container.getHttpAdapterHostRef();
     return new Promise((resolve, reject) => {
       const errorHandler = (e: any) => {
+        // Node keeps the listening callback after a failed bind. It would
+        // run on the next successful listen on this server.
+        this.httpServer.removeListener('listening', onListening);
         this.logger.error(e?.toString?.());
         reject(e);
       };
@@ -582,28 +585,25 @@ export class NestApplication
         ? args.slice(0, args.length - 1)
         : args;
 
-      this.httpAdapter.listen(
-        port,
-        ...listenFnArgs,
-        (...originalCallbackArgs: unknown[]) => {
-          this.flushLogsIfAutoFlushEnabled();
-          if (originalCallbackArgs[0] instanceof Error) {
-            return reject(originalCallbackArgs[0]);
-          }
+      const onListening = (...originalCallbackArgs: unknown[]) => {
+        this.flushLogsIfAutoFlushEnabled();
+        if (originalCallbackArgs[0] instanceof Error) {
+          return reject(originalCallbackArgs[0]);
+        }
 
-          const address = this.httpServer.address();
-          if (address) {
-            this.httpServer.removeListener('error', errorHandler);
-            this.isListening = true;
+        const address = this.httpServer.address();
+        if (address) {
+          this.httpServer.removeListener('error', errorHandler);
+          this.isListening = true;
 
-            httpAdapterHost.listening = true;
-            resolve(this.httpServer);
-          }
-          if (isCallbackInOriginalArgs) {
-            args[args.length - 1](...originalCallbackArgs);
-          }
-        },
-      );
+          httpAdapterHost.listening = true;
+          resolve(this.httpServer);
+        }
+        if (isCallbackInOriginalArgs) {
+          args[args.length - 1](...originalCallbackArgs);
+        }
+      };
+      this.httpAdapter.listen(port, ...listenFnArgs, onListening);
     });
   }
 
