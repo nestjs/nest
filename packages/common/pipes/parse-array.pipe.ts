@@ -85,10 +85,8 @@ export class ParseArrayPipe implements PipeTransform {
   protected readonly validationPipe: ValidationPipe;
   protected exceptionFactory: (error: string) => any;
   /**
-   * The exceptions created by a custom exception factory. Such an exception
-   * can be an `Error` that is not an `HttpException` (e.g. an `RpcException`
-   * or a `WsException`), and it is told apart this way from an error thrown
-   * by the code that validates an item.
+   * Only exceptions created by the pipe's factories are validation errors.
+   * A constraint or transformation can itself throw an HttpException.
    */
   private readonly createdExceptions = new WeakSet<object>();
 
@@ -97,21 +95,22 @@ export class ParseArrayPipe implements PipeTransform {
   ) {
     const { exceptionFactory, errorHttpStatusCode = HttpStatus.BAD_REQUEST } =
       options;
-    const trackedExceptionFactory =
-      exceptionFactory &&
-      ((error: any) => this.trackCreatedException(exceptionFactory(error)));
+    const createException =
+      exceptionFactory ||
+      ((error: string) => new HttpErrorByCode[errorHttpStatusCode](error));
+    this.exceptionFactory = error =>
+      this.trackCreatedException(createException(error));
 
+    let createItemException = exceptionFactory;
     this.validationPipe = new ValidationPipe({
       transform: true,
       validateCustomDecorators: true,
       ...options,
-      ...(trackedExceptionFactory && {
-        exceptionFactory: trackedExceptionFactory,
-      }),
+      exceptionFactory: errors => {
+        createItemException ??= this.validationPipe.createExceptionFactory();
+        return this.trackCreatedException(createItemException(errors));
+      },
     });
-    this.exceptionFactory =
-      trackedExceptionFactory ||
-      (error => new HttpErrorByCode[errorHttpStatusCode](error));
   }
 
   /**
@@ -199,7 +198,7 @@ export class ParseArrayPipe implements PipeTransform {
           try {
             targetArray[i] = await toClassInstance(targetArray[i]);
           } catch (err) {
-            if (!err?.getResponse && !this.createdExceptions.has(err)) {
+            if (!this.createdExceptions.has(err)) {
               // Not a validation error, but a failure of the code that
               // validates (e.g. an async constraint or a `@Transform()`
               // function), whether an `Error` or any other value. It is left

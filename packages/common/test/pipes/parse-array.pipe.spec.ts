@@ -12,7 +12,10 @@ import {
   ValidatorConstraint,
   ValidatorConstraintInterface,
 } from 'class-validator';
-import { BadRequestException } from '../../exceptions/index.js';
+import {
+  BadRequestException,
+  ServiceUnavailableException,
+} from '../../exceptions/index.js';
 import { ArgumentMetadata } from '../../interfaces/features/pipe-transform.interface.js';
 import { ParseArrayPipe } from '../../pipes/parse-array.pipe.js';
 
@@ -601,6 +604,37 @@ describe('ParseArrayPipe', () => {
 
           expect(error).toBeInstanceOf(BadRequestException);
           expect(exceptionFactory).toHaveBeenLastCalledWith([]);
+        });
+
+        it('should stop on an HTTP exception from an async constraint', async () => {
+          const error = new ServiceUnavailableException('lookup failed');
+          const checked: string[] = [];
+          @ValidatorConstraint({ async: true })
+          class IsAvailable implements ValidatorConstraintInterface {
+            async validate(value: string) {
+              checked.push(value);
+              if (value === 'offline') {
+                throw error;
+              }
+              return false;
+            }
+          }
+          class Item {
+            @Validate(IsAvailable)
+            name: string;
+          }
+          const pipe = new ParseArrayPipe({
+            items: Item,
+            stopAtFirstError: false,
+          });
+
+          await expect(
+            pipe.transform(
+              [{ name: 'invalid' }, { name: 'offline' }, { name: 'later' }],
+              {} as ArgumentMetadata,
+            ),
+          ).rejects.toBe(error);
+          expect(checked).toEqual(['invalid', 'offline']);
         });
 
         it('should rethrow the rejection of an async constraint', async () => {
