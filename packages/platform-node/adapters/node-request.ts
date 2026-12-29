@@ -785,8 +785,9 @@ function sendStream(res: ServerResponse, stream: Readable) {
   };
   stream.on('error', onError);
   stream.once('close', () => {
-    // destroy() without an error leaves pipe() waiting for an end event.
-    if (!stream.readableEnded && !stream.errored) {
+    // destroy() without an error leaves pipe() waiting for an end event. Some
+    // streams emit "close" themselves while their last data is yet to be read.
+    if (stream.destroyed && !stream.readableEnded && !stream.errored) {
       onError();
     }
   });

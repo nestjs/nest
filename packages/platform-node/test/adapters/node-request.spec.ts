@@ -1310,6 +1310,19 @@ describe('NodeResponse', () => {
         });
       }
 
+      it('should send a stream that emits "close" before its data is read', async () => {
+        const response = await respond((req, res) => {
+          const source = new Readable({ read() {} });
+          res.send(source);
+          source.push('hello');
+          source.push(null);
+          source.emit('close');
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(response.body.toString()).toBe('hello');
+      });
+
       it('should abort a partial response when the stream closes without ending', async () => {
         const sending = respond(
           (req, res) => {
