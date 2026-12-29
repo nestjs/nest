@@ -614,6 +614,21 @@ describe('ClientTCP', () => {
 
       expect(transport.sendMessage).toHaveBeenCalledWith(msg);
     });
+
+    it('should still publish when "createSocket()" returns a socket that ignores callbacks', async () => {
+      const transport = new FakeTcpSocket();
+      class CustomClient extends ClientTCP {
+        public createSocket() {
+          return transport as unknown as TcpSocket;
+        }
+      }
+      const custom = new CustomClient({});
+      custom['socket'] = custom.createSocket();
+
+      await custom['dispatchEvent'](msg);
+
+      expect(transport.sendMessage).toHaveBeenCalledWith(msg);
+    });
   });
 
   describe('tls', () => {
