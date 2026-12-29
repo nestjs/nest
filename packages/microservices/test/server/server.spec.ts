@@ -275,6 +275,59 @@ describe('Server', () => {
         });
       });
     });
+    describe('when a response stream emits promises', () => {
+      const flush = () => new Promise(resolve => setImmediate(resolve));
+
+      it('should publish resolved replies in emission order', async () => {
+        let release!: (value: string) => void;
+        const first = new Promise<string>(resolve => (release = resolve));
+        const respond = vi.fn();
+
+        server.send(of(first, 'second', Promise.resolve('third')), respond);
+        await flush();
+        expect(respond).not.toHaveBeenCalled();
+
+        release('first');
+        await flush();
+        expect(respond.mock.calls).toEqual([
+          [{ response: 'first' }],
+          [{ response: 'second' }],
+          [{ response: 'third', isDisposed: true }],
+        ]);
+      });
+
+      it('should stop at a rejected reply and hide the error from the client', async () => {
+        const error = new Error('lookup failed');
+        const log = vi
+          .spyOn(untypedServer.logger, 'error')
+          .mockImplementation(() => {});
+        const replies = new Subject<unknown>();
+        const respond = vi.fn();
+        const subscription = server.send(replies, respond);
+
+        let release!: (value: string) => void;
+        replies.next(new Promise<string>(resolve => (release = resolve)));
+        replies.next(Promise.reject(error));
+        replies.next('third');
+        await flush();
+        expect(respond).not.toHaveBeenCalled();
+
+        release('first');
+        await flush();
+
+        expect(subscription.closed).toBe(true);
+        expect(log).toHaveBeenCalledWith(error);
+        expect(respond.mock.calls).toEqual([
+          [{ response: 'first' }],
+          [
+            {
+              err: { status: 'error', message: 'Internal server error' },
+              isDisposed: true,
+            },
+          ],
+        ]);
+      });
+    });
     describe('when respond rejects', () => {
       const flush = () => new Promise(resolve => setImmediate(resolve));
 
