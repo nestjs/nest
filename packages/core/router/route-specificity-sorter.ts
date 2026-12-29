@@ -5,7 +5,7 @@ import {
 } from './route-conflict-detector.js';
 
 type SegmentKindOrMissing =
-  PathSegment['kind'] | 'optionalLiteral' | 'end' | 'missing';
+  'literal' | 'mixed' | 'param' | 'wildcard' | 'end' | 'missing';
 
 /**
  * Static utility class that orders resolved routes by specificity so the
@@ -19,9 +19,9 @@ export class RouteSpecificitySorter {
    * a named wildcard. A position that is absent on one side means the
    * path is shorter at that point. A shorter path with a wildcard is the
    * least specific of all (`missing`), as the wildcard can absorb the
-   * extra segments. Otherwise the end of a path ranks after a required
-   * literal but before an optional one: /products{/page/:page} also
-   * matches /products.
+   * extra segments. Without one, it ranks after a literal but before the
+   * other kinds (`end`): those can sit in an optional group
+   * (`/users{/:id}`, `/{*path}`) and then also match the shorter path.
    */
   private static readonly SEGMENT_KIND_RANK: Record<
     SegmentKindOrMissing,
@@ -29,11 +29,10 @@ export class RouteSpecificitySorter {
   > = {
     literal: 0,
     end: 1,
-    optionalLiteral: 2,
-    mixed: 3,
-    param: 4,
-    wildcard: 5,
-    missing: 6,
+    mixed: 2,
+    param: 3,
+    wildcard: 4,
+    missing: 5,
   };
 
   /**
@@ -42,13 +41,21 @@ export class RouteSpecificitySorter {
    * declaration order.
    */
   public static sort(routes: ResolvedRoute[]): ResolvedRoute[] {
-    const decoratedRoutes = routes.map((route, declarationIndex) => ({
-      route,
-      declarationIndex,
-      segments: RouteConflictDetector.tokenizePath(route.path),
-    }));
+    const decoratedRoutes = routes.map((route, declarationIndex) => {
+      const segments = RouteConflictDetector.tokenizePath(route.path);
+      const exact = segments.every(
+        segment => segment.kind === 'literal' && !segment.optional,
+      );
+      return { route, declarationIndex, segments, exact };
+    });
 
     decoratedRoutes.sort((leftEntry, rightEntry) => {
+      // Put exact paths before patterns that can also match them. Between
+      // patterns, an optional literal still beats a parameter, as in
+      // /cats{/new/form} and /cats/new/:id.
+      if (leftEntry.exact !== rightEntry.exact) {
+        return leftEntry.exact ? -1 : 1;
+      }
       const specificityDelta = RouteSpecificitySorter.comparePathSpecificity(
         leftEntry.segments,
         rightEntry.segments,
@@ -77,14 +84,11 @@ export class RouteSpecificitySorter {
     Array.from({ length: longestPathLength }).forEach((_, segmentIndex) => {
       if (specificityDelta !== 0) return;
 
-      const leftRank = RouteSpecificitySorter.rankSegment(
-        leftSegments[segmentIndex],
-        leftEndKind,
-      );
-      const rightRank = RouteSpecificitySorter.rankSegment(
-        rightSegments[segmentIndex],
-        rightEndKind,
-      );
+      const leftKind = leftSegments[segmentIndex]?.kind ?? leftEndKind;
+      const rightKind = rightSegments[segmentIndex]?.kind ?? rightEndKind;
+
+      const leftRank = RouteSpecificitySorter.rankSegmentByKind(leftKind);
+      const rightRank = RouteSpecificitySorter.rankSegmentByKind(rightKind);
 
       if (leftRank !== rightRank) {
         specificityDelta = leftRank - rightRank;
@@ -104,14 +108,7 @@ export class RouteSpecificitySorter {
       : 'end';
   }
 
-  private static rankSegment(
-    segment: PathSegment | undefined,
-    endKind: SegmentKindOrMissing,
-  ): number {
-    const kind =
-      segment?.kind === 'literal' && segment.optional
-        ? 'optionalLiteral'
-        : (segment?.kind ?? endKind);
+  private static rankSegmentByKind(kind: SegmentKindOrMissing): number {
     return RouteSpecificitySorter.SEGMENT_KIND_RANK[kind];
   }
 }

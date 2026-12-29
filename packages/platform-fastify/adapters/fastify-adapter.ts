@@ -1371,6 +1371,7 @@ export class FastifyAdapter<
       new Logger('FastifyAdapter').error(
         "setViewEngine() doesn't support a string argument.",
       );
+      Logger.flush();
       process.exit(1);
     }
     return this.register(

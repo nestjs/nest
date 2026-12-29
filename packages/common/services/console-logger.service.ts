@@ -2,6 +2,7 @@ import { inspect, InspectOptions } from 'util';
 import { Injectable, Optional } from '../decorators/core/index.js';
 import { clc, yellow, isColorAllowed } from '../utils/cli-colors.util.js';
 import {
+  isClass,
   isFunction,
   isObject,
   isPlainObject,
@@ -688,13 +689,11 @@ export class ConsoleLogger implements LoggerService {
    * any other function is called (lazy message) and its result re-resolved.
    */
   protected resolveMessage(message: unknown): unknown {
+    if (isClass(message)) {
+      // If the message is a class, we will display the class name.
+      return message.name;
+    }
     if (isFunction(message)) {
-      const messageAsStr = Function.prototype.toString.call(message);
-      const isClass = messageAsStr.startsWith('class ');
-      if (isClass) {
-        // If the message is a class, we will display the class name.
-        return message.name;
-      }
       // If the message is a non-class function, call it and re-resolve its value.
       return this.resolveMessage(message());
     }

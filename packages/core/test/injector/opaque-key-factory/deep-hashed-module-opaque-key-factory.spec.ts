@@ -125,6 +125,21 @@ describe('DeepHashedModuleOpaqueKeyFactory', () => {
           '{"providers":["Provider"],"exports":["Provider"]}',
         );
       });
+      // Built from strings, as the test transform would reformat the source.
+      it('should tell minified classes apart by their name', () => {
+        const [Cat, Dog] = new Function(
+          'const Cat=class{},Dog=class{};return [Cat,Dog]',
+        )();
+        expect(
+          factory.getStringifiedOpaqueToken({ providers: [Cat, Dog] }),
+        ).toEqual('{"providers":["Cat","Dog"]}');
+      });
+      it('should tell classes without a name apart by their source', () => {
+        const providers = new Function('return [class{a(){}},class{b(){}}]')();
+        expect(factory.getStringifiedOpaqueToken({ providers })).toEqual(
+          '{"providers":["class{a(){}}","class{b(){}}"]}',
+        );
+      });
       it('should return hash with value provider with non-class function', () => {
         const provider = {
           provide: 'ProvideValue',

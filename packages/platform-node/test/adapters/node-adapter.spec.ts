@@ -1289,14 +1289,17 @@ describe('NodeAdapter', () => {
         expect(logger).toHaveBeenCalledWith(handlerError);
       });
 
-      it('should abort the response when the source fails after sending data', async () => {
+      it.each([
+        ['fails', new Error('EIO: i/o error, read')],
+        ['closes early', undefined],
+      ] as const)('aborts if the source %s mid-file', async (_, error) => {
         let reads = 0;
         const source = new Readable({
           read() {
             if (reads++ === 0) {
               this.push('first chunk');
             } else {
-              this.destroy(new Error('EIO: i/o error, read'));
+              this.destroy(error);
             }
           },
         });
@@ -1687,7 +1690,7 @@ describe('NodeAdapter', () => {
           res.setHeader('Trailer', 'Content-MD5');
           answer(res);
         });
-        return startServer();
+        return port;
       };
       const file = () => new StreamableFile(Buffer.from('data'));
       const chunkedFile = () =>
@@ -1842,7 +1845,6 @@ describe('NodeAdapter', () => {
           new StreamableFile(Buffer.from('data')).setErrorHandler(errorHandler),
         );
       });
-      const port = await startServer();
 
       await expect(request(port, { method: 'HEAD' })).rejects.toThrow();
       expect(errorHandler).toHaveBeenCalledWith(endError, expect.anything());

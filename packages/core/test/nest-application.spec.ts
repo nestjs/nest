@@ -235,8 +235,7 @@ describe('NestApplication', () => {
     });
   });
   describe('init', () => {
-    const createInstance = () => {
-      const noopHttpAdapter = new NoopHttpAdapter({});
+    const createInstance = (noopHttpAdapter = new NoopHttpAdapter({})) => {
       const applicationConfig = new ApplicationConfig();
       const container = new NestContainer(applicationConfig);
       container.setHttpAdapter(noopHttpAdapter);
@@ -336,6 +335,55 @@ describe('NestApplication', () => {
       );
 
       await expect(instance.init()).resolves.toBe(instance);
+    });
+
+    it('should cancel a pending listen when an init hook closes the app', async () => {
+      const server = createServer();
+      const adapter = new NoopHttpAdapter(server);
+      adapter.setHttpServer(server);
+      const instance = createInstance(adapter);
+      const listen = vi.spyOn(adapter, 'listen');
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(() =>
+        instance.close(),
+      );
+
+      try {
+        await expect(instance.listen(0, '127.0.0.1')).rejects.toThrow(
+          'Application closed during initialization',
+        );
+        expect(listen).not.toHaveBeenCalled();
+
+        await instance.listen(0, '127.0.0.1');
+        expect(server.listening).toBe(true);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('should finish shutdown hooks before rejecting a pending listen', async () => {
+      const instance = createInstance();
+      const events: string[] = [];
+      let finishInit!: () => void;
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(
+        () => new Promise<void>(resolve => (finishInit = resolve)),
+      );
+      vi.spyOn(instance as any, 'callShutdownHook').mockImplementation(
+        async () => {
+          finishInit();
+          await new Promise(resolve => setImmediate(resolve));
+          events.push('shutdown');
+        },
+      );
+
+      const listening = instance.listen(0).catch(error => {
+        events.push('rejected');
+        expect(error.message).toBe('Application closed during initialization');
+      });
+      await vi.waitFor(() => expect(finishInit).toBeDefined());
+      await instance.close();
+      await listening;
+
+      expect(events).toEqual(['shutdown', 'rejected']);
     });
 
     it('should allow retrying init() after a failed initialization', async () => {
@@ -816,6 +864,72 @@ describe('NestApplication', () => {
 
       expect((instance as any).config.getIoAdapter()).toBe(adapter);
     });
+  });
+  describe('settings that init() applies to the routes', () => {
+    const createInstance = () => {
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const httpAdapter = new NoopHttpAdapter({});
+      container.setHttpAdapter(httpAdapter);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      const warnSpy = vi
+        .spyOn((instance as any).logger, 'warn')
+        .mockImplementation(() => {});
+      return { instance, warnSpy };
+    };
+
+    const settings: [string, (instance: NestApplication) => unknown][] = [
+      ['setGlobalPrefix', instance => instance.setGlobalPrefix('api')],
+      ['enableVersioning', instance => instance.enableVersioning()],
+      [
+        'useGlobalFilters',
+        instance => instance.useGlobalFilters({ catch: vi.fn() }),
+      ],
+      [
+        'useGlobalPipes',
+        instance => instance.useGlobalPipes({ transform: vi.fn() }),
+      ],
+      [
+        'useGlobalGuards',
+        instance => instance.useGlobalGuards({ canActivate: vi.fn() }),
+      ],
+      [
+        'useGlobalInterceptors',
+        instance => instance.useGlobalInterceptors({ intercept: vi.fn() }),
+      ],
+    ];
+
+    it.each(settings)(
+      'should not warn when %s() is called before init()',
+      async (_, call) => {
+        const { instance, warnSpy } = createInstance();
+
+        call(instance);
+        await instance.init();
+
+        expect(warnSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(settings)(
+      'should warn when %s() is called after init()',
+      async (name, call) => {
+        const { instance, warnSpy } = createInstance();
+        await instance.init();
+
+        call(instance);
+
+        expect(warnSpy).toHaveBeenCalledExactlyOnceWith(
+          `app.${name}() was called after the application was initialized, so it may not take effect on the routes that are already registered. Call it before app.init() / app.listen().`,
+        );
+      },
+    );
   });
   describe('enableCsrfProtection', () => {
     const createApp = (adapter: any) => {

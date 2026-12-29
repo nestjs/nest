@@ -715,6 +715,23 @@ describe('RouterExplorer', () => {
       expect(handler).toHaveBeenCalledOnce();
     });
 
+    it.each([
+      /^(?<tenant>[a-z]+)\.example\.com$/gi,
+      /(?<tenant>[a-z]+)\.example\.com$/iy,
+    ])('should capture the tenant on every request with %s', host => {
+      const filter = (routerBuilder as any).applyHostFilter(host, handler);
+      const next = vi.fn();
+      for (const tenant of ['acme', 'beta']) {
+        const req: Record<string, any> = { hostname: tenant + '.example.com' };
+        filter(req, 'res', next);
+        expect(req.hosts).toEqual({ tenant });
+        expect(host.lastIndex).toBe(0);
+      }
+      expect(handler).toHaveBeenCalledTimes(2);
+      filter({ hostname: 'www.acme.example.com' }, 'res', next);
+      expect(next).toHaveBeenCalledOnce();
+    });
+
     describe('when the host has an optional group', () => {
       it.each([
         ['www.acme.example.com', { tenant: 'acme' }],

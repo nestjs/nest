@@ -280,16 +280,6 @@ export class RouterExecutionContext {
       fnCanActivate && (await fnCanActivate([req, res, next]));
 
       this.responseController.setStatus(res, httpStatusCode);
-      hasCustomHeaders &&
-        this.responseController.setHeaders(res, responseHeaders);
-
-      if (isSseHandler) {
-        // Attach a per-request AbortController before the handler runs so async
-        // @Sse() handlers can observe client disconnects via @SseSignal() during
-        // their setup. The controller is aborted in RouterResponseController.sse()
-        // when the underlying connection closes.
-        this.attachSseAbortSignal(req);
-      }
 
       // Interceptors always hand back an Observable, so whether the route
       // handler itself returned one can only be observed where it runs.
@@ -302,6 +292,17 @@ export class RouterExecutionContext {
       // or replace one with something else.
       const handlerStreams: HandlerStreams = [];
       try {
+        hasCustomHeaders &&
+          this.responseController.setHeaders(res, responseHeaders);
+
+        if (isSseHandler) {
+          // Attach a per-request AbortController before the handler runs so async
+          // @Sse() handlers can observe client disconnects via @SseSignal() during
+          // their setup. The controller is aborted in RouterResponseController.sse()
+          // when the underlying connection closes.
+          this.attachSseAbortSignal(req);
+        }
+
         const resultOrDeferred = this.interceptorsConsumer.intercept(
           interceptors,
           [req, res, next],

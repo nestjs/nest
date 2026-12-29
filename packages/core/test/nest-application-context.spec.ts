@@ -443,6 +443,7 @@ describe('NestApplicationContext', () => {
       expect(onModuleInitStub).toHaveBeenCalled();
       expect(onApplicationShutdownStub).toHaveBeenCalled();
 
+      process.removeListener(signal, ignoreProcessSignal);
       killStub.mockRestore();
       vi.useRealTimers();
     });

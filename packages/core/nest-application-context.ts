@@ -54,7 +54,7 @@ export class NestApplicationContext<
     (signal: string) => Promise<void>
   >();
   private readonly moduleCompiler: ModuleCompiler;
-  private shutdownPromise?: Promise<void>;
+  protected shutdownPromise?: Promise<void>;
   private receivedSignal = false;
   private _instanceLinksHost: InstanceLinksHost;
   private _moduleRefsForHooksByDistance?: Array<Module>;

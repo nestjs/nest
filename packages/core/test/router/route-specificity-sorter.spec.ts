@@ -138,6 +138,7 @@ describe('RouteSpecificitySorter', () => {
       ['/api', '/api{/*path}'],
       ['/users', '/users{/:userId}'],
       ['/products', '/products{/page/:page}'],
+      ['/products', '/products{.json}'],
       ['/files', '/files/{*path}'],
       ['/report', '/report{.:format}'],
     ])(
@@ -154,6 +155,28 @@ describe('RouteSpecificitySorter', () => {
         ]);
 
         expect(pathsOf(sorted)).toEqual([exactPath, optionalGroupPath]);
+      },
+    );
+
+    it.each([
+      ['/{v1/}cats/list', '/cats/:id'],
+      ['/shop{/en}/cart/items', '/shop/cart/:id'],
+      ['/cats{/new/form}', '/cats/new/:id'],
+    ])(
+      'should keep %s ahead of %s in either declaration order',
+      (path, param) => {
+        const literal = makeResolvedRoute({ path });
+        const parameter = makeResolvedRoute({ path: param });
+
+        for (const routes of [
+          [literal, parameter],
+          [parameter, literal],
+        ]) {
+          expect(RouteSpecificitySorter.sort(routes)).toEqual([
+            literal,
+            parameter,
+          ]);
+        }
       },
     );
 

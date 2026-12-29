@@ -170,6 +170,10 @@ export class TestingModule extends NestApplicationContext {
       return;
     }
     const { logger, forceConsole } = options;
+    if (forceConsole && Array.isArray(logger)) {
+      // As with NestFactory: the log levels are set on this logger below
+      Logger.overrideLogger(new ConsoleLogger({ forceConsole: true }));
+    }
     // As with NestFactory: "logger: true" keeps the current (testing) logger
     if ((logger as boolean) !== true && !isNil(logger)) {
       Logger.overrideLogger(logger);

@@ -234,6 +234,6 @@ describe('JsonSocket connection', () => {
 
         clientSocket.connect(port1, ip);
       });
-      server.listen();
+      server.listen(0, ip);
     }));
 });

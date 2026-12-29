@@ -6,7 +6,7 @@ import type { NodeAdapterOptions } from '../../interfaces/node-adapter-options.i
 
 let server: http.Server | undefined;
 
-afterEach(async () => {
+async function closeServer() {
   if (!server) {
     return;
   }
@@ -14,7 +14,9 @@ afterEach(async () => {
   server = undefined;
   closing.closeAllConnections();
   await new Promise(resolve => closing.close(resolve));
-});
+}
+
+afterEach(closeServer);
 
 /**
  * Sends one request (from 127.0.0.1) to a server whose requests are of the
@@ -26,6 +28,7 @@ async function inspect<T>(
   requestOptions: http.RequestOptions = {},
 ): Promise<T> {
   let result: { value: T } | undefined;
+  await closeServer();
   server = http.createServer(
     {
       IncomingMessage: createRequestClass(options),

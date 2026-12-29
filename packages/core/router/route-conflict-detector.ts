@@ -528,7 +528,7 @@ export class RouteConflictDetector {
       return {
         kind: 'literal',
         value: tokens.map(token => token.value).join(''),
-        optional: parts.every(part => part.optional) || undefined,
+        optional: parts.some(part => part.optional) || undefined,
       };
     }
     // An optional suffix does not narrow a param down: `:id{.:format}`

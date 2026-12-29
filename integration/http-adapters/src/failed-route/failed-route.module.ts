@@ -27,6 +27,16 @@ class FailedRouteController {
     throw new NotFoundException('No such report');
   }
 
+  @Get('missing-report')
+  @Header('Content-Disposition', () => {
+    throw new NotFoundException('No such report');
+  })
+  @Header('Content-Encoding', 'gzip')
+  @Header('Cache-Control', 'no-store')
+  missingReport() {
+    return 'unreachable';
+  }
+
   @Get('partial')
   @Header('Content-Language', 'de')
   @Header('Content-Range', 'bytes 0-2/3')

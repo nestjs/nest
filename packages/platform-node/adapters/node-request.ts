@@ -21,6 +21,7 @@ import { types } from 'util';
 import { getRoutingPath } from '../router/utils.js';
 import { getHostname } from './utils/hostname.util.js';
 import { onResponseClose } from './utils/on-response-close.util.js';
+import { removeContentHeaders } from './utils/remove-content-headers.util.js';
 import { setTextContentType } from './utils/set-text-content-type.util.js';
 import { toWritableChunks } from './utils/to-writable-chunks.util.js';
 
@@ -765,7 +766,7 @@ function sendStream(res: ServerResponse, stream: Readable) {
   // A stream that failed or was destroyed before (e.g. while an interceptor
   // awaited) emits nothing more, so piping it would never end the response
   if (stream.errored || (stream.destroyed && !stream.readableEnded)) {
-    res.removeHeader('Content-Length');
+    removeContentHeaders(res);
     respondWithError(res, stream.errored);
     return;
   }
@@ -777,8 +778,8 @@ function sendStream(res: ServerResponse, stream: Readable) {
       return;
     }
     if (!res.headersSent) {
-      // Set for the stream, not for the error
-      res.removeHeader('Content-Length');
+      // The plain-text error cannot be decoded with the stream's encoding.
+      removeContentHeaders(res);
     }
     respondWithError(res, err);
   });
