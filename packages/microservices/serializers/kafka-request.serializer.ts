@@ -1,3 +1,4 @@
+import { types } from 'util';
 import { MaxKafkaHeadersExceededException } from '../errors/max-kafka-headers-exceeded.exception.js';
 import { Serializer } from '../interfaces/serializer.interface.js';
 import {
@@ -85,6 +86,9 @@ export class KafkaRequestSerializer implements Serializer<
   }
 
   public encode(value: any): Buffer | string | null {
+    if (types.isUint8Array(value) && !Buffer.isBuffer(value)) {
+      return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    }
     const isObjectOrArray =
       !isNil(value) && !isString(value) && !Buffer.isBuffer(value);
 

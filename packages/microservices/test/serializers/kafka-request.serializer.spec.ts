@@ -44,6 +44,15 @@ describe('KafkaRequestSerializer', () => {
       });
     });
 
+    it('uint8array', async () => {
+      const bytes = new Uint8Array([0, 10, 3, 255, 0]).subarray(1, 4);
+
+      const { value } = await instance.serialize(bytes);
+
+      expect(Buffer.isBuffer(value)).toBe(true);
+      expect(value).toEqual(Buffer.from([10, 3, 255]));
+    });
+
     it('array', async () => {
       expect(await instance.serialize([1, 2, 3, 4, 5])).toEqual({
         headers: {},
@@ -240,6 +249,19 @@ describe('KafkaRequestSerializer', () => {
         headers: {},
         key: '1',
         value: 'string',
+      });
+    });
+
+    it('kafka message with a uint8array key and value', async () => {
+      expect(
+        await instance.serialize({
+          key: new Uint8Array([1, 2]),
+          value: new Uint8Array([10, 3, 255]),
+        }),
+      ).toEqual({
+        headers: {},
+        key: Buffer.from([1, 2]),
+        value: Buffer.from([10, 3, 255]),
       });
     });
 
