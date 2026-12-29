@@ -444,6 +444,12 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
           this.consumeChannel(channel).catch(err => this.logger.error(err));
           return;
         }
+        if (!noAck) {
+          // The caller of "send()" cannot reach the message to acknowledge it,
+          // and once "prefetchCount" replies are unacknowledged the broker
+          // stops delivering the next ones.
+          channel.ack(msg);
+        }
         // Whoever publishes to the reply queue chooses the correlation id, so
         // only the ids of pending requests become event names: an "error"
         // event nobody listens to throws inside amqplib's dispatch, which
