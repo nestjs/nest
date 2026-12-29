@@ -11,6 +11,7 @@
   "rules": {
     "no-unused-vars": "off",
     "no-unused-expressions": "off",
+    "no-unused-private-class-members": "off",
     "typescript/no-explicit-any": "off",
     "typescript/no-non-null-asserted-optional-chain": "warn",
     "typescript/no-require-imports": "off"
