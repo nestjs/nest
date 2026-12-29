@@ -310,4 +310,33 @@ describe('NestFactory', () => {
       await second.close();
     });
   });
+
+  describe('snapshot', () => {
+    it.each([
+      [
+        'a circular value',
+        () => {
+          const value: Record<string, unknown> = {};
+          value.self = value;
+          return value;
+        },
+      ],
+      ['a bigint', () => 1n],
+    ])(
+      'should create a context with a dynamic module that provides %s',
+      async (_, createValue) => {
+        const value = createValue();
+        const app = await NestFactory.createApplicationContext(
+          {
+            module: TestModule,
+            providers: [{ provide: 'VALUE', useValue: value }],
+          },
+          { snapshot: true, logger: false, abortOnError: false },
+        );
+
+        expect(app.get('VALUE')).toBe(value);
+        await app.close();
+      },
+    );
+  });
 });
