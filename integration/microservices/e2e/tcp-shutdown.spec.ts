@@ -339,16 +339,22 @@ describe('TCP transport shutdown with "gracefulShutdown"', () => {
     await server.close();
     await busy.closed;
 
-    expect(events).toEqual([
+    expect(busy.replies).toEqual([
+      { id: '1', response: 'reply 1', isDisposed: true },
+    ]);
+    expect(events.slice(0, 5)).toEqual([
       'handler 0 started',
       'handler 0 finished',
       'handler 1 started',
       'idle connection closed',
       'handler 1 finished',
-      'shutdown hook',
-      'busy connection closed',
     ]);
-    expect(busy.replies).toHaveLength(1);
+    // Both follow the handler, but the client may observe the socket closing
+    // before or after the server runs its shutdown hook.
+    expect(events.slice(5).sort()).toEqual([
+      'busy connection closed',
+      'shutdown hook',
+    ]);
   });
 
   it('should close each connection once its own handlers are done, rather than once every handler is', async () => {

@@ -258,6 +258,10 @@ export class DependenciesScanner {
     this.container.removeModules(modules);
   }
 
+  public applyReplacements(modules: Map<string, Module>) {
+    this.container.applyReplacements(modules);
+  }
+
   public async scanModulesForDependencies(
     modules: Map<string, Module> = this.container.getModules(),
     overrides: ModuleOverride[] = [],

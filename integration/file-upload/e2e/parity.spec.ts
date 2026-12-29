@@ -788,6 +788,38 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
       });
     });
 
+    it('should validate the type of a stored file by its content', async () => {
+      const upload = (content: Buffer) =>
+        expectParity(http =>
+          http.post('/validated-on-disk').attach('avatar', content, {
+            filename: 'dot.png',
+            contentType: 'image/png',
+          }),
+        );
+
+      const accepted = await upload(PNG);
+      expect(accepted.status).toBe(201);
+      expect(accepted.body.file).toMatchObject({
+        size: PNG.length,
+        onDisk: true,
+      });
+      for (const adapterName of adapterNames) {
+        const [name] = readdirSync(dirs[adapterName]);
+        rmSync(join(dirs[adapterName], name));
+      }
+
+      const rejected = await upload(text('not a png'));
+      expect(rejected.status).toBe(400);
+      expect(rejected.body.message).toBe(
+        'Validation failed (file type could not be detected from its content; expected type is image/png)',
+      );
+      await vi.waitFor(() => {
+        expect(readdirSync(dirs.express)).toEqual([]);
+        expect(readdirSync(dirs.fastify)).toEqual([]);
+        expect(readdirSync(dirs.node)).toEqual([]);
+      });
+    });
+
     it('should report a storage engine error', async () => {
       // Large enough that the file is still arriving when the engine fails.
       const res = await expectParity(http =>

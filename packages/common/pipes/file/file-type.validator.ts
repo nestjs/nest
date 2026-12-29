@@ -5,6 +5,13 @@ import { FileValidator } from './file-validator.interface.js';
 import { IFile } from './interfaces/index.js';
 
 const logger = new Logger('FileTypeValidator');
+
+/**
+ * The MIME types of XML documents: `text/xml` and the ones with the "+xml"
+ * suffix (e.g. `image/svg+xml`).
+ */
+const XML_MIME_TYPE_REGEX = /^text\/xml$|\+xml$/i;
+
 type FileTypeValidatorContext = FileValidatorContext<
   Omit<FileTypeValidatorOptions, 'errorMessage'>
 >;
@@ -56,6 +63,8 @@ export type FileTypeValidatorOptions = {
 
   /**
    * If `true`, and magic number check fails, fallback to mimetype comparison.
+   * This includes a file detected only as XML whose mimetype is an XML one
+   * (e.g. `image/svg+xml`).
    * @default false
    */
   fallbackToMimetype?: boolean;
@@ -100,15 +109,16 @@ export class FileTypeValidator extends FileValidator<
     }
 
     /**
-     * If neither buffered nor streamed file content is available, and
-     * fallbackToMimetype is not enabled, we cannot perform magic number validation,
-     * so we return a specific error message indicating
-     * that validation could not be performed due to missing content.
+     * If the file content is not available (neither buffered, nor streamed, nor
+     * read from the disk), and fallbackToMimetype is not enabled, we cannot
+     * perform magic number validation, so we return a specific error message
+     * indicating that validation could not be performed due to missing content.
      */
     if (
       file?.mimetype &&
       !file.buffer &&
       !file.stream &&
+      !this.detectedMimeTypes.has(file) &&
       !this.validationOptions?.fallbackToMimetype &&
       !this.validationOptions?.skipMagicNumbersValidation
     ) {
@@ -163,7 +173,13 @@ export class FileTypeValidator extends FileValidator<
 
     if (!isFileValid) return false;
 
-    if (!file.buffer && !file.stream) {
+    // With "fallbackToMimetype", a saved file is checked by its mimetype only:
+    // the type detected for e.g. a valid .doc is "application/x-cfb".
+    if (
+      !file.buffer &&
+      !file.stream &&
+      (!file.path || this.validationOptions.fallbackToMimetype)
+    ) {
       if (this.validationOptions.fallbackToMimetype) {
         return this.matchesFileType(file.mimetype);
       }
@@ -171,17 +187,21 @@ export class FileTypeValidator extends FileValidator<
     }
 
     try {
-      const { fileTypeFromBuffer, fileTypeStream } = await import('file-type');
+      const { fileTypeFromBuffer, fileTypeFromFile, fileTypeStream } =
+        await import('file-type');
       let fileType: Awaited<ReturnType<typeof fileTypeFromBuffer>>;
       if (file.buffer) {
         fileType = await fileTypeFromBuffer(file.buffer);
+      } else if (!file.stream) {
+        // A disk storage leaves nothing but the path of the saved file.
+        fileType = await fileTypeFromFile(file.path!);
       } else {
         // Node.js 20 and 22 convert a stream that has failed already into an
         // empty one, which would hide the failure from the route handler.
-        if (file.stream!.errored) {
-          throw file.stream!.errored;
+        if (file.stream.errored) {
+          throw file.stream.errored;
         }
-        const stream = await fileTypeStream(Readable.toWeb(file.stream!));
+        const stream = await fileTypeStream(Readable.toWeb(file.stream));
         file.stream = Readable.fromWeb(
           stream as unknown as Parameters<typeof Readable.fromWeb>[0],
         );
@@ -193,11 +213,22 @@ export class FileTypeValidator extends FileValidator<
       this.detectedMimeTypes.set(file, fileType?.mime ?? null);
 
       if (fileType) {
+        const declaredMimeType = file.mimetype;
         if (this.validationOptions.overrideMimeType) {
           file.mimetype = fileType.mime;
         }
         // Match detected mime type against allowed type
-        return this.matchesFileType(fileType.mime);
+        if (this.matchesFileType(fileType.mime)) {
+          return true;
+        }
+        // An XML declaration says that a file is XML, but not which kind, so an
+        // SVG image that starts with one is detected as "application/xml".
+        return (
+          !!this.validationOptions.fallbackToMimetype &&
+          fileType.mime === 'application/xml' &&
+          XML_MIME_TYPE_REGEX.test(declaredMimeType) &&
+          this.matchesFileType(declaredMimeType)
+        );
       }
 
       /**
@@ -215,7 +246,11 @@ export class FileTypeValidator extends FileValidator<
       if (!file.buffer && file.stream?.errored) {
         throw file.stream.errored;
       }
-      this.detectedMimeTypes.set(file, null);
+      // A path that cannot be read (e.g. the URL a remote storage has put there)
+      // leaves the content unavailable rather than of an unknown type.
+      if (file.buffer || file.stream) {
+        this.detectedMimeTypes.set(file, null);
+      }
       const errorMessage =
         error instanceof Error ? error.message : String(error);
 

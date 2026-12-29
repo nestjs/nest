@@ -586,7 +586,10 @@ describe('ExpressAdapter', () => {
         expressAdapter.reply(response, file);
 
         expect(errorHandler).toHaveBeenCalledWith(error, response);
-        expect(response.setHeader).not.toHaveBeenCalled();
+        expect(response.setHeader).toHaveBeenCalledExactlyOnceWith(
+          'Content-Type',
+          'text/plain; charset=utf-8',
+        );
       });
 
       it('should report a source destroyed before the reply without an error to the error handler', async () => {
@@ -605,7 +608,10 @@ describe('ExpressAdapter', () => {
           expect.objectContaining({ code: 'ERR_STREAM_PREMATURE_CLOSE' }),
           response,
         );
-        expect(response.setHeader).not.toHaveBeenCalled();
+        expect(response.setHeader).toHaveBeenCalledExactlyOnceWith(
+          'Content-Type',
+          'text/plain; charset=utf-8',
+        );
       });
 
       it.each(['get', 'head'] as const)(
@@ -617,6 +623,23 @@ describe('ExpressAdapter', () => {
             source.destroy();
             await new Promise(resolve => setImmediate(resolve));
             expressAdapter.reply(res, file);
+          });
+
+          await request(expressAdapter.getInstance())
+            [method]('/')
+            .timeout(2000)
+            .expect(400);
+        },
+      );
+
+      it.each(['get', 'head'] as const)(
+        'should answer a premature close while waiting for the first chunk (%s)',
+        async method => {
+          expressAdapter.getInstance().get('/', (_req, res) => {
+            const source = new PassThrough();
+            const file = new StreamableFile(source).setErrorLogger(() => {});
+            expressAdapter.reply(res, file);
+            source.destroy();
           });
 
           await request(expressAdapter.getInstance())
@@ -645,6 +668,78 @@ describe('ExpressAdapter', () => {
             .timeout(2000)
             .expect(400, 'Bad Request')
             .expect('Content-Type', 'text/plain; charset=utf-8');
+        },
+      );
+
+      it.each(['before', 'after'])(
+        'should answer a source that fails %s the reply without the headers of the file',
+        async moment => {
+          expressAdapter.getInstance().get('/', async (_req, res) => {
+            const source = new PassThrough();
+            const file = new StreamableFile(source).setErrorLogger(() => {});
+            res.set('Content-Disposition', 'attachment; filename="report.csv"');
+            res.set('Content-Encoding', 'gzip');
+            res.set('Content-Language', 'de');
+            res.set('Content-Range', 'bytes 0-9/100');
+            if (moment === 'before') {
+              source.destroy(new Error('ENOENT'));
+              await new Promise(resolve => setImmediate(resolve));
+            }
+            expressAdapter.reply(res, file);
+            source.destroy(new Error('ENOENT'));
+          });
+
+          const { headers } = await request(expressAdapter.getInstance())
+            .get('/')
+            .timeout(2000)
+            .expect(400, 'Bad Request')
+            .expect('Content-Type', 'text/plain; charset=utf-8');
+          expect(headers['content-disposition']).toBeUndefined();
+          expect(headers['content-encoding']).toBeUndefined();
+          expect(headers['content-language']).toBeUndefined();
+          expect(headers['content-range']).toBeUndefined();
+        },
+      );
+
+      describe.each(['before', 'after'])(
+        'when a source fails %s the reply and has its own error handler',
+        moment => {
+          const answerWith = (answer: (res: any) => void) => {
+            expressAdapter.getInstance().get('/', async (_req, res) => {
+              const source = new PassThrough();
+              const file = new StreamableFile(source, {
+                type: 'application/pdf',
+              }).setErrorHandler((_err, response) => answer(response));
+              if (moment === 'before') {
+                source.destroy(new Error('ENOENT'));
+                await new Promise(resolve => setImmediate(resolve));
+              }
+              expressAdapter.reply(res, file);
+              source.destroy(new Error('ENOENT'));
+            });
+            return request(expressAdapter.getInstance()).get('/').timeout(2000);
+          };
+
+          it.each([
+            ['res.json()', (res: any) => res.status(404).json({ a: 1 })],
+            ['res.send()', (res: any) => res.status(404).send({ a: 1 })],
+          ])('should send an object as JSON (%s)', (_, answer) =>
+            answerWith(answer)
+              .expect(404, '{"a":1}')
+              .expect('Content-Type', 'application/json; charset=utf-8'),
+          );
+
+          it('should send a string as plain text', () =>
+            answerWith(res => res.status(404).send('<b>ENOENT</b>'))
+              .expect(404, '<b>ENOENT</b>')
+              .expect('Content-Type', 'text/plain; charset=utf-8'));
+
+          it('should keep the type the error handler sets', () =>
+            answerWith(res =>
+              res.status(404).type('application/problem+json').json({ a: 1 }),
+            )
+              .expect(404, '{"a":1}')
+              .expect('Content-Type', /^application\/problem\+json/));
         },
       );
 

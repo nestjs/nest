@@ -1,5 +1,5 @@
-import { Inject, Injectable, Scope } from '@nestjs/common';
-import { INQUIRER, ModuleRef } from '@nestjs/core';
+import { forwardRef, Inject, Injectable, Scope } from '@nestjs/common';
+import { ContextIdFactory, INQUIRER, ModuleRef } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 
 describe('Transient scope', () => {
@@ -77,6 +77,74 @@ describe('Transient scope', () => {
 
       expect(service2.transient.token).toBe('some-value');
       expect(service2.transient.context).toBe(AnotherDynamicService.name);
+    });
+  });
+
+  describe('when two transient providers depend on each other', () => {
+    @Injectable({ scope: Scope.TRANSIENT })
+    class LogShipper {
+      constructor(
+        @Inject(forwardRef(() => AppLogger)) public readonly logger: unknown,
+      ) {}
+    }
+
+    @Injectable({ scope: Scope.TRANSIENT })
+    class AppLogger {
+      constructor(public readonly shipper: LogShipper) {}
+    }
+
+    @Injectable()
+    class UsersService {
+      constructor(public readonly logger: AppLogger) {}
+    }
+
+    @Injectable({ scope: Scope.REQUEST })
+    class RequestScopedUsersService {
+      constructor(public readonly logger: AppLogger) {}
+    }
+
+    it('should throw while a static consumer of them is created', async () => {
+      const builder = Test.createTestingModule({
+        providers: [UsersService, AppLogger, LogShipper],
+      });
+
+      await expect(builder.compile()).rejects.toThrow(
+        'A circular dependency has been detected inside "AppLogger"',
+      );
+    });
+
+    it('should throw when a request-scoped consumer of them is resolved', async () => {
+      const module = await Test.createTestingModule({
+        providers: [RequestScopedUsersService, AppLogger, LogShipper],
+      }).compile();
+
+      await expect(
+        module.resolve(RequestScopedUsersService, ContextIdFactory.create()),
+      ).rejects.toThrow(
+        'A circular dependency has been detected inside "AppLogger"',
+      );
+    });
+
+    it('should throw when the cycle goes through a third one', async () => {
+      const builder = Test.createTestingModule({
+        providers: [
+          { provide: 'consumer', useFactory: () => ({}), inject: ['first'] },
+          ...[
+            ['first', 'second'],
+            ['second', 'third'],
+            ['third', 'first'],
+          ].map(([provide, dependency]) => ({
+            provide,
+            useFactory: () => ({}),
+            inject: [dependency],
+            scope: Scope.TRANSIENT,
+          })),
+        ],
+      });
+
+      await expect(builder.compile()).rejects.toThrow(
+        'A circular dependency has been detected inside "first"',
+      );
     });
   });
 });

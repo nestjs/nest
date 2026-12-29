@@ -41,6 +41,15 @@ describe.each(adapters('express', 'fastify', 'node'))(
       expect(res.body.message).toBe('No such report');
     });
 
+    it('should drop content headers already set when a header callback throws', async () => {
+      const res = await get('/missing-report');
+
+      expect(res.status).toBe(404);
+      expect(res.headers).not.toHaveProperty('content-encoding');
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.body.message).toBe('No such report');
+    });
+
     it('should not send the language and range of the body with an error', async () => {
       const res = await get('/partial');
 

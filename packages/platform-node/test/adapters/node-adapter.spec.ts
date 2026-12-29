@@ -1181,6 +1181,56 @@ describe('NodeAdapter', () => {
         expect(res.text).toBe('Bad Request');
       });
 
+      it('should send an object of the error handler as JSON', async () => {
+        const source = new Readable({
+          read() {
+            this.destroy(new Error('ENOENT'));
+          },
+        });
+
+        const res = await replyWith(
+          new StreamableFile(source, {
+            type: 'application/pdf',
+          }).setErrorHandler((_err, response) => {
+            response.statusCode = 404;
+            response.send({ message: 'missing' } as any);
+          }),
+        );
+
+        expect(res.status).toBe(404);
+        expect(res.headers['content-type']).toBe(
+          'application/json; charset=utf-8',
+        );
+        expect(res.text).toBe('{"message":"missing"}');
+      });
+
+      it('should answer a stream error without the headers of the file', async () => {
+        const source = new Readable({
+          read() {
+            this.destroy(new Error('ENOENT'));
+          },
+        });
+
+        const res = await replyWith(
+          new StreamableFile(source, {
+            disposition: 'attachment; filename="report.csv"',
+          }).setErrorLogger(() => {}),
+          undefined,
+          response => {
+            response.setHeader('Content-Encoding', 'gzip');
+            response.setHeader('Content-Language', 'de');
+            response.setHeader('Content-Range', 'bytes 0-9/100');
+          },
+        );
+
+        expect(res.status).toBe(400);
+        expect(res.headers['content-disposition']).toBeUndefined();
+        expect(res.headers['content-encoding']).toBeUndefined();
+        expect(res.headers['content-language']).toBeUndefined();
+        expect(res.headers['content-range']).toBeUndefined();
+        expect(res.text).toBe('Bad Request');
+      });
+
       it.each(['image/', 'pdf', 'image/png'])(
         'should answer a source that fails with a plain-text 400 (type "%s")',
         async type => {
@@ -1239,14 +1289,17 @@ describe('NodeAdapter', () => {
         expect(logger).toHaveBeenCalledWith(handlerError);
       });
 
-      it('should abort the response when the source fails after sending data', async () => {
+      it.each([
+        ['fails', new Error('EIO: i/o error, read')],
+        ['closes early', undefined],
+      ] as const)('aborts if the source %s mid-file', async (_, error) => {
         let reads = 0;
         const source = new Readable({
           read() {
             if (reads++ === 0) {
               this.push('first chunk');
             } else {
-              this.destroy(new Error('EIO: i/o error, read'));
+              this.destroy(error);
             }
           },
         });
@@ -1637,7 +1690,7 @@ describe('NodeAdapter', () => {
           res.setHeader('Trailer', 'Content-MD5');
           answer(res);
         });
-        return startServer();
+        return port;
       };
       const file = () => new StreamableFile(Buffer.from('data'));
       const chunkedFile = () =>
@@ -1792,7 +1845,6 @@ describe('NodeAdapter', () => {
           new StreamableFile(Buffer.from('data')).setErrorHandler(errorHandler),
         );
       });
-      const port = await startServer();
 
       await expect(request(port, { method: 'HEAD' })).rejects.toThrow();
       expect(errorHandler).toHaveBeenCalledWith(endError, expect.anything());

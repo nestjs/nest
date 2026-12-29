@@ -275,6 +275,17 @@ describe.each(adapters('express', 'fastify', 'node'))(
         expect(res.text).toBe('');
       });
 
+      it('should keep the length of a HEAD response fetched by a GET route', async () => {
+        const res = await send('/response/proxied', { method: 'HEAD' });
+
+        expect(res.status).toBe(200);
+        expect(res.headers['content-encoding']).toBe('gzip');
+        expect(res.headers['content-length']).toBe(
+          String(gzipSync('hello from upstream').length),
+        );
+        expect(res.text).toBe('');
+      });
+
       it('should still omit the encoded headers for HEAD when the handler fetched a GET', async () => {
         const res = await send('/response/fetched', { method: 'HEAD' });
 

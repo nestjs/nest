@@ -2,6 +2,7 @@ import { inspect, InspectOptions } from 'util';
 import { Injectable, Optional } from '../decorators/core/index.js';
 import { clc, yellow, isColorAllowed } from '../utils/cli-colors.util.js';
 import {
+  isClass,
   isFunction,
   isObject,
   isPlainObject,
@@ -87,14 +88,14 @@ export interface ConsoleLoggerOptions {
    * When `json` is enabled, colors are disabled, and `compact` is set to true, only applies to Map, Set and Error values, which are inspected; everything else is serialized as JSON.
    * @default 100
    */
-  maxArrayLength?: number;
+  maxArrayLength?: number | null;
   /**
    * Specifies the maximum number of characters to include when formatting.
    * Set to null or Infinity to show all elements. Set to 0 or negative to show no characters.
    * When `json` is enabled, colors are disabled, and `compact` is set to true, only applies to Map, Set and Error values, which are inspected; everything else is serialized as JSON.
    * @default 10000.
    */
-  maxStringLength?: number;
+  maxStringLength?: number | null;
   /**
    * If enabled, will sort keys while formatting objects.
    * Can also be a custom sorting function.
@@ -688,13 +689,11 @@ export class ConsoleLogger implements LoggerService {
    * any other function is called (lazy message) and its result re-resolved.
    */
   protected resolveMessage(message: unknown): unknown {
+    if (isClass(message)) {
+      // If the message is a class, we will display the class name.
+      return message.name;
+    }
     if (isFunction(message)) {
-      const messageAsStr = Function.prototype.toString.call(message);
-      const isClass = messageAsStr.startsWith('class ');
-      if (isClass) {
-        // If the message is a class, we will display the class name.
-        return message.name;
-      }
       // If the message is a non-class function, call it and re-resolve its value.
       return this.resolveMessage(message());
     }

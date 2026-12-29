@@ -253,6 +253,34 @@ describe('TestingModule', () => {
       expect(stdoutWriteSpy).not.toHaveBeenCalled();
     });
 
+    it('should log through the console when "forceConsole" is used with log levels', async () => {
+      @ModuleDecorator({})
+      class TestAppModule {}
+
+      const module = await Test.createTestingModule({
+        imports: [TestAppModule],
+      }).compile();
+
+      module.createNestApplication(createMockAdapter() as any, {
+        logger: ['warn'],
+        forceConsole: true,
+      });
+
+      const consoleLogSpy = vi
+        .spyOn(console, 'log')
+        .mockImplementation(() => {});
+      const stdoutWriteSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation(() => true);
+      const logger = new Logger('TestContext');
+      logger.warn('message');
+      logger.log('hidden');
+
+      expect(consoleLogSpy).toHaveBeenCalledOnce();
+      expect(consoleLogSpy.mock.calls[0][0]).toContain('message');
+      expect(stdoutWriteSpy).not.toHaveBeenCalled();
+    });
+
     it('should prefer a custom logger over "forceConsole"', async () => {
       @ModuleDecorator({})
       class TestAppModule {}

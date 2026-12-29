@@ -62,6 +62,10 @@ export interface InstancePerContext<T> {
    * is the one of its latest load, which may belong to a concurrent request.
    */
   settlementSignal?: SettlementSignal;
+  /**
+   * The signals of the loads that wait on this instance.
+   */
+  dependents?: SettlementSignal[];
   isConstructorCalled?: boolean;
 }
 
@@ -403,6 +407,7 @@ export class InstanceWrapper<T = any> {
     const instancePerContext: InstancePerContext<T> = {
       ...staticInstance,
       instance: undefined!,
+      dependents: undefined,
       isResolved: false,
       isPending: false,
     };
@@ -421,6 +426,7 @@ export class InstanceWrapper<T = any> {
     const instancePerContext: InstancePerContext<T> = {
       ...staticInstance,
       instance: undefined!,
+      dependents: undefined,
       isResolved: false,
       isPending: false,
     };

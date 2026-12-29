@@ -437,7 +437,7 @@ export class NestMicroservice
   }
 
   protected resolveAsyncOptions(config: AsyncMicroserviceOptions) {
-    const args = config.inject?.map(token =>
+    const args = (config.inject ?? []).map(token =>
       this.get(token, { strict: false }),
     );
     return config.useFactory(...args);

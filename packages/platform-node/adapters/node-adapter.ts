@@ -74,6 +74,7 @@ import {
 } from './node-request.js';
 import { getMediaTypeVersion } from './utils/get-media-type-version.util.js';
 import { onResponseClose } from './utils/on-response-close.util.js';
+import { removeContentHeaders } from './utils/remove-content-headers.util.js';
 import { setTextContentType } from './utils/set-text-content-type.util.js';
 import { toWritableChunks } from './utils/to-writable-chunks.util.js';
 
@@ -282,12 +283,23 @@ export class NodeAdapter extends AbstractHttpAdapter<
       }
       this.applyStreamHeaders(response, body);
       const stream = body.getStream();
+      // A file closed before EOF can emit 'close' without 'error' or 'end',
+      // leaving the response waiting for a chunk that will never arrive.
+      const onSourceClose = () => {
+        const err = getEarlyStreamError(stream);
+        if (err) {
+          this.handleStreamError(body, err, response);
+        }
+      };
+      stream.once('close', onSourceClose);
       stream.once('error', err => {
+        stream.removeListener('close', onSourceClose);
         this.handleStreamError(body, err, response);
       });
       // pipe() leaves the source open when the client disconnects early, or
       // while the response waits behind others pipelined on the connection
       onResponseClose(response, () => {
+        stream.removeListener('close', onSourceClose);
         if (!stream.readableEnded) {
           stream.destroy();
         }
@@ -1125,7 +1137,11 @@ export class NodeAdapter extends AbstractHttpAdapter<
       send: (body: string) => {
         // Replaces the headers describing the file (its length, notably), and
         // goes through a res.send() a middleware wrapped, as with Express
-        response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        removeContentHeaders(response);
+        // Typed as a string, but res.send() sends an object as JSON
+        if (!isObject(body)) {
+          response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        }
         response.send(body);
       },
       end: () => response.end(),

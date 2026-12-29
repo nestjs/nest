@@ -387,6 +387,11 @@ export class ResponseController {
     return fetch(streaming.upstreamUrl, { method: 'HEAD' });
   }
 
+  @Get('proxied')
+  proxied(@Req() request: any) {
+    return fetch(streaming.upstreamUrl, { method: request.method });
+  }
+
   @Get('fetched-missing')
   fetchedMissing() {
     return fetch(`${streaming.upstreamUrl}/missing`);

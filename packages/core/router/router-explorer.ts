@@ -11,6 +11,7 @@ import {
   ROUTE_MAPPED_MESSAGE,
   VERSIONED_ROUTE_MAPPED_MESSAGE,
 } from '../helpers/messages.js';
+import { registerRequest } from '../helpers/register-request.js';
 import { RouterMethodFactory } from '../helpers/router-method-factory.js';
 import { withoutStackTrace } from '../helpers/without-stack-trace.js';
 import { STATIC_CONTEXT } from '../injector/constants.js';
@@ -34,7 +35,6 @@ import { ResolvedRoute } from './interfaces/resolved-route.interface.js';
 import { RoutePathMetadata } from './interfaces/route-path-metadata.interface.js';
 import { RouteResolutionOptions } from './interfaces/route-resolution-options.interface.js';
 import { PathsExplorer } from './paths-explorer.js';
-import { REQUEST_CONTEXT_ID } from './request/request-constants.js';
 import { RouteParamsFactory } from './route-params-factory.js';
 import { RoutePathFactory } from './route-path-factory.js';
 import { RouterExecutionContext } from './router-execution-context.js';
@@ -387,7 +387,9 @@ export class RouterExplorer {
           `Unsupported host "${String(host)}": a controller host must be a string or a regular expression.`,
         );
       }
-      return { regexp: host, keys: [] };
+      // Matching a stateful pattern must not change the controller's RegExp.
+      const regexp = host.global || host.sticky ? new RegExp(host) : host;
+      return { regexp, keys: [] };
     });
 
     const unsupportedFilteringMessage = Array.isArray(host)
@@ -406,7 +408,12 @@ export class RouterExplorer {
       const hostname = httpAdapterRef.getRequestHostname(req) || '';
 
       for (const exp of hostRegExps) {
-        const match = hostname.match(exp.regexp);
+        // Start each request at the beginning. Unlike String#match with
+        // the global flag, exec keeps the named groups for @HostParam().
+        if (exp.regexp.global || exp.regexp.sticky) {
+          exp.regexp.lastIndex = 0;
+        }
+        const match = exp.regexp.exec(hostname);
         if (match) {
           if (exp.keys.length > 0) {
             // A host with an optional group ("{www.}:tenant.example.com") is
@@ -546,19 +553,7 @@ export class RouterExplorer {
     isTreeDurable: boolean,
   ): ContextId {
     const contextId = ContextIdFactory.getByRequest(request);
-    if (!request[REQUEST_CONTEXT_ID as any]) {
-      Object.defineProperty(request, REQUEST_CONTEXT_ID, {
-        value: contextId,
-        enumerable: false,
-        writable: false,
-        configurable: false,
-      });
-
-      const requestProviderValue = isTreeDurable
-        ? contextId.payload
-        : Object.assign(request, contextId.payload);
-      this.container.registerRequestProvider(requestProviderValue, contextId);
-    }
+    registerRequest(this.container, request, contextId, isTreeDurable);
     return contextId;
   }
 

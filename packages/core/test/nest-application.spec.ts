@@ -2,7 +2,13 @@ import { Logger, RequestMethod } from '@nestjs/common';
 import { loadPackage } from '@nestjs/common/utils/load-package.util.js';
 import * as microservicesPackage from '@nestjs/microservices';
 import { MicroserviceOptions } from '@nestjs/microservices';
+import { once } from 'events';
+import { readFileSync } from 'fs';
 import { createServer } from 'http';
+import { createServer as createHttpsServer } from 'https';
+import { connect } from 'net';
+import { fileURLToPath } from 'url';
+import { connect as tlsConnect } from 'tls';
 import { ApplicationConfig } from '../application-config.js';
 import { MESSAGES } from '../constants.js';
 import { CookieSigner } from '../helpers/cookies/cookie-signer.js';
@@ -229,8 +235,7 @@ describe('NestApplication', () => {
     });
   });
   describe('init', () => {
-    const createInstance = () => {
-      const noopHttpAdapter = new NoopHttpAdapter({});
+    const createInstance = (noopHttpAdapter = new NoopHttpAdapter({})) => {
       const applicationConfig = new ApplicationConfig();
       const container = new NestContainer(applicationConfig);
       container.setHttpAdapter(noopHttpAdapter);
@@ -332,6 +337,55 @@ describe('NestApplication', () => {
       await expect(instance.init()).resolves.toBe(instance);
     });
 
+    it('should cancel a pending listen when an init hook closes the app', async () => {
+      const server = createServer();
+      const adapter = new NoopHttpAdapter(server);
+      adapter.setHttpServer(server);
+      const instance = createInstance(adapter);
+      const listen = vi.spyOn(adapter, 'listen');
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(() =>
+        instance.close(),
+      );
+
+      try {
+        await expect(instance.listen(0, '127.0.0.1')).rejects.toThrow(
+          'Application closed during initialization',
+        );
+        expect(listen).not.toHaveBeenCalled();
+
+        await instance.listen(0, '127.0.0.1');
+        expect(server.listening).toBe(true);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('should finish shutdown hooks before rejecting a pending listen', async () => {
+      const instance = createInstance();
+      const events: string[] = [];
+      let finishInit!: () => void;
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(
+        () => new Promise<void>(resolve => (finishInit = resolve)),
+      );
+      vi.spyOn(instance as any, 'callShutdownHook').mockImplementation(
+        async () => {
+          finishInit();
+          await new Promise(resolve => setImmediate(resolve));
+          events.push('shutdown');
+        },
+      );
+
+      const listening = instance.listen(0).catch(error => {
+        events.push('rejected');
+        expect(error.message).toBe('Application closed during initialization');
+      });
+      await vi.waitFor(() => expect(finishInit).toBeDefined());
+      await instance.close();
+      await listening;
+
+      expect(events).toEqual(['shutdown', 'rejected']);
+    });
+
     it('should allow retrying init() after a failed initialization', async () => {
       const instance = createInstance();
       const initHookSpy = vi
@@ -375,6 +429,77 @@ describe('NestApplication', () => {
       await closed;
     });
 
+    it('should close the connected microservices while the gateways are closing', async () => {
+      const httpAdapter = new NoopHttpAdapter({});
+      const closeHttpAdapter = vi.spyOn(httpAdapter, 'close');
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      let finishGateways!: () => void;
+      (instance as any).socketModule = {
+        close: () => new Promise<void>(resolve => (finishGateways = resolve)),
+      };
+      const microservice = instance.connectMicroservice<MicroserviceOptions>(
+        {},
+      );
+      const closeMicroservice = vi
+        .spyOn(microservice, 'close')
+        .mockResolvedValue(undefined);
+
+      const closed = (instance as any).dispose();
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(closeMicroservice).toHaveBeenCalledOnce();
+      expect(closeHttpAdapter).not.toHaveBeenCalled();
+      finishGateways();
+      await closed;
+      expect(closeHttpAdapter).toHaveBeenCalledOnce();
+    });
+
+    it('should close the clients between the gateways and the HTTP server, and wait for the connected microservices', async () => {
+      const calls: string[] = [];
+      const httpAdapter = new NoopHttpAdapter({});
+      httpAdapter.close = () => calls.push('http');
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      (instance as any).socketModule = {
+        close: async () => calls.push('gateways'),
+      };
+      (instance as any).microservicesModule = {
+        close: async () => calls.push('clients'),
+      };
+      const microservice = instance.connectMicroservice<MicroserviceOptions>(
+        {},
+      );
+      let finishMicroservice!: () => void;
+      vi.spyOn(microservice, 'close').mockReturnValue(
+        new Promise<void>(resolve => (finishMicroservice = resolve)),
+      );
+
+      const closed = (instance as any)
+        .dispose()
+        .then(() => calls.push('disposed'));
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(calls).toEqual(['gateways', 'clients', 'http']);
+      finishMicroservice();
+      await closed;
+      expect(calls).toHaveLength(4);
+    });
+
     it.each([
       ['a longer one', 72_000, 1_000],
       ['a shorter one', 100, 100],
@@ -407,6 +532,62 @@ describe('NestApplication', () => {
         await instance.close();
 
         expect(timeouts).toEqual([keepAliveTimeout, expected]);
+      },
+    );
+
+    const readTlsFile = (name: string) =>
+      readFileSync(
+        fileURLToPath(
+          new URL(
+            `../../../integration/microservices/src/tcp-tls/${name}`,
+            import.meta.url,
+          ),
+        ),
+      );
+
+    it.each([
+      ['http', () => createServer(), 'connection', connect],
+      [
+        'https',
+        () =>
+          createHttpsServer({
+            key: readTlsFile('privkey.pem'),
+            cert: readTlsFile('ca.cert.pem'),
+          }),
+        'secureConnection',
+        (port: number, host: string) =>
+          tlsConnect({ port, host, rejectUnauthorized: false }),
+      ],
+    ])(
+      'should not wait for a connection that has not sent a request (%s)',
+      async (_, createHttpServer, connectionEvent, connectTo) => {
+        const server = createHttpServer();
+        const httpAdapter = new NoopHttpAdapter(server);
+        httpAdapter.setHttpServer(server);
+        httpAdapter.close = () => new Promise(resolve => server.close(resolve));
+
+        const applicationConfig = new ApplicationConfig();
+        const container = new NestContainer(applicationConfig);
+        container.setHttpAdapter(httpAdapter);
+        const instance = new NestApplication(
+          container,
+          httpAdapter,
+          applicationConfig,
+          new GraphInspector(container),
+          {},
+        );
+        await instance.listen(0, '127.0.0.1');
+        const connected = once(server, connectionEvent);
+        const client = connectTo(server.address().port, '127.0.0.1');
+        client.on('error', () => {});
+
+        try {
+          await connected;
+          await instance.close();
+          await vi.waitFor(() => expect(instance['connections'].size).toBe(0));
+        } finally {
+          client.destroy();
+        }
       },
     );
 
@@ -683,6 +864,72 @@ describe('NestApplication', () => {
 
       expect((instance as any).config.getIoAdapter()).toBe(adapter);
     });
+  });
+  describe('settings that init() applies to the routes', () => {
+    const createInstance = () => {
+      const applicationConfig = new ApplicationConfig();
+      const container = new NestContainer(applicationConfig);
+      const httpAdapter = new NoopHttpAdapter({});
+      container.setHttpAdapter(httpAdapter);
+      const instance = new NestApplication(
+        container,
+        httpAdapter,
+        applicationConfig,
+        new GraphInspector(container),
+        {},
+      );
+      const warnSpy = vi
+        .spyOn((instance as any).logger, 'warn')
+        .mockImplementation(() => {});
+      return { instance, warnSpy };
+    };
+
+    const settings: [string, (instance: NestApplication) => unknown][] = [
+      ['setGlobalPrefix', instance => instance.setGlobalPrefix('api')],
+      ['enableVersioning', instance => instance.enableVersioning()],
+      [
+        'useGlobalFilters',
+        instance => instance.useGlobalFilters({ catch: vi.fn() }),
+      ],
+      [
+        'useGlobalPipes',
+        instance => instance.useGlobalPipes({ transform: vi.fn() }),
+      ],
+      [
+        'useGlobalGuards',
+        instance => instance.useGlobalGuards({ canActivate: vi.fn() }),
+      ],
+      [
+        'useGlobalInterceptors',
+        instance => instance.useGlobalInterceptors({ intercept: vi.fn() }),
+      ],
+    ];
+
+    it.each(settings)(
+      'should not warn when %s() is called before init()',
+      async (_, call) => {
+        const { instance, warnSpy } = createInstance();
+
+        call(instance);
+        await instance.init();
+
+        expect(warnSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(settings)(
+      'should warn when %s() is called after init()',
+      async (name, call) => {
+        const { instance, warnSpy } = createInstance();
+        await instance.init();
+
+        call(instance);
+
+        expect(warnSpy).toHaveBeenCalledExactlyOnceWith(
+          `app.${name}() was called after the application was initialized, so it may not take effect on the routes that are already registered. Call it before app.init() / app.listen().`,
+        );
+      },
+    );
   });
   describe('enableCsrfProtection', () => {
     const createApp = (adapter: any) => {
