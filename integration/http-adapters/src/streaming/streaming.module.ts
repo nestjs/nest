@@ -620,6 +620,19 @@ export class GeneratorController {
     yield `\n${JSON.stringify([...seen])}`;
   }
 
+  @Get('observable-interceptor-context')
+  @UseInterceptors(StoreSettingInterceptor)
+  observableInterceptorContext() {
+    const body = this.interceptorContext();
+    return new Observable(subscriber => {
+      // A notification may arrive from outside the handler's context.
+      requestStore.run({ id: 'producer' }, () => {
+        subscriber.next(body);
+        subscriber.complete();
+      });
+    });
+  }
+
   @Get('interceptor-context')
   @UseInterceptors(StoreSettingInterceptor)
   async *interceptorContext() {

@@ -521,11 +521,14 @@ describe.each(adapters('express', 'fastify', 'node'))(
         expect(res.text.split('\n').pop()).toBe('["request"]');
       });
 
-      it('should read the body in the AsyncLocalStorage store an interceptor runs the handler in', async () => {
-        const res = await send('/generator/interceptor-context');
+      it.each(['interceptor-context', 'observable-interceptor-context'])(
+        'should read %s in the AsyncLocalStorage store an interceptor runs the handler in',
+        async path => {
+          const res = await send(`/generator/${path}`);
 
-        expect(res.text.split('\n').pop()).toBe('["interceptor"]');
-      });
+          expect(res.text.split('\n').pop()).toBe('["interceptor"]');
+        },
+      );
 
       it('should keep the AsyncLocalStorage store of a pipelined request', async () => {
         const { port } = new URL(baseUrl);

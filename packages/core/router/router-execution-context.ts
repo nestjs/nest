@@ -253,18 +253,18 @@ export class RouterExecutionContext {
         // (e.g. a lazy query builder) is still called once, as its value is
         // returned in its place.
         const value = isThenable(result) ? await result : result;
-        if (isStreamingBody(value)) {
-          // A generator only runs once the body is read, after the
-          // interceptors: it reads in the async context it was returned in,
-          // as a handler that returns a value runs in it (e.g. a store an
-          // interceptor set with AsyncLocalStorage#run())
+        const observable = isObservable(value);
+        if (observable || isStreamingBody(value)) {
+          // The router reads a generator after the interceptors have run.
+          // Capture the handler's context here, since an Observable may
+          // emit the generator from a different async context.
           handlerStreamScopes.set(
             handlerStreams,
             new AsyncResource('StreamingBody'),
           );
         }
         this.observeHandlerResult(value, handlerObservable$, handlerStreams);
-        return isObservable(value)
+        return observable
           ? value.pipe(
               tap(emitted => this.trackHandlerStream(emitted, handlerStreams)),
             )
