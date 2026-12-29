@@ -235,8 +235,7 @@ describe('NestApplication', () => {
     });
   });
   describe('init', () => {
-    const createInstance = () => {
-      const noopHttpAdapter = new NoopHttpAdapter({});
+    const createInstance = (noopHttpAdapter = new NoopHttpAdapter({})) => {
       const applicationConfig = new ApplicationConfig();
       const container = new NestContainer(applicationConfig);
       container.setHttpAdapter(noopHttpAdapter);
@@ -336,6 +335,55 @@ describe('NestApplication', () => {
       );
 
       await expect(instance.init()).resolves.toBe(instance);
+    });
+
+    it('should cancel a pending listen when an init hook closes the app', async () => {
+      const server = createServer();
+      const adapter = new NoopHttpAdapter(server);
+      adapter.setHttpServer(server);
+      const instance = createInstance(adapter);
+      const listen = vi.spyOn(adapter, 'listen');
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(() =>
+        instance.close(),
+      );
+
+      try {
+        await expect(instance.listen(0, '127.0.0.1')).rejects.toThrow(
+          'Application closed during initialization',
+        );
+        expect(listen).not.toHaveBeenCalled();
+
+        await instance.listen(0, '127.0.0.1');
+        expect(server.listening).toBe(true);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('should finish shutdown hooks before rejecting a pending listen', async () => {
+      const instance = createInstance();
+      const events: string[] = [];
+      let finishInit!: () => void;
+      vi.spyOn(instance as any, 'callInitHook').mockImplementation(
+        () => new Promise<void>(resolve => (finishInit = resolve)),
+      );
+      vi.spyOn(instance as any, 'callShutdownHook').mockImplementation(
+        async () => {
+          finishInit();
+          await new Promise(resolve => setImmediate(resolve));
+          events.push('shutdown');
+        },
+      );
+
+      const listening = instance.listen(0).catch(error => {
+        events.push('rejected');
+        expect(error.message).toBe('Application closed during initialization');
+      });
+      await vi.waitFor(() => expect(finishInit).toBeDefined());
+      await instance.close();
+      await listening;
+
+      expect(events).toEqual(['shutdown', 'rejected']);
     });
 
     it('should allow retrying init() after a failed initialization', async () => {
