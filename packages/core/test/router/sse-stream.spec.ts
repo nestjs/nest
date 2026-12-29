@@ -149,7 +149,35 @@ data: hello
     );
   });
 
-  it('only skips generated ids for comment-only messages', async () => {
+  it('keeps the last explicit id across a retry-only message', async () => {
+    const sse = new SseStream();
+    const sink = new Sink();
+    sse.pipe(sink);
+
+    sse.writeMessage({ id: '42', data: 'order' }, noop);
+    sse.writeMessage({ retry: 1000 }, noop);
+    sse.end();
+    await written(sink);
+
+    expect(sink.content).toBe('\nid: 42\ndata: order\n\nretry: 1000\n\n');
+  });
+
+  it('keeps the incoming cursor until the next data event', async () => {
+    const sse = new SseStream({
+      headers: { 'last-event-id': '42' },
+    } as IncomingMessage);
+    const sink = new Sink();
+    sse.pipe(sink);
+
+    sse.writeMessage({ retry: 0, comment: 'backoff' }, noop);
+    sse.writeMessage({ data: '' }, noop);
+    sse.end();
+    await written(sink);
+
+    expect(sink.content).toBe('\nretry: 0\n: backoff\n\nid: 1\ndata: \n\n');
+  });
+
+  it('only skips generated ids for comment-only messages without a cursor', async () => {
     const sse = new SseStream();
     const sink = new Sink();
     sse.pipe(sink);
