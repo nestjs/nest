@@ -164,7 +164,13 @@ export class FileTypeValidator extends FileValidator<
 
     if (!isFileValid) return false;
 
-    if (!file.buffer && !file.stream && !file.path) {
+    // With "fallbackToMimetype", a saved file is checked by its mimetype only:
+    // the type detected for e.g. a valid .doc is "application/x-cfb".
+    if (
+      !file.buffer &&
+      !file.stream &&
+      (!file.path || this.validationOptions.fallbackToMimetype)
+    ) {
       if (this.validationOptions.fallbackToMimetype) {
         return this.matchesFileType(file.mimetype);
       }

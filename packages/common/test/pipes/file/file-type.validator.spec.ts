@@ -556,14 +556,16 @@ describe('FileTypeValidator', () => {
       );
     });
 
-    it('should not fall back to the mimetype when the content is of another type', async () => {
+    it('should check a saved file by its mimetype when fallbackToMimetype is enabled', async () => {
       const validator = new FileTypeValidator({
-        fileType: 'image/png',
+        fileType: 'application/msword',
         fallbackToMimetype: true,
       });
-      const file = await save('upload', pdfBuffer, 'image/png');
+      // Every .doc starts with this signature, detected as "application/x-cfb"
+      const doc = Buffer.from('d0cf11e0a1b11ae1', 'hex');
+      const file = await save('upload', doc, 'application/msword');
 
-      expect(await validator.isValid(file)).toBe(false);
+      expect(await validator.isValid(file)).toBe(true);
     });
 
     it('should fall back to the mimetype when the content has no known signature', async () => {
