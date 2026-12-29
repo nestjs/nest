@@ -64,6 +64,15 @@ export class ClassSerializerInterceptor implements NestInterceptor {
       );
     if (!(pendingClassTransformer instanceof Promise)) {
       classTransformer = pendingClassTransformer;
+    } else {
+      // A subclass may override "intercept()" and call "serialize()" itself, so
+      // the loaded package is also put in place here, unless an interceptor
+      // created in the meantime was given its own.
+      void pendingClassTransformer.then(transformer => {
+        if (pendingClassTransformer instanceof Promise) {
+          classTransformer = transformer;
+        }
+      });
     }
   }
 

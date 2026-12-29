@@ -1,6 +1,6 @@
 import * as classTransformer from 'class-transformer';
 import { Exclude, Expose } from 'class-transformer';
-import { firstValueFrom, of } from 'rxjs';
+import { firstValueFrom, map, of } from 'rxjs';
 import { Readable } from 'stream';
 import { StreamableFile } from '../../file-stream/index.js';
 import { CallHandler, ExecutionContext } from '../../interfaces/index.js';
@@ -203,6 +203,26 @@ describe('ClassSerializerInterceptor', () => {
       new ClassSerializerInterceptor(mockReflector);
 
       expect(await firstValueFrom(result$)).toEqual({ id: 1 });
+    });
+
+    it('should serialize in a subclass that overrides intercept()', async () => {
+      class User {
+        id = 1;
+        @Exclude()
+        password = 'secret';
+      }
+      class CustomInterceptor extends ClassSerializerInterceptor {
+        async intercept(_: ExecutionContext, next: CallHandler) {
+          return next.handle().pipe(map(user => this.serialize(user, {})));
+        }
+      }
+      interceptor = new CustomInterceptor(mockReflector);
+      const next: CallHandler = { handle: () => of(new User()) };
+
+      await vi.waitFor(async () => {
+        const result$ = await interceptor.intercept(mockExecutionContext, next);
+        expect(await firstValueFrom(result$)).toEqual({ id: 1 });
+      });
     });
 
     describe('when the handler streams', () => {
