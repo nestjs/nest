@@ -3,6 +3,7 @@ import {
   Module as ModuleDecorator,
   Inject,
   Injectable,
+  Optional,
   Scope,
   UseGuards,
 } from '@nestjs/common';
@@ -671,6 +672,125 @@ describe('TestingModuleBuilder', () => {
         .compile();
 
       const instance = module.get(NeedsMissing);
+      expect(instance.dep).toEqual({ mockValue: 'mocked-dep' });
+    });
+
+    it('should use mocker for unresolved providers of a lazy loaded module', async () => {
+      @Injectable()
+      class MissingDepClass {}
+
+      @Injectable()
+      class NeedsMissing {
+        constructor(public readonly dep: MissingDepClass) {}
+      }
+
+      @ModuleDecorator({
+        providers: [NeedsMissing],
+      })
+      class MailModule {}
+
+      const testingModule = await Test.createTestingModule({})
+        .useMocker(token => {
+          if (token === MissingDepClass) {
+            return { mockValue: 'mocked-dep' };
+          }
+          return null;
+        })
+        .compile();
+
+      const moduleRef = await testingModule
+        .get(LazyModuleLoader)
+        .load(() => MailModule, { logger: false });
+
+      expect(moduleRef.get(NeedsMissing).dep).toEqual({
+        mockValue: 'mocked-dep',
+      });
+    });
+
+    it('should use mocker for a missing optional dependency of a lazy loaded module', async () => {
+      @Injectable()
+      class MissingDepClass {}
+
+      @Injectable()
+      class NeedsMissing {
+        constructor(@Optional() public readonly dep?: MissingDepClass) {}
+      }
+
+      @ModuleDecorator({
+        providers: [NeedsMissing],
+      })
+      class MailModule {}
+
+      const testingModule = await Test.createTestingModule({})
+        .useMocker(() => ({ mockValue: 'mocked-dep' }))
+        .compile();
+
+      const moduleRef = await testingModule
+        .get(LazyModuleLoader)
+        .load(() => MailModule, { logger: false });
+
+      expect(moduleRef.get(NeedsMissing).dep).toEqual({
+        mockValue: 'mocked-dep',
+      });
+    });
+
+    it('should give a lazy loaded module the mock that is already in use', async () => {
+      @Injectable()
+      class MissingDepClass {}
+
+      @Injectable()
+      class EagerService {
+        constructor(public readonly dep: MissingDepClass) {}
+      }
+
+      @Injectable()
+      class LazyService {
+        constructor(public readonly dep: MissingDepClass) {}
+      }
+
+      @ModuleDecorator({
+        providers: [LazyService],
+      })
+      class LazyModule {}
+
+      const testingModule = await Test.createTestingModule({
+        providers: [EagerService],
+      })
+        .useMocker(() => ({ mockValue: 'mocked-dep' }))
+        .compile();
+
+      const moduleRef = await testingModule
+        .get(LazyModuleLoader)
+        .load(() => LazyModule, { logger: false });
+
+      expect(moduleRef.get(LazyService).dep).toBe(
+        testingModule.get(EagerService).dep,
+      );
+    });
+
+    it('should use mocker for unresolved dependencies of request-scoped providers of a lazy loaded module', async () => {
+      @Injectable()
+      class MissingDepClass {}
+
+      @Injectable({ scope: Scope.REQUEST })
+      class NeedsMissing {
+        constructor(public readonly dep: MissingDepClass) {}
+      }
+
+      @ModuleDecorator({
+        providers: [NeedsMissing],
+      })
+      class MailModule {}
+
+      const testingModule = await Test.createTestingModule({})
+        .useMocker(() => ({ mockValue: 'mocked-dep' }))
+        .compile();
+
+      const moduleRef = await testingModule
+        .get(LazyModuleLoader)
+        .load(() => MailModule, { logger: false });
+
+      const instance = await moduleRef.resolve(NeedsMissing);
       expect(instance.dep).toEqual({ mockValue: 'mocked-dep' });
     });
 

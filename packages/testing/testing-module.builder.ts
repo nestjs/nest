@@ -201,6 +201,11 @@ export class TestingModuleBuilder {
       instanceDecorator:
         this.container.contextOptions?.instrument?.instanceDecorator,
     });
+    // Lazy loaded modules create their instances with their own injector,
+    // so give them this one for `useMocker()` to apply there too.
+    if (this.mocker) {
+      this.container.setLazyInjector(injector);
+    }
     const instanceLoader = new TestingInstanceLoader(
       this.container,
       injector,

@@ -5,6 +5,7 @@ import { LazyModuleLoader, ModulesContainer } from '../../../injector/index.js';
 import { NestContainer } from '../../../injector/container.js';
 import { InternalCoreModule } from '../../../injector/internal-core-module/internal-core-module.js';
 import { InternalCoreModuleFactory } from '../../../injector/internal-core-module/internal-core-module-factory.js';
+import { Injector } from '../../../injector/injector.js';
 import { SerializedGraph } from '../../../inspector/serialized-graph.js';
 
 describe('InternalCoreModuleFactory', () => {
@@ -36,5 +37,37 @@ describe('InternalCoreModuleFactory', () => {
     expect(lazyModuleLoaderProvider.useFactory()).toBeInstanceOf(
       LazyModuleLoader,
     );
+  });
+
+  describe('the injector of LazyModuleLoader', () => {
+    const createLazyModuleLoader = (container: NestContainer) => {
+      const { providers } = InternalCoreModuleFactory.create(
+        container,
+        null!,
+        null!,
+        null!,
+        null!,
+      );
+      const provider = providers!.find(
+        item => (item as FactoryProvider).provide === LazyModuleLoader,
+      ) as FactoryProvider;
+      return provider.useFactory() as LazyModuleLoader;
+    };
+
+    it('should be the one registered on the container', () => {
+      const container = new NestContainer();
+      const injector = new Injector();
+      container.setLazyInjector(injector);
+
+      const loader = createLazyModuleLoader(container);
+
+      expect(loader['instanceLoader']['injector']).toBe(injector);
+    });
+
+    it('should be a new one when none is registered', () => {
+      const loader = createLazyModuleLoader(new NestContainer());
+
+      expect(loader['instanceLoader']['injector'].constructor).toBe(Injector);
+    });
   });
 });

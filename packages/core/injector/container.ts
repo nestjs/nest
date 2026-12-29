@@ -10,6 +10,7 @@ import { InitializeOnPreviewAllowlist } from '../inspector/initialize-on-preview
 import { SerializedGraph } from '../inspector/serialized-graph.js';
 import { REQUEST } from '../router/request/request-constants.js';
 import { ModuleCompiler, ModuleFactory } from './compiler.js';
+import type { Injector } from './injector.js';
 import { ContextId } from './instance-wrapper.js';
 import { InternalCoreModule } from './internal-core-module/internal-core-module.js';
 import { InternalProvidersStorage } from './internal-providers-storage.js';
@@ -37,6 +38,7 @@ export class NestContainer {
     toReplace: any;
     options: { scope: any[] | null; isProvider?: boolean };
   }> = [];
+  private lazyInjector?: Injector;
   private readonly dynamicModulesMetadata = new Map<
     string,
     Partial<DynamicModule>
@@ -406,6 +408,19 @@ export class NestContainer {
         this.replaceInModule(moduleRef, toReplace, options),
       ),
     );
+  }
+
+  /**
+   * Registers the injector that `LazyModuleLoader` creates instances with.
+   * The testing package uses it to apply `useMocker()` to lazy loaded
+   * modules. When none is registered, the loader uses a plain injector.
+   */
+  public setLazyInjector(injector: Injector) {
+    this.lazyInjector = injector;
+  }
+
+  public getLazyInjector(): Injector | undefined {
+    return this.lazyInjector;
   }
 
   private replaceInModule(
