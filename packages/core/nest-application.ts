@@ -548,6 +548,7 @@ export class NestApplication
   public enableVersioning(
     options: VersioningOptions = { type: VersioningType.URI },
   ): this {
+    this.warnIfInitialized('enableVersioning');
     this.config.enableVersioning(options);
     return this;
   }
@@ -642,6 +643,7 @@ export class NestApplication
   }
 
   public setGlobalPrefix(prefix: string, options?: GlobalPrefixOptions): this {
+    this.warnIfInitialized('setGlobalPrefix');
     this.config.setGlobalPrefix(prefix);
     if (options) {
       const exclude = options?.exclude
@@ -666,6 +668,7 @@ export class NestApplication
   }
 
   public useGlobalFilters(...filters: ExceptionFilter[]): this {
+    this.warnIfInitialized('useGlobalFilters');
     filters = this.applyInstanceDecoratorIfRegistered<ExceptionFilter>(
       ...filters,
     );
@@ -680,6 +683,7 @@ export class NestApplication
   }
 
   public useGlobalPipes(...pipes: PipeTransform<any>[]): this {
+    this.warnIfInitialized('useGlobalPipes');
     pipes = this.applyInstanceDecoratorIfRegistered<PipeTransform<any>>(
       ...pipes,
     );
@@ -694,6 +698,7 @@ export class NestApplication
   }
 
   public useGlobalInterceptors(...interceptors: NestInterceptor[]): this {
+    this.warnIfInitialized('useGlobalInterceptors');
     interceptors = this.applyInstanceDecoratorIfRegistered<NestInterceptor>(
       ...interceptors,
     );
@@ -708,6 +713,7 @@ export class NestApplication
   }
 
   public useGlobalGuards(...guards: CanActivate[]): this {
+    this.warnIfInitialized('useGlobalGuards');
     guards = this.applyInstanceDecoratorIfRegistered<CanActivate>(...guards);
     this.config.useGlobalGuards(...guards);
     guards.forEach(item =>
@@ -779,6 +785,19 @@ export class NestApplication
       return undefined;
     }
     return address && address.address;
+  }
+
+  /**
+   * `init()` registers the routes with the global prefix, versioning and
+   * enhancers set by then. Only a warning, as enhancers added later still apply
+   * to request-scoped controllers, whose handlers are created on each request.
+   */
+  private warnIfInitialized(methodName: string) {
+    if (this.isInitialized) {
+      this.logger.warn(
+        `app.${methodName}() was called after the application was initialized, so it may not take effect on the routes that are already registered. Call it before app.init() / app.listen().`,
+      );
+    }
   }
 
   private getProtocol(): 'http' | 'https' {
