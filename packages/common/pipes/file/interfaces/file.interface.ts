@@ -5,4 +5,6 @@ export interface IFile {
   size: number;
   buffer?: Buffer;
   stream?: Readable;
+  /** Where a disk storage has saved the file. */
+  path?: string;
 }
