@@ -3,6 +3,7 @@ import {
   Get,
   type INestApplication,
   Injectable,
+  Logger,
   Module,
 } from '@nestjs/common';
 import * as internal from '@nestjs/common/internal';
@@ -156,6 +157,56 @@ describe('NestFactory', () => {
       await app.close();
 
       expect(requestedPackages).toContain('@nestjs/microservices');
+    });
+  });
+
+  describe('when "forceConsole" is used with log levels', () => {
+    const previousLogger = (Logger as any).staticInstanceRef;
+    const previousLogLevels = (Logger as any).logLevels;
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      (Logger as any).staticInstanceRef = previousLogger;
+      (Logger as any).logLevels = previousLogLevels;
+    });
+
+    const spyOnOutput = () => ({
+      log: vi.spyOn(console, 'log').mockImplementation(() => {}),
+      error: vi.spyOn(console, 'error').mockImplementation(() => {}),
+      stdout: vi.spyOn(process.stdout, 'write').mockImplementation(() => true),
+      stderr: vi.spyOn(process.stderr, 'write').mockImplementation(() => true),
+    });
+
+    it('should log the enabled levels through the console', async () => {
+      const output = spyOnOutput();
+      const app = await NestFactory.create(TestModule, new FastifyAdapter(), {
+        logger: ['error'],
+        forceConsole: true,
+      });
+      const logger = new Logger('TestContext');
+      logger.error('message');
+      logger.log('hidden');
+      await app.close();
+
+      expect(output.error).toHaveBeenCalledOnce();
+      expect(output.error.mock.calls[0][0]).toContain('message');
+      expect(output.log).not.toHaveBeenCalled();
+      expect(output.stdout).not.toHaveBeenCalled();
+      expect(output.stderr).not.toHaveBeenCalled();
+    });
+
+    it('should keep using the console when the levels change later', async () => {
+      const output = spyOnOutput();
+      const context = await NestFactory.createApplicationContext(TestModule, {
+        logger: ['error'],
+        forceConsole: true,
+      });
+      context.useLogger(['log']);
+      new Logger('TestContext').log('message');
+      await context.close();
+
+      expect(output.log).toHaveBeenCalledOnce();
+      expect(output.stdout).not.toHaveBeenCalled();
     });
   });
 
