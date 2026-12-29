@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Readable } from 'stream';
 import { IFile } from '../../../../common/pipes/file/interfaces/index.js';
 import { PayloadTooLargeException } from '../../../exceptions/index.js';
@@ -512,6 +515,112 @@ describe('FileTypeValidator', () => {
       } as IFile;
 
       expect(await fileTypeValidator.isValid(requestFile)).toBe(false);
+    });
+  });
+
+  describe('files saved by a disk storage', () => {
+    let directory: string;
+
+    const save = async (
+      name: string,
+      content: Buffer | string,
+      mimetype: string,
+    ): Promise<IFile> => {
+      const path = join(directory, name);
+      await writeFile(path, content);
+      return { mimetype, size: content.length, path };
+    };
+
+    beforeEach(async () => {
+      directory = await mkdtemp(join(tmpdir(), 'nest-file-type-'));
+    });
+
+    afterEach(async () => {
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    it('should return true when the content of the saved file matches the type', async () => {
+      const validator = new FileTypeValidator({ fileType: 'image/png' });
+      const file = await save('upload', pngBuffer, 'image/png');
+
+      expect(await validator.isValid(file)).toBe(true);
+    });
+
+    it('should reject a saved file whose content is not of the declared type', async () => {
+      const validator = new FileTypeValidator({ fileType: 'image/png' });
+      const file = await save('upload', pdfBuffer, 'image/png');
+
+      expect(await validator.isValid(file)).toBe(false);
+      expect(validator.buildErrorMessage(file)).toBe(
+        'Validation failed (current file type is application/pdf, expected type is image/png)',
+      );
+    });
+
+    it('should not fall back to the mimetype when the content is of another type', async () => {
+      const validator = new FileTypeValidator({
+        fileType: 'image/png',
+        fallbackToMimetype: true,
+      });
+      const file = await save('upload', pdfBuffer, 'image/png');
+
+      expect(await validator.isValid(file)).toBe(false);
+    });
+
+    it('should fall back to the mimetype when the content has no known signature', async () => {
+      const validator = new FileTypeValidator({
+        fileType: 'text/csv',
+        fallbackToMimetype: true,
+      });
+      const file = await save('upload', 'a,b,c', 'text/csv');
+
+      expect(await validator.isValid(file)).toBe(true);
+    });
+
+    it('should report that the type could not be detected from the saved file', async () => {
+      const validator = new FileTypeValidator({ fileType: 'text/csv' });
+      const file = await save('upload', 'a,b,c', 'text/csv');
+
+      expect(await validator.isValid(file)).toBe(false);
+      expect(validator.buildErrorMessage(file)).toBe(
+        'Validation failed (file type could not be detected from its content; expected type is text/csv)',
+      );
+    });
+
+    it('should override the mimetype with the one detected from the saved file', async () => {
+      const validator = new FileTypeValidator({
+        fileType: 'image/png',
+        overrideMimeType: true,
+      });
+      const file = await save('upload', pngBuffer, 'image/jpeg');
+
+      expect(await validator.isValid(file)).toBe(true);
+      expect(file.mimetype).toBe('image/png');
+    });
+
+    describe('when the path cannot be read', () => {
+      const file: IFile = {
+        mimetype: 'image/png',
+        size: 1,
+        path: 'https://storage.example.com/upload.png',
+      };
+
+      it('should report that the content is not available', async () => {
+        const validator = new FileTypeValidator({ fileType: 'image/png' });
+
+        expect(await validator.isValid(file)).toBe(false);
+        expect(validator.buildErrorMessage(file)).toBe(
+          'Validation failed (file buffer is not available; file type validation could not be performed; expected type is image/png)',
+        );
+      });
+
+      it('should fall back to the mimetype when fallbackToMimetype is enabled', async () => {
+        const validator = new FileTypeValidator({
+          fileType: 'image/png',
+          fallbackToMimetype: true,
+        });
+
+        expect(await validator.isValid(file)).toBe(true);
+      });
     });
   });
 

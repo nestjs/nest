@@ -147,6 +147,19 @@ export function createUploadModule(
       return { file: describeFile(file) };
     }
 
+    @Post('validated-on-disk')
+    @UseInterceptors(api.FileInterceptor('avatar', { dest: uploadDir }))
+    validatedOnDisk(
+      @UploadedFile(
+        new ParseFilePipe({
+          validators: [new FileTypeValidator({ fileType: 'image/png' })],
+        }),
+      )
+      file: any,
+    ) {
+      return { file: describeFile(file) };
+    }
+
     @Post('many')
     @UseInterceptors(api.FilesInterceptor('docs', 2))
     many(
