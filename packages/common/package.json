@@ -32,6 +32,7 @@
     ".": "./index.js",
     "./package.json": "./package.json",
     "./internal": "./internal.js",
+    "./interfaces": "./interfaces/index.js",
     "./*.js": "./*.js",
     "./*": "./*.js"
   },
