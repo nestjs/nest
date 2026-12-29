@@ -151,7 +151,10 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
   // The connections stay open, as the handlers in flight publish their
   // replies through them.
   private async stopReceivingMessages() {
-    if (!this.subClient) {
+    if (
+      !this.subClient ||
+      (this.subClient.status && this.subClient.status !== 'ready')
+    ) {
       return;
     }
     try {
