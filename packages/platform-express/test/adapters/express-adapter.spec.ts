@@ -535,6 +535,16 @@ describe('ExpressAdapter', () => {
       expect(response.send).toHaveBeenCalledWith(Buffer.from([104, 255]));
       expect(response.json).not.toHaveBeenCalled();
     });
+
+    it('should keep the content type of a binary body sent with an error status', () => {
+      const response = createResponse();
+      response.getHeader.mockReturnValue('image/png');
+
+      expressAdapter.reply(response, Buffer.from([104, 255]), 404);
+
+      expect(response.setHeader).not.toHaveBeenCalled();
+      expect(response.send).toHaveBeenCalledWith(Buffer.from([104, 255]));
+    });
   });
 
   describe('mapException', () => {

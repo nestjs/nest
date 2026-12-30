@@ -201,6 +201,20 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         .pipe<Writable>(response)
         .on('error', (err: Error) => body.errorLogger(err));
     }
+    if (isAnyArrayBuffer(body)) {
+      // Not a view, so express would serialize it to `{}` and lose its bytes
+      body = Buffer.from(body);
+    }
+    if (ArrayBuffer.isView(body)) {
+      // Binary payloads (Buffer, Uint8Array, ...) are objects, so `response.json()`
+      // would run them through `JSON.stringify` and serve a Buffer as
+      // `{"type":"Buffer","data":[...]}` with an `application/json` content type.
+      // Express copies other views element by element, which empties a `DataView`
+      // and truncates a `Uint16Array`, so it gets a Buffer over the same bytes.
+      return response.send(
+        Buffer.from(body.buffer, body.byteOffset, body.byteLength),
+      );
+    }
     // response.json() serializes the enumerable properties of an Error, e.g.
     // the request config of an HTTP client error.
     if (
@@ -227,20 +241,6 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         "Content-Type doesn't match Reply body, you might need a custom ExceptionFilter for non-JSON responses",
       );
       response.setHeader('Content-Type', 'application/json');
-    }
-    if (isAnyArrayBuffer(body)) {
-      // Not a view, so express would serialize it to `{}` and lose its bytes
-      body = Buffer.from(body);
-    }
-    if (ArrayBuffer.isView(body)) {
-      // Binary payloads (Buffer, Uint8Array, ...) are objects, so `response.json()`
-      // would run them through `JSON.stringify` and serve a Buffer as
-      // `{"type":"Buffer","data":[...]}` with an `application/json` content type.
-      // Express copies other views element by element, which empties a `DataView`
-      // and truncates a `Uint16Array`, so it gets a Buffer over the same bytes.
-      return response.send(
-        Buffer.from(body.buffer, body.byteOffset, body.byteLength),
-      );
     }
     return isObject(body) ? response.json(body) : response.send(String(body));
   }
