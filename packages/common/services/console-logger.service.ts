@@ -10,6 +10,7 @@ import {
   isUndefined,
 } from '../utils/shared.utils.js';
 import { LoggerService, LogLevel } from './logger.service.js';
+import { copyProperty, mergeObjects } from './utils/copy-property.util.js';
 import { formatLogTimestamp } from './utils/format-log-timestamp.util.js';
 import {
   getEnvLogLevels,
@@ -539,9 +540,9 @@ export class ConsoleLogger implements LoggerService {
       if (this.options.flattenParams && isPlainObject(options.params)) {
         // Framework fields win on key collisions: a param named "message" or
         // "level" must not clobber the actual log message or severity.
-        for (const [key, value] of Object.entries(options.params)) {
+        for (const key of Object.keys(options.params)) {
           if (!Object.hasOwn(logObject, key)) {
-            logObject[key] = value;
+            copyProperty(logObject, options.params, key);
           }
         }
       } else {
@@ -933,7 +934,7 @@ export class ConsoleLogger implements LoggerService {
     }
 
     const params =
-      paramObjects.length > 0 ? Object.assign({}, ...paramObjects) : undefined;
+      paramObjects.length > 0 ? mergeObjects(paramObjects) : undefined;
 
     return { messages, context, params };
   }

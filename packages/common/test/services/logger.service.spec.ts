@@ -1114,6 +1114,29 @@ describe('Logger', () => {
         );
       });
 
+      it('should print a "__proto__" key of the params', () => {
+        const logger = new DeterministicConsoleLogger({ colors: false });
+        logger.warn('Rejected', JSON.parse('{"a":1,"__proto__":{"b":2}}'));
+
+        expect(processStdoutWriteSpy.mock.calls[0][0]).toBe(
+          "[Nest] 123  - 01/01/2026, 12:00:00 AM    WARN Rejected { a: 1, ['__proto__']: { b: 2 } }\n",
+        );
+      });
+
+      it('should print the params when one of their getters throws', () => {
+        const logger = new DeterministicConsoleLogger({ colors: false });
+        logger.log('State', {
+          a: 1,
+          get b() {
+            throw new Error('not ready');
+          },
+        });
+
+        expect(processStdoutWriteSpy.mock.calls[0][0]).toBe(
+          '[Nest] 123  - 01/01/2026, 12:00:00 AM     LOG State { a: 1, b: [Getter] }\n',
+        );
+      });
+
       it('should treat plain object as first arg as message, not params', () => {
         const logger = new ConsoleLogger({ colors: false });
         logger.log({ randomError: true });
@@ -1220,6 +1243,56 @@ describe('Logger', () => {
         expect(json.constructor).toBe('UserController');
         expect(json.toString).toBe('custom');
         expect(json.valueOf).toBe(1);
+      });
+
+      it.each([
+        ['under "params"', false],
+        ['at the root when flattenParams is true', true],
+      ])('should include a "__proto__" key of the params %s', (_, flatten) => {
+        const logger = new ConsoleLogger({
+          json: true,
+          flattenParams: flatten,
+        });
+        logger.warn('Rejected', JSON.parse('{"a":1,"__proto__":{"b":2}}'));
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        const params = flatten ? json : json.params;
+        expect(params.a).toBe(1);
+        expect(
+          Object.getOwnPropertyDescriptor(params, '__proto__')?.value,
+        ).toEqual({ b: 2 });
+      });
+
+      it.each([
+        ['', {}],
+        [' and flattenParams is true', { flattenParams: true }],
+        [' and redact is set', { redact: ['password'] }],
+      ])(
+        'should log the message when a getter of the params throws%s',
+        (_, options) => {
+          const logger = new ConsoleLogger({ json: true, ...options });
+          logger.log('State', {
+            a: 1,
+            get b() {
+              throw new Error('not ready');
+            },
+          });
+
+          expect(processStdoutWriteSpy).toHaveBeenCalledOnce();
+          expect(processStdoutWriteSpy.mock.calls[0][0]).toContain('State');
+        },
+      );
+
+      it('should log the value of a getter of the params', () => {
+        const logger = new ConsoleLogger({ json: true });
+        logger.log('State', {
+          get a() {
+            return 1;
+          },
+        });
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.params).toEqual({ a: 1 });
       });
 
       it('should handle error with params but no stack', () => {
