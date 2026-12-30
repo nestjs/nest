@@ -414,6 +414,135 @@ describe('kafka reply partition assigner', () => {
     );
   });
 
+  describe('assign when members subscribe to different topics', () => {
+    const encodeMember = (
+      memberId: string,
+      topics: string[],
+      previousAssignment = {},
+    ) => ({
+      memberId,
+      memberMetadata: Kafka.AssignerProtocol.MemberMetadata.encode({
+        version: assigner.version,
+        topics,
+        userData: Buffer.from(JSON.stringify({ previousAssignment })),
+      }),
+    });
+    const assign = async (topicsOfLeader: string[], members: object[]) => {
+      const assignment = await assigner.assign({
+        members,
+        topics: topicsOfLeader,
+      });
+      return Object.fromEntries(
+        assignment.map(({ memberId, memberAssignment }) => [
+          memberId,
+          Kafka.AssignerProtocol.MemberAssignment.decode(memberAssignment)!
+            .assignment,
+        ]),
+      );
+    };
+    let fetchMetadata: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      const partitionMetadata = [{ partitionId: 0 }, { partitionId: 1 }];
+      metadata['topic-A'] = partitionMetadata;
+      metadata['topic-B'] = partitionMetadata;
+      fetchMetadata = vi.fn(async (topics: string[]) => ({
+        topicMetadata: topics.map(topic => ({ topic, partitionMetadata })),
+      }));
+      cluster.findGroupCoordinator = vi.fn(async () => ({
+        metadata: fetchMetadata,
+      }));
+      assigner = new KafkaReplyPartitionAssigner(client, {
+        cluster,
+        groupId: 'group',
+      });
+    });
+
+    it('assigns a topic that the leader does not subscribe to', async () => {
+      await expect(
+        assign(
+          ['topic-A'],
+          [
+            encodeMember('leader', ['topic-A']),
+            encodeMember('member', ['topic-A', 'topic-B']),
+          ],
+        ),
+      ).resolves.toEqual({
+        leader: { 'topic-A': [0] },
+        member: { 'topic-A': [1], 'topic-B': [0, 1] },
+      });
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledExactlyOnceWith({
+        groupId: 'group',
+      });
+      expect(fetchMetadata).toHaveBeenCalledExactlyOnceWith(['topic-B']);
+    });
+
+    it('keeps the previous assignment of such a topic', async () => {
+      await expect(
+        assign(
+          [],
+          [
+            encodeMember('leader', []),
+            encodeMember('member-1', ['topic-A']),
+            encodeMember('member-2', ['topic-A'], { 'topic-A': 0 }),
+          ],
+        ),
+      ).resolves.toEqual({
+        leader: {},
+        'member-1': { 'topic-A': [1] },
+        'member-2': { 'topic-A': [0] },
+      });
+    });
+
+    it('does not assign a topic to a member that does not subscribe to it', async () => {
+      await expect(
+        assign(
+          ['topic-A', 'topic-B'],
+          [
+            encodeMember('a-member', ['topic-A']),
+            encodeMember('leader', ['topic-A', 'topic-B']),
+          ],
+        ),
+      ).resolves.toEqual({
+        'a-member': { 'topic-A': [0] },
+        leader: { 'topic-A': [1], 'topic-B': [0, 1] },
+      });
+      expect(fetchMetadata).not.toHaveBeenCalled();
+    });
+
+    it('still assigns the topics of the leader when it cannot get the metadata of the others', async () => {
+      fetchMetadata.mockRejectedValue(new Error('Not authorized'));
+
+      await expect(
+        assign(
+          ['topic-A'],
+          [
+            encodeMember('leader', ['topic-A']),
+            encodeMember('member', ['topic-A', 'topic-B']),
+          ],
+        ),
+      ).resolves.toEqual({
+        leader: { 'topic-A': [0] },
+        member: { 'topic-A': [1], 'topic-B': [] },
+      });
+    });
+
+    it('assigns the topics of the leader to a member whose metadata cannot be decoded', async () => {
+      await expect(
+        assign(
+          ['topic-A'],
+          [
+            encodeMember('leader', ['topic-A']),
+            { memberId: 'member', memberMetadata: Buffer.alloc(0) },
+          ],
+        ),
+      ).resolves.toEqual({
+        leader: { 'topic-A': [0] },
+        member: { 'topic-A': [1] },
+      });
+    });
+  });
+
   describe('protocol', () => {
     it('returns the assigner name and metadata', async () => {
       // set previous assignments
