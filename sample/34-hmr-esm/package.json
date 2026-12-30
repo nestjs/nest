@@ -11,6 +11,7 @@
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
+    "prestart:dev:hmr": "rimraf dist",
     "start:dev:hmr": "nest build --builder rspack --rspackPath rspack-hmr.config.cjs --watch",
     "start:prod": "node dist/main",
     "lint": "oxlint src --fix",

@@ -10,8 +10,6 @@ module.exports = function (options, rspack) {
     output: {
       filename: 'main.cjs',
       hotUpdateChunkFilename: '[id].[fullhash].hot-update.cjs',
-      // Otherwise, the application loads hot updates left over from an earlier run.
-      clean: true,
     },
     externals: [
       nodeExternals({
