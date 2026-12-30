@@ -1,6 +1,14 @@
 import { Logger } from '@nestjs/common';
 import type { MockInstance } from 'vitest';
-import { EMPTY, lastValueFrom, of, throwError, toArray } from 'rxjs';
+import {
+  concat,
+  EMPTY,
+  lastValueFrom,
+  of,
+  Subject,
+  throwError,
+  toArray,
+} from 'rxjs';
 import { RpcProxy } from '../../context/rpc-proxy.js';
 import { BaseRpcExceptionFilter } from '../../exceptions/base-rpc-exception-filter.js';
 import { KafkaRetriableException } from '../../exceptions/kafka-retriable-exception.js';
@@ -17,6 +25,94 @@ describe('RpcProxy', () => {
   });
 
   describe('create', () => {
+    describe('when the observable emits promises', () => {
+      const flush = () => new Promise(resolve => setImmediate(resolve));
+
+      it('should emit their values in the order of the promises', async () => {
+        let resolveFirst!: (value: string) => void;
+        const first = new Promise<string>(resolve => (resolveFirst = resolve));
+        const proxy = routerProxy.create(
+          async () => of(first, 'second', Promise.resolve('third'), 'fourth'),
+          handler,
+        );
+
+        const values = lastValueFrom((await proxy()).pipe(toArray()));
+        await flush();
+        resolveFirst('first');
+
+        expect(await values).toEqual(['first', 'second', 'third', 'fourth']);
+      });
+
+      it('should hand a rejection to the exception filters once it is its turn', async () => {
+        const handle = vi.spyOn(handler, 'handle').mockReturnValue(EMPTY);
+        const error = new RpcException('order not found');
+        const source$ = new Subject<unknown>();
+        const proxy = routerProxy.create(async () => source$, handler);
+        const emitted: unknown[] = [];
+        (await proxy()).subscribe(value => emitted.push(value));
+
+        let resolveFirst!: (value: string) => void;
+        source$.next(new Promise(resolve => (resolveFirst = resolve)));
+        source$.next(Promise.reject(error));
+        source$.next('third');
+        await flush();
+        expect(handle).not.toHaveBeenCalled();
+
+        resolveFirst('first');
+        await flush();
+        expect(emitted).toEqual(['first']);
+        expect(handle).toHaveBeenCalledExactlyOnceWith(
+          error,
+          expect.anything(),
+          false,
+        );
+        expect(source$.observed).toBe(false);
+      });
+
+      it('should emit the values that precede an error of the observable', async () => {
+        const handle = vi.spyOn(handler, 'handle').mockReturnValue(EMPTY);
+        const proxy = routerProxy.create(
+          async () =>
+            concat(
+              of(Promise.resolve('first')),
+              throwError(() => new RpcException('test')),
+            ),
+          handler,
+        );
+
+        const values = (await proxy()).pipe(toArray());
+
+        expect(await lastValueFrom(values)).toEqual(['first']);
+        expect(handle).toHaveBeenCalledOnce();
+      });
+
+      it('should emit a value right away once no promise is pending', async () => {
+        const source$ = new Subject<unknown>();
+        const proxy = routerProxy.create(async () => source$, handler);
+        const emitted: unknown[] = [];
+        (await proxy()).subscribe(value => emitted.push(value));
+
+        source$.next(Promise.resolve('first'));
+        await flush();
+        source$.next('second');
+
+        expect(emitted).toEqual(['first', 'second']);
+      });
+
+      it('should pass the promises on when told not to resolve them', async () => {
+        const promise = Promise.resolve('value');
+        const proxy = routerProxy.create(
+          async () => of(promise),
+          handler,
+          false,
+          false,
+        );
+
+        const [value] = await lastValueFrom((await proxy()).pipe(toArray()));
+        expect(value).toBe(promise);
+      });
+    });
+
     it('should method return thunk', async () => {
       const proxy = routerProxy.create(async data => of(true), handler);
       expect(typeof proxy === 'function').toBe(true);

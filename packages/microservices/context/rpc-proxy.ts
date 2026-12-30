@@ -9,6 +9,7 @@ import { catchError, mergeMap } from 'rxjs/operators';
 import { BaseRpcExceptionFilter } from '../exceptions/base-rpc-exception-filter.js';
 import { RpcException } from '../exceptions/rpc-exception.js';
 import { RpcExceptionsHandler } from '../exceptions/rpc-exceptions-handler.js';
+import { resolvePromises } from '../utils/resolve-promises.utils.js';
 import { ExecutionContextHost } from '@nestjs/core/internal';
 
 const defaultExceptionFilter = new BaseRpcExceptionFilter();
@@ -35,22 +36,29 @@ export class RpcProxy {
     targetCallback: (...args: unknown[]) => Promise<Observable<any>>,
     exceptionsHandler: RpcExceptionsHandler,
     reportUnhandledErrors = false,
+    shouldResolvePromises = true,
   ): (...args: unknown[]) => Promise<Observable<unknown>> {
     return async (...args: unknown[]) => {
       try {
         const result = await targetCallback(...args);
-        return !isObservable(result)
-          ? result
-          : result.pipe(
-              catchError(error =>
-                this.handleStreamError(
-                  exceptionsHandler,
-                  args,
-                  error,
-                  reportUnhandledErrors,
-                ),
-              ),
-            );
+        if (!isObservable(result)) {
+          return result;
+        }
+        // Ahead of the filters, so that they handle a rejection as they handle
+        // any other error of the stream
+        const stream$ = shouldResolvePromises
+          ? result.pipe(resolvePromises())
+          : result;
+        return stream$.pipe(
+          catchError(error =>
+            this.handleStreamError(
+              exceptionsHandler,
+              args,
+              error,
+              reportUnhandledErrors,
+            ),
+          ),
+        );
       } catch (error) {
         // A filter that throws or rejects here rejects the handler promise,
         // which the transport answers as an unknown error and logs
