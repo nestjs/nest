@@ -140,10 +140,10 @@ export class DiscoveryService {
     methodKey?: string,
   ): T extends DiscoverableDecorator<infer R> ? R | undefined : T | undefined {
     if (methodKey) {
-      return Reflect.getMetadata(
-        decorator.KEY,
-        instanceWrapper.instance[methodKey],
-      );
+      const method = instanceWrapper.instance?.[methodKey];
+      return isFunction(method)
+        ? Reflect.getMetadata(decorator.KEY, method)
+        : undefined!;
     }
 
     // A mixin helper can overwrite the "constructor" of the instance's

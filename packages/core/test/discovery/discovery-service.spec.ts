@@ -493,13 +493,20 @@ describe('DiscoveryService', () => {
         instance,
       });
 
-      const metadata = discoveryService.getMetadataByDecorator(
-        TestDecorator,
-        wrapper,
-        'existingMethod', // Use existing method to avoid undefined reference error
-      );
-
-      expect(metadata).toBeUndefined();
+      expect(
+        discoveryService.getMetadataByDecorator(
+          TestDecorator,
+          wrapper,
+          'missing',
+        ),
+      ).toBeUndefined();
+      expect(
+        discoveryService.getMetadataByDecorator(
+          TestDecorator,
+          wrapper,
+          'existingMethod',
+        ),
+      ).toBeUndefined();
     });
 
     it('should use metatype when instance.constructor is undefined', () => {
@@ -548,6 +555,13 @@ describe('DiscoveryService', () => {
       );
 
       expect(metadata).toEqual({ test: 'value' });
+      expect(
+        discoveryService.getMetadataByDecorator(
+          TestDecorator,
+          wrapper,
+          'onOrder',
+        ),
+      ).toBeUndefined();
     });
 
     it('should return undefined for value providers that have no class', async () => {
