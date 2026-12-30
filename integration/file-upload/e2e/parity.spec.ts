@@ -240,6 +240,31 @@ describe('File upload: Express (multer), Fastify and Node parity', () => {
       expect(res.body.file.originalname).toBe('a"b\nc.txt');
     });
 
+    it.each([
+      ['image/png', 'image/png'],
+      ['image/svg+xml', 'image/svg+xml'],
+      ['Image/PNG', 'image/png'],
+      ['image/png; charset=utf-8', 'image/png'],
+      ['image/png ; charset=utf-8', 'image/png'],
+      ['text/html image/png', 'text/plain'],
+      ['text/html,image/png', 'text/plain'],
+      ['image', 'text/plain'],
+    ])('should report a file sent as "%s" as %s', async (sent, mimetype) => {
+      const boundary = '----nestboundary';
+      const res = await expectParity(http =>
+        http
+          .post('/single')
+          .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+          .send(
+            `--${boundary}\r\n` +
+              'Content-Disposition: form-data; name="avatar"; filename="a.bin"\r\n' +
+              `Content-Type: ${sent}\r\n\r\nhello\r\n` +
+              `--${boundary}--\r\n`,
+          ),
+      );
+      expect(res.body.file.mimetype).toBe(mimetype);
+    });
+
     it('should reject a file whose name holds a NUL character', async () => {
       const boundary = '----nestboundary';
       const nulPart = (name: string) =>

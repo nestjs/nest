@@ -55,6 +55,22 @@ describe('FileInterceptor', () => {
       expect(req.file.originalname).toBe('a"b\nc\r.txt');
     });
 
+    it.each([
+      ['image/png', 'image/png'],
+      ['image/svg+xml', 'image/svg+xml'],
+      ['application/vnd.ms-excel', 'application/vnd.ms-excel'],
+      ['image/png ', 'image/png'],
+      ['text/html image/png', 'text/plain'],
+      ['text/html,image/png', 'text/plain'],
+      ['image/png/x', 'text/plain'],
+      ['image', 'text/plain'],
+    ])('should report the type %j as %j', async (mimetype, expected) => {
+      const target = new (FileInterceptor('avatar'))();
+      const req = createFakeRequest([{ ...file('avatar'), mimetype }]);
+      await target.intercept(createContext(req), handler);
+      expect(req.file.mimetype).toBe(expected);
+    });
+
     it('should leave req.files undefined', async () => {
       const target = new (FileInterceptor('avatar'))();
       const req = createFakeRequest([file('avatar')]);
