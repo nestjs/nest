@@ -24,14 +24,23 @@ describe('Listen (Express Application)', () => {
     expect(response).toEqual(app.getHttpServer());
   });
 
-  it('should reject if the port is not available', async () => {
-    await app.listen(3000);
+  it('should reject a busy port and only call the successful retry callback', async () => {
+    const server = await app.listen(0, '127.0.0.1');
+    const port = server.address().port;
     const secondApp = testModule.createNestApplication(
       new ExpressAdapter(express()),
     );
-    await expect(secondApp.listen(3000)).rejects.toMatchObject({
-      code: 'EADDRINUSE',
-    });
+    const callbacks: string[] = [];
+    try {
+      await expect(
+        secondApp.listen(port, '127.0.0.1', () => callbacks.push('busy')),
+      ).rejects.toMatchObject({ code: 'EADDRINUSE' });
+
+      await secondApp.listen(0, '127.0.0.1', () => callbacks.push('retry'));
+      expect(callbacks).toEqual(['retry']);
+    } finally {
+      await secondApp.close();
+    }
   });
 
   it('should reject if there is an invalid host', async () => {
