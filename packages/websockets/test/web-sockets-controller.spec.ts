@@ -589,6 +589,98 @@ describe('WebSocketsController', () => {
       expect(settled).toBe(true);
     });
 
+    describe('when a request-scoped gateway fails to resolve', () => {
+      const error = new Error('provider failed to resolve');
+      const moduleRef = { providers: new Map() } as Module;
+      let wrapper: InstanceWrapper;
+      let filter: InstanceWrapper;
+
+      beforeEach(() => {
+        wrapper = new InstanceWrapper({
+          instance: { onMessage() {} },
+          scope: Scope.REQUEST,
+        });
+        filter = new InstanceWrapper({ subtype: 'filter' } as any);
+        wrapper.addEnhancerMetadata(filter);
+        wrapper.addEnhancerMetadata(
+          new InstanceWrapper({ subtype: 'guard' } as any),
+        );
+        vi.spyOn(container, 'registerRequestProvider').mockImplementation(
+          () => undefined,
+        );
+        vi.spyOn(injector, 'loadPerContext').mockRejectedValue(error);
+      });
+
+      it('should create its filters for the context of the client', async () => {
+        const loadEnhancers = vi
+          .spyOn(injector, 'loadEnhancersPerContext')
+          .mockResolvedValue();
+        const exceptionFilter = { handle: vi.fn() };
+        const createFilters = vi
+          .spyOn(exceptionFiltersContext, 'create')
+          .mockImplementation(
+            (_instance, _callback, _moduleKey, contextId) =>
+              (contextId ? exceptionFilter : { handle: vi.fn() }) as any,
+          );
+        const client = {};
+
+        await instance.createRequestScopedHandler(
+          wrapper,
+          moduleRef,
+          'moduleKey',
+          'onMessage',
+        )(client);
+
+        const contextId = client[REQUEST_CONTEXT_ID as any];
+        expect(contextId).toBeDefined();
+        // Only the filters: a guard may need what failed to resolve
+        expect(loadEnhancers).toHaveBeenCalledExactlyOnceWith(
+          wrapper,
+          contextId,
+          wrapper,
+          [filter],
+        );
+        expect(createFilters).toHaveBeenCalledWith(
+          wrapper.instance,
+          wrapper.instance.onMessage,
+          'moduleKey',
+          contextId,
+          wrapper.id,
+        );
+        expect(exceptionFilter.handle).toHaveBeenCalledExactlyOnceWith(
+          error,
+          expect.anything(),
+        );
+      });
+
+      it('should fall back to the static filters when its filters fail to resolve', async () => {
+        vi.spyOn(injector, 'loadEnhancersPerContext').mockRejectedValue(
+          new Error('filter failed to resolve'),
+        );
+        const exceptionFilter = { handle: vi.fn() };
+        const createFilters = vi
+          .spyOn(exceptionFiltersContext, 'create')
+          .mockReturnValue(exceptionFilter as any);
+
+        await instance.createRequestScopedHandler(
+          wrapper,
+          moduleRef,
+          'moduleKey',
+          'onMessage',
+        )({});
+
+        expect(createFilters).toHaveBeenCalledExactlyOnceWith(
+          wrapper.instance,
+          wrapper.instance.onMessage,
+          'moduleKey',
+        );
+        expect(exceptionFilter.handle).toHaveBeenCalledExactlyOnceWith(
+          error,
+          expect.anything(),
+        );
+      });
+    });
+
     it('should not call the handler when a deferred load of its context fails', async () => {
       const gateway = { onMessage: vi.fn() };
       const wrapper = new InstanceWrapper({
