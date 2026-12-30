@@ -15,11 +15,15 @@ async function bootstrap() {
   await app.listen(3000);
   console.log(`Application is running on: ${await app.getUrl()}`);
 
-  if (module.hot) {
-    module.hot.accept();
-    module.hot.dispose((data: any) => {
-      data.closePromise = app.close();
-    });
-  }
+  return app;
 }
-bootstrap();
+const appPromise = bootstrap();
+
+// Accept updates right away, and not when the application has started: webpack
+// can't recover from an update that arrives before this call.
+if (module.hot) {
+  module.hot.accept();
+  module.hot.dispose((data: any) => {
+    data.closePromise = appPromise.then(app => app.close());
+  });
+}

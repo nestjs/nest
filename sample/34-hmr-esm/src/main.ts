@@ -16,11 +16,15 @@ async function bootstrap() {
   await app.listen(process.env.PORT ?? 3000);
   console.log(`Application is running on: ${await app.getUrl()}`);
 
-  if (import.meta.webpackHot) {
-    import.meta.webpackHot.accept();
-    import.meta.webpackHot.dispose(data => {
-      data.closePromise = app.close();
-    });
-  }
+  return app;
 }
-await bootstrap();
+const appPromise = bootstrap();
+
+// Accept updates right away, and not when the application has started: Rspack
+// can't recover from an update that arrives before this call.
+if (import.meta.webpackHot) {
+  import.meta.webpackHot.accept();
+  import.meta.webpackHot.dispose(data => {
+    data.closePromise = appPromise.then(app => app.close());
+  });
+}
