@@ -314,6 +314,24 @@ describe('ServerRedis', () => {
         expect(subscriber.quit).toHaveBeenCalledOnce();
       });
 
+      it('should skip unsubscribe when the subscriber is not ready', async () => {
+        const { gracefulServer, publisher, subscriber } =
+          createGracefulServer();
+        const removeAllListeners = vi.fn();
+        Object.assign(subscriber, {
+          status: 'reconnecting',
+          removeAllListeners,
+        });
+        subscriber.unsubscribe.mockImplementation(() => new Promise(() => {}));
+
+        await expect(gracefulServer.close()).resolves.toBeUndefined();
+
+        expect(subscriber.unsubscribe).not.toHaveBeenCalled();
+        expect(removeAllListeners).toHaveBeenCalledWith('message');
+        expect(publisher.quit).toHaveBeenCalledOnce();
+        expect(subscriber.quit).toHaveBeenCalledOnce();
+      });
+
       it('should close a server that never listened', async () => {
         const neverListened = new ServerRedis({ gracefulShutdown: true });
 
