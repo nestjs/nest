@@ -129,27 +129,32 @@ export class GuardsContextCreator extends ContextCreator {
     if (contextId === STATIC_CONTEXT && !inquirerId) {
       return globalGuards.concat(moduleGuards) as T;
     }
-    const scopedGuardWrappers = [
-      ...this.config.getGlobalRequestGuards(),
-      ...this.config.getModuleRequestGuards(this.moduleContext),
-    ] as InstanceWrapper[];
-    const scopedGuards = iterate(scopedGuardWrappers)
-      .map(wrapper =>
-        wrapper.getInstanceByContextId(
-          this.getContextId(contextId, wrapper),
-          inquirerId,
-        ),
-      )
-      .filter(host => !!host)
-      .map(host => {
-        // A scoped instance only exists here, once per context
-        if (host.isConstructorCalled) {
-          assertEnhancer(host.instance, 'guard');
-        }
-        return host.instance;
-      })
-      .toArray();
+    const resolveScopedGuards = (wrappers: InstanceWrapper[]) =>
+      iterate(wrappers)
+        .map(wrapper =>
+          wrapper.getInstanceByContextId(
+            this.getContextId(contextId, wrapper),
+            inquirerId,
+          ),
+        )
+        .filter(host => !!host)
+        .map(host => {
+          // A scoped instance only exists here, once per context
+          if (host.isConstructorCalled) {
+            assertEnhancer(host.instance, 'guard');
+          }
+          return host.instance;
+        })
+        .toArray();
 
-    return globalGuards.concat(moduleGuards, scopedGuards) as T;
+    // Global enhancers (static and request-scoped) run before the
+    // module-scoped ones, matching the order against `@UseGuards()`.
+    return globalGuards.concat(
+      resolveScopedGuards(this.config.getGlobalRequestGuards()) as T,
+      moduleGuards,
+      resolveScopedGuards(
+        this.config.getModuleRequestGuards(this.moduleContext),
+      ) as T,
+    ) as T;
   }
 }

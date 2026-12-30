@@ -130,30 +130,34 @@ export class InterceptorsContextCreator extends ContextCreator {
     if (contextId === STATIC_CONTEXT && !inquirerId) {
       return globalInterceptors.concat(moduleInterceptors) as T;
     }
-    const scopedInterceptorWrappers = [
-      ...this.config.getGlobalRequestInterceptors(),
-      ...this.config.getModuleRequestInterceptors(this.moduleContext),
-    ] as InstanceWrapper[];
-    const scopedInterceptors = iterate(scopedInterceptorWrappers)
-      .map(wrapper =>
-        wrapper.getInstanceByContextId(
-          this.getContextId(contextId, wrapper),
-          inquirerId,
-        ),
-      )
-      .filter(host => !!host)
-      .map(host => {
-        // A scoped instance only exists here, once per context
-        if (host.isConstructorCalled) {
-          assertEnhancer(host.instance, 'interceptor');
-        }
-        return host.instance;
-      })
-      .toArray();
+    const resolveScopedInterceptors = (wrappers: InstanceWrapper[]) =>
+      iterate(wrappers)
+        .map(wrapper =>
+          wrapper.getInstanceByContextId(
+            this.getContextId(contextId, wrapper),
+            inquirerId,
+          ),
+        )
+        .filter(host => !!host)
+        .map(host => {
+          // A scoped instance only exists here, once per context
+          if (host.isConstructorCalled) {
+            assertEnhancer(host.instance, 'interceptor');
+          }
+          return host.instance;
+        })
+        .toArray();
 
+    // Global enhancers (static and request-scoped) run before the
+    // module-scoped ones, matching the order against `@UseInterceptors()`.
     return globalInterceptors.concat(
+      resolveScopedInterceptors(
+        this.config.getGlobalRequestInterceptors(),
+      ) as T,
       moduleInterceptors,
-      scopedInterceptors,
+      resolveScopedInterceptors(
+        this.config.getModuleRequestInterceptors(this.moduleContext),
+      ) as T,
     ) as T;
   }
 }

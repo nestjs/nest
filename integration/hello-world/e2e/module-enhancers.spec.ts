@@ -211,6 +211,42 @@ class ReqOtherModule {}
 })
 class ReqScopedAppModule {}
 
+@Injectable({ scope: Scope.REQUEST })
+class RequestGlobalGuard implements CanActivate {
+  canActivate() {
+    ORDER.push('global');
+    return true;
+  }
+}
+
+@Injectable()
+class StaticModuleGuard implements CanActivate {
+  canActivate() {
+    ORDER.push('module');
+    return true;
+  }
+}
+
+@Controller('cats')
+class CatsController {
+  @Get()
+  read() {
+    return 'ok';
+  }
+}
+
+@Module({
+  controllers: [CatsController],
+  providers: [{ provide: MODULE_GUARD, useClass: StaticModuleGuard }],
+})
+class CatsModule {}
+
+@Module({
+  imports: [CatsModule],
+  providers: [{ provide: APP_GUARD, useClass: RequestGlobalGuard }],
+})
+class CatsAppModule {}
+
 const createApp = async (module: any) => {
   const moduleRef = await Test.createTestingModule({
     imports: [module],
@@ -306,6 +342,15 @@ describe('Module-scoped enhancers (MODULE_*)', () => {
         .expect('intercepted:ok');
 
       expect(ORDER).toEqual(['app', 'module', 'method']);
+    });
+
+    it('should run a request-scoped APP_GUARD before a static MODULE_GUARD', async () => {
+      app = await createApp(CatsAppModule);
+      ORDER.length = 0;
+
+      await request(app.getHttpServer()).get('/cats').expect(200).expect('ok');
+
+      expect(ORDER).toEqual(['global', 'module']);
     });
 
     it('should keep APP_GUARD global while MODULE_GUARD stays scoped', async () => {

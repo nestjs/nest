@@ -120,28 +120,33 @@ export class PipesContextCreator extends ContextCreator {
     if (contextId === STATIC_CONTEXT && !inquirerId) {
       return globalPipes.concat(modulePipes) as T;
     }
-    const scopedPipeWrappers = [
-      ...this.config.getGlobalRequestPipes(),
-      ...this.config.getModuleRequestPipes(this.moduleContext),
-    ] as InstanceWrapper[];
-    const scopedPipes = iterate(scopedPipeWrappers)
-      .map(wrapper =>
-        wrapper.getInstanceByContextId(
-          this.getContextId(contextId, wrapper),
-          inquirerId,
-        ),
-      )
-      .filter(host => !!host)
-      .map(host => {
-        // A scoped instance only exists here, once per context
-        if (host.isConstructorCalled) {
-          assertEnhancer(host.instance, 'pipe');
-        }
-        return host.instance;
-      })
-      .toArray();
+    const resolveScopedPipes = (wrappers: InstanceWrapper[]) =>
+      iterate(wrappers)
+        .map(wrapper =>
+          wrapper.getInstanceByContextId(
+            this.getContextId(contextId, wrapper),
+            inquirerId,
+          ),
+        )
+        .filter(host => !!host)
+        .map(host => {
+          // A scoped instance only exists here, once per context
+          if (host.isConstructorCalled) {
+            assertEnhancer(host.instance, 'pipe');
+          }
+          return host.instance;
+        })
+        .toArray();
 
-    return globalPipes.concat(modulePipes, scopedPipes) as T;
+    // Global enhancers (static and request-scoped) run before the
+    // module-scoped ones, matching the order against `@UsePipes()`.
+    return globalPipes.concat(
+      resolveScopedPipes(this.config.getGlobalRequestPipes()) as T,
+      modulePipes,
+      resolveScopedPipes(
+        this.config.getModuleRequestPipes(this.moduleContext),
+      ) as T,
+    ) as T;
   }
 
   public setModuleContext(context: string) {

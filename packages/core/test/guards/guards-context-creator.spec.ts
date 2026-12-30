@@ -374,6 +374,34 @@ describe('GuardsContextCreator', () => {
         expect(result).toEqual(expect.arrayContaining([moduleInstance]));
         expect(result).not.toEqual(expect.arrayContaining([otherInstance]));
       });
+      it('should order global guards before module guards, static and scoped alike', () => {
+        const globalGuard = { canActivate: () => true };
+        const moduleGuard = { canActivate: () => true };
+        const scopedGlobalWrapper = new InstanceWrapper();
+        const scopedGlobalGuard = { canActivate: () => true };
+        const scopedModuleWrapper = new InstanceWrapper();
+        const scopedModuleGuard = { canActivate: () => true };
+        applicationConfig.addGlobalGuard(globalGuard as any);
+        applicationConfig.addGlobalRequestGuard(scopedGlobalWrapper);
+        applicationConfig.addModuleGuard('test', moduleGuard as any);
+        applicationConfig.addModuleRequestGuard('test', scopedModuleWrapper);
+        vi.spyOn(
+          scopedGlobalWrapper,
+          'getInstanceByContextId',
+        ).mockImplementation(() => ({ instance: scopedGlobalGuard }) as any);
+        vi.spyOn(
+          scopedModuleWrapper,
+          'getInstanceByContextId',
+        ).mockImplementation(() => ({ instance: scopedModuleGuard }) as any);
+        guardsContextCreator['moduleContext'] = 'test';
+
+        expect(guardsContextCreator.getGlobalMetadata({ id: 3 })).toEqual([
+          globalGuard,
+          scopedGlobalGuard,
+          moduleGuard,
+          scopedModuleGuard,
+        ]);
+      });
       it('should throw when a constructed scoped guard has no "canActivate"', () => {
         class AbstractGuard {}
         const instanceWrapper = new InstanceWrapper();

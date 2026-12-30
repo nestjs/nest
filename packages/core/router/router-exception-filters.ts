@@ -63,26 +63,32 @@ export class RouterExceptionFilters extends BaseExceptionFilterContext {
       this.warnAboutScopedGlobalFilters();
       return globalFilters.concat(moduleFilters) as T;
     }
-    const scopedFilterWrappers = [
-      ...this.config.getGlobalRequestFilters(),
-      ...this.config.getModuleRequestFilters(this.moduleContext),
-    ] as InstanceWrapper[];
-    const scopedFilters = iterate(scopedFilterWrappers)
-      .map(wrapper => ({
-        wrapper,
-        host: wrapper.getInstanceByContextId(
-          this.getContextId(contextId, wrapper),
-          inquirerId,
-        ),
-      }))
-      // e.g. a request-scoped filter that the request did not instantiate
-      .filter(
-        ({ wrapper, host }) => !!host && this.isInstantiated(wrapper, host),
-      )
-      .map(({ host }) => host.instance)
-      .toArray();
+    const resolveScopedFilters = (wrappers: InstanceWrapper[]) =>
+      iterate(wrappers)
+        .map(wrapper => ({
+          wrapper,
+          host: wrapper.getInstanceByContextId(
+            this.getContextId(contextId, wrapper),
+            inquirerId,
+          ),
+        }))
+        // e.g. a request-scoped filter that the request did not instantiate
+        .filter(
+          ({ wrapper, host }) => !!host && this.isInstantiated(wrapper, host),
+        )
+        .map(({ host }) => host.instance)
+        .toArray();
 
-    return globalFilters.concat(moduleFilters, scopedFilters) as T;
+    // Global filters (static and request-scoped) come before the
+    // module-scoped ones in this list, so after the `reverse()` in
+    // `create()` the module filters handle an exception first.
+    return globalFilters.concat(
+      resolveScopedFilters(this.config.getGlobalRequestFilters()) as T,
+      moduleFilters,
+      resolveScopedFilters(
+        this.config.getModuleRequestFilters(this.moduleContext),
+      ) as T,
+    ) as T;
   }
 
   /**
