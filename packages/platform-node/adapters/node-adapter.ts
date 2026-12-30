@@ -292,6 +292,9 @@ export class NodeAdapter extends AbstractHttpAdapter<
         }
       };
       stream.once('close', onSourceClose);
+      // Not every stream sets "readableEnded" (e.g. streamx, which tar-stream
+      // uses), so a source that ended must not count as closed early.
+      stream.once('end', () => stream.removeListener('close', onSourceClose));
       stream.once('error', err => {
         stream.removeListener('close', onSourceClose);
         this.handleStreamError(body, err, response);
