@@ -445,9 +445,6 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
           return;
         }
         if (!noAck) {
-          // The caller of "send()" cannot reach the message to acknowledge it,
-          // and once "prefetchCount" replies are unacknowledged the broker
-          // stops delivering the next ones.
           channel.ack(msg);
         }
         // Whoever publishes to the reply queue chooses the correlation id, so
