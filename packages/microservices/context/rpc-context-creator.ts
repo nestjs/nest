@@ -33,7 +33,10 @@ import { PARAM_ARGS_METADATA } from '../constants.js';
 import { RpcException } from '../exceptions/index.js';
 import { RpcParamsFactory } from '../factories/rpc-params-factory.js';
 import { ExceptionFiltersContext } from './exception-filters-context.js';
-import { DEFAULT_CALLBACK_METADATA } from './rpc-metadata-constants.js';
+import {
+  DEFAULT_CALLBACK_METADATA,
+  DEFAULT_GRPC_CALLBACK_METADATA,
+} from './rpc-metadata-constants.js';
 import { RpcProxy } from './rpc-proxy.js';
 
 /**
@@ -249,6 +252,9 @@ export class RpcContextCreator {
         targetCallback,
         exceptionHandler,
         reportUnhandledErrors,
+        // The gRPC server awaits the promises itself, as it stops reading the
+        // requests of a call while its responses wait
+        defaultCallMetadata !== DEFAULT_GRPC_CALLBACK_METADATA,
       ),
     );
   }

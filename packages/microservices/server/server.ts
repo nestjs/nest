@@ -60,13 +60,6 @@ import {
 } from '@nestjs/common/internal';
 import { MESSAGES } from '@nestjs/core/internal';
 
-function internalErrorReply(): WritePacket {
-  return {
-    err: { status: 'error', message: MESSAGES.UNKNOWN_EXCEPTION_MESSAGE },
-    isDisposed: true,
-  };
-}
-
 const MAX_PACKET_ID_LENGTH = 256;
 
 // Matches every text JSON.parse() accepts. A string pattern it does not match
@@ -256,7 +249,7 @@ export abstract class Server<
         isProcessing = true;
         process.nextTick(async () => {
           while (nextIndex < dataQueue.length) {
-            let packet = dataQueue[nextIndex]!;
+            const packet = dataQueue[nextIndex]!;
             dataQueue[nextIndex++] = undefined;
             if (nextIndex === dataQueue.length) {
               dataQueue.length = 0;
@@ -265,18 +258,6 @@ export abstract class Server<
               dataQueue.copyWithin(0, nextIndex);
               dataQueue.length -= nextIndex;
               nextIndex = 0;
-            }
-            if (packet.response instanceof Promise) {
-              try {
-                packet.response = await packet.response;
-              } catch (err) {
-                this.logger.error(err);
-                subscription.unsubscribe();
-                // Drop later replies and the completion queued by finalize.
-                dataQueue.length = 0;
-                nextIndex = 0;
-                packet = internalErrorReply();
-              }
             }
             try {
               await respond(packet);
@@ -287,7 +268,13 @@ export abstract class Server<
               this.logger.error(err);
               if (packet.isDisposed && !isFallbackQueued) {
                 isFallbackQueued = true;
-                dataQueue.push(internalErrorReply());
+                dataQueue.push({
+                  err: {
+                    status: 'error',
+                    message: MESSAGES.UNKNOWN_EXCEPTION_MESSAGE,
+                  },
+                  isDisposed: true,
+                });
               }
             }
           }
@@ -298,7 +285,7 @@ export abstract class Server<
         });
       }
     };
-    const subscription = stream$
+    return stream$
       .pipe(
         catchError((err: any) => {
           scheduleOnNextTick({ err });
@@ -309,15 +296,7 @@ export abstract class Server<
           scheduleOnNextTick({ isDisposed: true });
         }),
       )
-      .subscribe((response: any) => {
-        // An async map can reject before an earlier reply has been sent.
-        // Observe the rejection now and handle it in order in the queue.
-        if (response instanceof Promise) {
-          void response.catch(() => undefined);
-        }
-        scheduleOnNextTick({ response });
-      });
-    return subscription;
+      .subscribe((response: any) => scheduleOnNextTick({ response }));
   }
 
   /**
