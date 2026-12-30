@@ -7,7 +7,10 @@ export interface FakePart {
   filename?: string;
   /** A string, or what @fastify/multipart parsed out of a JSON field. */
   value?: unknown;
-  /** Of a field: `application/json` for one the plugin parsed as JSON. */
+  /**
+   * Of a field: `application/json` for one the plugin parsed as JSON. Of a
+   * file: what precedes the parameters of its Content-Type.
+   */
   mimetype?: string;
   content?: string;
   truncated?: boolean;
@@ -100,7 +103,7 @@ export function createFakeRequest(
             fieldname: part.fieldname,
             filename: part.filename,
             encoding: '7bit',
-            mimetype: 'text/plain',
+            mimetype: part.mimetype ?? 'text/plain',
             file,
             fields: parsedFields,
           };

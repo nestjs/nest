@@ -138,12 +138,25 @@ function resetFiles(req: FastifyRequest) {
   setOnRequest(req, 'files', undefined);
 }
 
+// "type/subtype", both tokens of RFC 9110
+const MIME_TYPE_REGEX = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/;
+
+/**
+ * `@fastify/multipart` reports whatever precedes the parameters of the part's
+ * "Content-Type" as its mimetype, even if that is not a media type. Such a
+ * file gets the default type of a part, as with multer.
+ */
+function normalizeMimeType(mimetype: string): string {
+  const value = mimetype.trim();
+  return MIME_TYPE_REGEX.test(value) ? value : 'text/plain';
+}
+
 function toIncomingFile(part: MultipartPart): IncomingMultipartFile {
   const file = {
     fieldname: part.fieldname,
     originalname: decodeFormDataName(part.filename!),
     encoding: part.encoding,
-    mimetype: part.mimetype,
+    mimetype: normalizeMimeType(part.mimetype),
   } as IncomingMultipartFile;
   Object.defineProperty(file, 'stream', {
     value: part.file,
