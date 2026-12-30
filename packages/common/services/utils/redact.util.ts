@@ -23,8 +23,8 @@ export type Redactor = (value: unknown) => unknown;
  * Plain objects, arrays, class instances, errors (including `cause`,
  * `AggregateError#errors` and the `error` and `suppressed` of a
  * `SuppressedError`), `Map`s, `Set`s, `Headers`, `URLSearchParams`,
- * `FormData` and `URL`s (their username, password and search params) are
- * traversed.
+ * `FormData` and `URL`s (their username, password, search params and
+ * fragment params) are traversed.
  * Only the objects on the way to a redacted property are copied; the rest is
  * returned as is, and the input is never mutated. A circular reference is
  * replaced with `"[Circular]"` (so the objects on the cycle are copied too). An
@@ -235,7 +235,29 @@ export function createRedactor(
         'searchParams',
         url.searchParams,
       ) as URLSearchParams;
-      if (credentials.length === 0 && searchParams === url.searchParams) {
+      // A fragment can hold parameters too ("#access_token=...&token_type=
+      // Bearer", as an OAuth redirect does, or after the "?" of a hash
+      // route). A plain fragment ("#top") holds none, and is left as it is.
+      const fragment = url.hash.slice(1);
+      const queryIndex = fragment.indexOf('?');
+      const fragmentPrefix =
+        queryIndex === -1 ? '' : fragment.slice(0, queryIndex + 1);
+      const fragmentQuery =
+        queryIndex === -1 ? fragment : fragment.slice(queryIndex + 1);
+      const fragmentParams =
+        fragmentQuery &&
+        fragmentQuery.split('&').every(part => part.includes('='))
+          ? new URLSearchParams(fragmentQuery)
+          : undefined;
+      const redactedFragment = fragmentParams
+        ? visitProperty('hash', fragmentParams)
+        : undefined;
+      if (
+        credentials.length === 0 &&
+        searchParams === url.searchParams &&
+        (redactedFragment === undefined ||
+          redactedFragment === fragmentParams)
+      ) {
         return url;
       }
       const copy = new URL(url.href);
@@ -244,6 +266,15 @@ export function createRedactor(
       }
       if (searchParams !== url.searchParams) {
         copy.search = searchParams.toString();
+      }
+      if (typeof redactedFragment === 'string') {
+        copy.hash = redactedFragment;
+      } else if (
+        redactedFragment !== undefined &&
+        redactedFragment !== fragmentParams
+      ) {
+        copy.hash =
+          fragmentPrefix + (redactedFragment as URLSearchParams).toString();
       }
       return copy;
     };
