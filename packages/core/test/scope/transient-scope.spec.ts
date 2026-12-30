@@ -1,4 +1,4 @@
-import { forwardRef, Inject, Injectable, Scope } from '@nestjs/common';
+import { forwardRef, Inject, Injectable, Scope, Type } from '@nestjs/common';
 import { ContextIdFactory, INQUIRER, ModuleRef } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 
@@ -77,6 +77,103 @@ describe('Transient scope', () => {
 
       expect(service2.transient.token).toBe('some-value');
       expect(service2.transient.context).toBe(AnotherDynamicService.name);
+    });
+  });
+
+  describe('when a transient provider injects another one that injects INQUIRER', () => {
+    @Injectable({ scope: Scope.TRANSIENT })
+    class TransientLogger {
+      @Inject(INQUIRER)
+      public readonly propertyInquirer: object;
+
+      constructor(@Inject(INQUIRER) public readonly inquirer: object) {}
+    }
+
+    @Injectable({ scope: Scope.TRANSIENT })
+    class Repository {
+      @Inject()
+      public readonly propertyLogger: TransientLogger;
+
+      constructor(public readonly logger: TransientLogger) {}
+    }
+
+    @Injectable({ scope: Scope.TRANSIENT })
+    class RepositoryCache {
+      constructor(
+        public readonly repository: Repository,
+        public readonly logger: TransientLogger,
+        @Inject('FACTORY') public readonly factory: TransientLogger,
+      ) {}
+    }
+
+    @Injectable()
+    class StaticConsumer {
+      constructor(
+        public readonly logger: TransientLogger,
+        public readonly cache: RepositoryCache,
+        @Inject('FACTORY') public readonly factory: TransientLogger,
+      ) {}
+    }
+
+    @Injectable({ scope: Scope.REQUEST })
+    class RequestConsumer extends StaticConsumer {}
+
+    const compile = () =>
+      Test.createTestingModule({
+        providers: [
+          TransientLogger,
+          Repository,
+          RepositoryCache,
+          StaticConsumer,
+          RequestConsumer,
+          {
+            provide: 'FACTORY',
+            scope: Scope.TRANSIENT,
+            inject: [TransientLogger],
+            useFactory: (logger: TransientLogger) => logger,
+          },
+        ],
+      }).compile();
+
+    const expectInquirer = (logger: TransientLogger, type: Type<unknown>) => {
+      expect(logger.inquirer.constructor).toBe(type);
+      expect(logger.propertyInquirer.constructor).toBe(type);
+    };
+
+    const expectDirectConsumers = (cache: RepositoryCache) => {
+      expectInquirer(cache.logger, RepositoryCache);
+      expectInquirer(cache.repository.logger, Repository);
+      expectInquirer(cache.repository.propertyLogger, Repository);
+      // A factory has no class, so its consumer stands for it
+      expectInquirer(cache.factory, RepositoryCache);
+    };
+
+    it('should inject the direct consumer in a static provider', async () => {
+      const module = await compile();
+      const consumer = module.get(StaticConsumer);
+
+      expectInquirer(consumer.logger, StaticConsumer);
+      expectInquirer(consumer.factory, StaticConsumer);
+      expectDirectConsumers(consumer.cache);
+    });
+
+    it('should inject the direct consumer in a request-scoped provider', async () => {
+      const module = await compile();
+
+      // The next contexts reuse the metadata that the first one collects
+      for (let i = 0; i < 2; i++) {
+        const consumer = await module.resolve(RequestConsumer);
+
+        expectInquirer(consumer.logger, RequestConsumer);
+        expectInquirer(consumer.factory, RequestConsumer);
+        expectDirectConsumers(consumer.cache);
+      }
+    });
+
+    it('should inject the direct consumer in a transient provider resolved on its own', async () => {
+      const module = await compile();
+
+      expectDirectConsumers(await module.resolve(RepositoryCache));
     });
   });
 

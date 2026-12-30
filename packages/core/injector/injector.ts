@@ -102,6 +102,12 @@ interface ResolutionContext {
    * which may belong to another resolution of the same provider.
    */
   inquirerSignal?: SettlementSignal;
+  /**
+   * The class that asks for the provider, which `INQUIRER` resolves to. Unlike
+   * `inquirer`, it is not replaced with the parent inquirer when a transient
+   * provider asks for another one.
+   */
+  consumer?: InstanceWrapper;
 }
 
 /**
@@ -282,6 +288,7 @@ export class Injector {
           inquirerId,
         ),
         inquirerSignal: settlementSignal,
+        consumer: resolutionContext.consumer ?? resolutionContext.inquirer,
       };
       const callback = async (instances: unknown[], depth = 0) => {
         const properties = await this.resolveProperties(
@@ -477,6 +484,7 @@ export class Injector {
         parentInquirer,
         resolutionContext.effectiveInquirerId,
         resolutionContext.inquirerSignal,
+        resolutionContext.consumer,
       );
       return callback(deps);
     }
@@ -506,7 +514,7 @@ export class Injector {
            */
           paramBarrier.signal();
 
-          return parentInquirer && parentInquirer.instance;
+          return resolutionContext.consumer?.instance;
         }
         if (resolutionContext.inquirer?.isTransient && parentInquirer) {
           // When `inquirer` is transient too, inherit the parent inquirer
@@ -1155,6 +1163,7 @@ export class Injector {
         parentInquirer,
         resolutionContext.effectiveInquirerId,
         resolutionContext.inquirerSignal,
+        resolutionContext.consumer,
       );
     }
     const properties = this.reflectProperties(wrapper.metatype as Type<any>);
@@ -1178,7 +1187,7 @@ export class Injector {
            */
           propertyBarrier.signal();
 
-          return parentInquirer && parentInquirer.instance;
+          return resolutionContext.consumer?.instance;
         }
         const nestedResolutionContext =
           this.getStaticTransientResolutionContext(
@@ -1436,6 +1445,7 @@ export class Injector {
     parentInquirer?: InstanceWrapper,
     inquirerId?: string,
     inquirerSignal?: SettlementSignal,
+    consumer?: InstanceWrapper,
   ): Promise<any[]> {
     const loads = metadata.map(async item =>
       this.resolveScopedComponentHost(
@@ -1445,6 +1455,7 @@ export class Injector {
         parentInquirer,
         inquirerId,
         inquirerSignal,
+        consumer,
       ),
     );
     let hosts: Array<InstanceWrapper<any> | undefined>;
@@ -1492,6 +1503,7 @@ export class Injector {
     parentInquirer?: InstanceWrapper,
     inquirerId?: string,
     inquirerSignal?: SettlementSignal,
+    consumer?: InstanceWrapper,
   ): Promise<PropertyDependency[]> {
     const loads = metadata.map(async ({ wrapper: item, key }) => ({
       key,
@@ -1502,6 +1514,7 @@ export class Injector {
         parentInquirer,
         inquirerId,
         inquirerSignal,
+        consumer,
       ),
     }));
     let dependenciesHosts: Array<{
@@ -2049,7 +2062,7 @@ export class Injector {
       dependency?.isTransient &&
       inquirer?.isTransient &&
       parentInquirer &&
-      // `INQUIRER` resolves to the parent inquirer, looked up by its own id
+      // The provider `INQUIRER` resolves to is looked up by the parent inquirer
       !this.isInquirerRequest(dependency, parentInquirer)
     ) {
       const baseInquirerId =
@@ -2133,6 +2146,10 @@ export class Injector {
       ),
       // The load that waits is still the one of `inquirer`
       inquirerSignal: resolutionContext.inquirerSignal,
+      // A factory has no class, so its own consumer stands for it
+      consumer: resolutionContext.inquirer?.isNotMetatype
+        ? resolutionContext.consumer
+        : resolutionContext.inquirer,
     };
   }
 
@@ -2194,9 +2211,10 @@ export class Injector {
     parentInquirer?: InstanceWrapper,
     inquirerId?: string,
     inquirerSignal?: SettlementSignal,
+    consumer?: InstanceWrapper,
   ) {
     return this.isInquirerRequest(item, parentInquirer)
-      ? parentInquirer
+      ? consumer
       : this.resolveComponentHost(
           item.host!,
           item,
@@ -2205,6 +2223,7 @@ export class Injector {
             {
               ...this.createResolutionContext(contextId, inquirer, inquirerId),
               inquirerSignal,
+              consumer,
             },
             parentInquirer,
           ),
