@@ -317,14 +317,17 @@ describe('ServerRedis', () => {
       it('should skip unsubscribe when the subscriber is not ready', async () => {
         const { gracefulServer, publisher, subscriber } =
           createGracefulServer();
-        const disconnect = vi.fn();
-        Object.assign(subscriber, { status: 'reconnecting', disconnect });
+        const removeAllListeners = vi.fn();
+        Object.assign(subscriber, {
+          status: 'reconnecting',
+          removeAllListeners,
+        });
         subscriber.unsubscribe.mockImplementation(() => new Promise(() => {}));
 
         await expect(gracefulServer.close()).resolves.toBeUndefined();
 
         expect(subscriber.unsubscribe).not.toHaveBeenCalled();
-        expect(disconnect).toHaveBeenCalledOnce();
+        expect(removeAllListeners).toHaveBeenCalledWith('message');
         expect(publisher.quit).toHaveBeenCalledOnce();
         expect(subscriber.quit).toHaveBeenCalledOnce();
       });

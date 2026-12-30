@@ -155,8 +155,11 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
       return;
     }
     if (this.subClient.status && this.subClient.status !== 'ready') {
-      // Once reconnected, it would subscribe again and receive new messages
-      this.subClient.disconnect();
+      // Once reconnected, it would subscribe again and receive new messages.
+      // Before ioredis 6.1 "quit" after "disconnect" could wait forever
+      this.subClient.removeAllListeners(
+        this.options?.wildcards ? 'pmessage' : 'message',
+      );
       return;
     }
     try {
