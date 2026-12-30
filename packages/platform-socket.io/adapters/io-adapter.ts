@@ -2,15 +2,25 @@ import {
   AbstractWsAdapter,
   type MessageMappingProperties,
 } from '@nestjs/websockets';
-import { defer, EMPTY, fromEvent, Observable } from 'rxjs';
+import {
+  BehaviorSubject,
+  defer,
+  EMPTY,
+  firstValueFrom,
+  fromEvent,
+  merge,
+  Observable,
+} from 'rxjs';
 import {
   catchError,
   filter,
+  finalize,
   first,
   map,
   share,
   takeUntil,
 } from 'rxjs/operators';
+import type { ServerResponse } from 'http';
 import { Namespace, Server, ServerOptions, Socket } from 'socket.io';
 import { types } from 'util';
 import { type INestApplicationContext, Logger } from '@nestjs/common';
@@ -24,6 +34,8 @@ import { mergeMapBounded } from '../utils/merge-map-bounded.util.js';
 // older `@nestjs/websockets`.
 const DEFAULT_MAX_CONCURRENT_MESSAGES = 1000;
 const DEFAULT_MAX_WAITING_MESSAGES = 10000;
+const DEFAULT_GRACE_PERIOD = 10000;
+const MAX_TIMEOUT = 2_147_483_647;
 
 type IoAdapterOptions = {
   /**
@@ -42,6 +54,22 @@ type IoAdapterOptions = {
    * @default 10000
    */
   maxWaitingMessages?: number;
+  /**
+   * When `true`, `close()` refuses new connections, ignores new messages from
+   * connected clients, and waits up to `gracePeriod` milliseconds for in-flight
+   * message handlers to finish and for pending replies to be sent, before it
+   * closes the connections.
+   *
+   * @default false
+   */
+  gracefulShutdown?: boolean;
+  /**
+   * Maximum time in milliseconds to wait for in-flight message handlers and
+   * pending replies during graceful shutdown.
+   *
+   * @default 10000
+   */
+  gracePeriod?: number;
 };
 
 /**
@@ -68,7 +96,17 @@ export class IoAdapter extends AbstractWsAdapter {
   protected readonly logger = new Logger(IoAdapter.name);
   protected readonly maxConcurrentMessages: number;
   protected readonly maxWaitingMessages: number;
+  protected readonly gracefulShutdown: boolean;
+  protected readonly gracePeriod: number;
   private readonly disconnectMap = new WeakMap<Socket, Observable<any>>();
+  private readonly closingServers = new WeakSet<Server>();
+  // "engine.clients" is not enough here: it drops a connection that is closed
+  // right after a reply, while its websocket may still be sending that reply
+  private readonly trackedConnections = new Map<
+    Socket['conn'],
+    { server: Server; closed: Promise<void> }
+  >();
+  private readonly handlersInFlight$ = new BehaviorSubject(0);
 
   constructor(
     appOrHttpServer?: INestApplicationContext | object,
@@ -83,6 +121,12 @@ export class IoAdapter extends AbstractWsAdapter {
       options?.maxWaitingMessages,
       DEFAULT_MAX_WAITING_MESSAGES,
     );
+    this.gracefulShutdown = Boolean(options?.gracefulShutdown);
+    const rawGracePeriod = resolveLimit(
+      options?.gracePeriod,
+      DEFAULT_GRACE_PERIOD,
+    );
+    this.gracePeriod = Math.min(Math.max(0, rawGracePeriod), MAX_TIMEOUT);
   }
 
   public create(
@@ -333,9 +377,13 @@ export class IoAdapter extends AbstractWsAdapter {
       disconnect$ = fromEvent(socket, DISCONNECT_EVENT).pipe(share(), first());
       this.disconnectMap.set(socket, disconnect$);
     }
+    if (this.gracefulShutdown && !this.trackedConnections.has(socket.conn)) {
+      this.trackConnection(socket.conn, socket.nsp.server);
+    }
 
     handlers.forEach(({ message, callback, isAckHandledManually }) => {
       const source$ = fromEvent(socket, message).pipe(
+        filter(() => !this.isServerClosing(socket)),
         // No Socket.IO client sends a message that refers to the same binary
         // value more than once, so the client is disconnected
         filter((payload: unknown) => {
@@ -372,7 +420,7 @@ export class IoAdapter extends AbstractWsAdapter {
             // would silence that event for the client. A handler whose error
             // filter rethrows is an app bug, so the failure gets logged instead
             // of dropped silently.
-            return defer(() => transform(callback(data, ack))).pipe(
+            const handled$ = defer(() => transform(callback(data, ack))).pipe(
               filter((response: any) => !isNil(response)),
               map((response: any) => [response, ack, isAckHandledManually]),
               catchError(err => {
@@ -380,6 +428,9 @@ export class IoAdapter extends AbstractWsAdapter {
                 return EMPTY;
               }),
             );
+            return this.gracefulShutdown
+              ? this.countInFlight(handled$)
+              : handled$;
           },
           this.maxConcurrentMessages,
           undefined,
@@ -457,7 +508,22 @@ export class IoAdapter extends AbstractWsAdapter {
     client.once(DISCONNECT_EVENT, (reason: string) => callback(reason));
   }
 
+  public closeClient(client: any) {
+    if (this.isServerClosing(client)) {
+      // The connection may still have replies to deliver for other namespaces,
+      // and is closed along with the server. The socket only leaves its
+      // namespace, so that it gets no broadcasts, as no connection hook has run
+      // for it.
+      client.nsp.sockets.delete(client.id);
+      return;
+    }
+    super.closeClient(client);
+  }
+
   public async close(server: Server): Promise<void> {
+    if (this.gracefulShutdown && server.engine) {
+      await this.drainServer(server);
+    }
     if (server instanceof Server) {
       // A gateway created on the same HTTP server later may take the path
       this.releasePath(server);
@@ -476,5 +542,109 @@ export class IoAdapter extends AbstractWsAdapter {
     }
 
     return super.close(server);
+  }
+
+  private isServerClosing(socket: Socket): boolean {
+    return this.gracefulShutdown && this.closingServers.has(socket.nsp.server);
+  }
+
+  private trackConnection(connection: Socket['conn'], server: Server) {
+    const waitForClose = async () => {
+      // A connection hook may have closed it already
+      if (connection.readyState !== 'closed') {
+        await firstValueFrom(fromEvent(connection, 'close'));
+      }
+      // A websocket sends what is queued before it closes
+      const socket = connection.transport['socket'];
+      if (socket && socket.readyState !== socket.CLOSED) {
+        await firstValueFrom(fromEvent(socket, 'close'));
+      }
+    };
+    const closed = waitForClose().then(() => {
+      this.trackedConnections.delete(connection);
+    });
+    this.trackedConnections.set(connection, { server, closed });
+  }
+
+  private countInFlight<T>(handled$: Observable<T>): Observable<T> {
+    this.handlersInFlight$.next(this.handlersInFlight$.value + 1);
+    return handled$.pipe(
+      finalize(() =>
+        this.handlersInFlight$.next(this.handlersInFlight$.value - 1),
+      ),
+    );
+  }
+
+  private async drainServer(server: Server): Promise<void> {
+    this.closingServers.add(server);
+    // Polling clients may need a new HTTP connection for each request, so the
+    // HTTP server keeps listening and only handshakes are refused
+    server.engine.use((req: any, res: ServerResponse, next: () => void) => {
+      if (req._query.sid) {
+        return next();
+      }
+      res.writeHead(503);
+      res.end();
+    });
+
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<boolean>(resolve => {
+      graceTimer = setTimeout(() => resolve(true), this.gracePeriod);
+    });
+    const isTimedOut = await Promise.race([
+      this.waitForReplies(server).then(() => false),
+      timeout,
+    ]);
+    clearTimeout(graceTimer);
+    if (isTimedOut) {
+      this.logger.warn(
+        `Graceful shutdown timed out after ${this.gracePeriod}ms; closing connections with active handlers or unsent replies.`,
+      );
+    }
+  }
+
+  /**
+   * Waits for the clients of all closing servers and not only of this one, as
+   * servers on different paths can share an HTTP server, which stops with the
+   * first of them.
+   */
+  private async waitForReplies(server: Server): Promise<void> {
+    await firstValueFrom(
+      this.handlersInFlight$.pipe(filter(count => count === 0)),
+    );
+    const connections = [...this.trackedConnections].filter(([, tracked]) =>
+      this.closingServers.has(tracked.server),
+    );
+    await Promise.all(
+      connections.map(([connection]) => this.drainConnection(connection)),
+    );
+    if (this.forceCloseConnections) {
+      // close() returns early then, and the HTTP server destroys the
+      // connections, which could drop the last replies
+      server.engine.close();
+      await Promise.all(connections.map(([, tracked]) => tracked.closed));
+    }
+  }
+
+  /**
+   * An empty write buffer only means that the transport has got the packets.
+   * They are sent once it is writable again, for polling with the next poll of
+   * the client. Packets queued after that are not waited for, or steady
+   * broadcasts would use up the grace period.
+   */
+  private async drainConnection(connection: Socket['conn']): Promise<void> {
+    const { closed } = this.trackedConnections.get(connection)!;
+    if (connection['writeBuffer'].length > 0) {
+      await firstValueFrom(merge(fromEvent(connection, 'drain'), closed));
+    }
+    if (!connection.transport.writable) {
+      await firstValueFrom(
+        merge(
+          fromEvent(connection.transport, 'ready'),
+          fromEvent(connection, 'upgrade'),
+          closed,
+        ),
+      );
+    }
   }
 }

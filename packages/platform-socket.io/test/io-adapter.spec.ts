@@ -40,6 +40,16 @@ describe('IoAdapter', () => {
       expect(custom['maxConcurrentMessages']).toBe(Infinity);
       expect(custom['maxWaitingMessages']).toBe(0);
     });
+
+    it('should keep "gracePeriod" within what a timer supports', () => {
+      const getGracePeriod = (gracePeriod?: number) =>
+        new IoAdapter(undefined, { gracePeriod })['gracePeriod'];
+
+      expect(getGracePeriod()).toBe(10000);
+      expect(getGracePeriod(NaN)).toBe(10000);
+      expect(getGracePeriod(-1)).toBe(0);
+      expect(getGracePeriod(Infinity)).toBe(2_147_483_647);
+    });
   });
 
   describe('bindMessageHandlers', () => {
@@ -930,5 +940,23 @@ describe('IoAdapter', () => {
       expect(closeAdapters).toHaveLength(2);
       closeAdapters.forEach(close => expect(close).toHaveBeenCalledTimes(1));
     });
+
+    it.each([false, true])(
+      'should not close any adapter along with a namespace of such a server when "gracefulShutdown" is %s',
+      async gracefulShutdown => {
+        const custom = new IoAdapter(undefined, { gracefulShutdown });
+        const namespace = custom.createWithoutListener({
+          namespace: '/chat',
+        } as any) as Namespace;
+        const closeAdapters = [...namespace.server._nsps.values()].map(nsp =>
+          vi.spyOn(nsp.adapter, 'close'),
+        );
+
+        await custom.close(namespace as any);
+
+        expect(closeAdapters).toHaveLength(2);
+        closeAdapters.forEach(close => expect(close).not.toHaveBeenCalled());
+      },
+    );
   });
 });
