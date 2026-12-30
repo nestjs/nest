@@ -316,25 +316,27 @@ export class RouterResponseController {
     const reply = (replyBody?: unknown) =>
       this.applicationRef.reply(response, replyBody, statusCode);
 
-    if (isNil(source)) {
-      this.setWebResponseHeaders(response, webResponse);
-      return reply();
-    }
     const rawRequest = (request as any).raw ?? request;
+    const isHead = rawRequest.method === 'HEAD';
+    // An empty body would make Fastify reset Content-Length to 0 on HEAD.
+    const replyWithEmptyStream = () =>
+      reply(new StreamableFile(Readable.from([])));
+    if (isNil(source)) {
+      this.setWebResponseHeaders(response, webResponse, isHead);
+      return isHead ? replyWithEmptyStream() : reply();
+    }
     const effectiveStatus = statusCode ?? (response as any).statusCode;
     // Without a response body, a handler's generator is not even started
     // (one wrapped in a web stream is, see `startReading`).
-    // Fastify gets an empty stream rather than an empty body, which would reset
-    // the Content-Length of the Response to 0.
     if (
-      rawRequest.method === 'HEAD' ||
+      isHead ||
       effectiveStatus === HttpStatus.NO_CONTENT ||
       effectiveStatus === HttpStatus.RESET_CONTENT ||
       effectiveStatus === HttpStatus.NOT_MODIFIED
     ) {
       void cancelStreamingBody(body);
       this.setWebResponseHeaders(response, webResponse);
-      return reply(new StreamableFile(Readable.from([])));
+      return replyWithEmptyStream();
     }
 
     const iterator = runIteratorInScope(
@@ -415,11 +417,13 @@ export class RouterResponseController {
   private setWebResponseHeaders<TResponse = unknown>(
     response: TResponse,
     webResponse: Response | undefined,
+    isHeadResponse = false,
   ) {
     if (!webResponse) {
       return;
     }
-    for (const [name, value] of getWebResponseHeaders(webResponse)) {
+    const headers = getWebResponseHeaders(webResponse, isHeadResponse);
+    for (const [name, value] of headers) {
       this.applicationRef.setHeader(response, name, value);
     }
     for (const cookie of webResponse.headers.getSetCookie()) {
