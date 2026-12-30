@@ -130,7 +130,7 @@
     "light-my-request": "6.8.4",
     "lint-staged": "17.7.1",
     "mongoose": "9.13.6",
-    "mqtt": "5.18.0",
+    "mqtt": "5.18.1",
     "multer": "2.5.0",
     "mysql2": "3.27.0",
     "oxlint": "1.97.0",
