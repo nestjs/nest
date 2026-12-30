@@ -2271,6 +2271,79 @@ data: test
       request.destroy();
     });
 
+    it('should write promised events in emission order before a producer error', async () => {
+      const response = new PassThrough();
+      let release!: (event: MessageEvent) => void;
+      const first = new Promise<MessageEvent>(resolve => (release = resolve));
+      const result = concat(
+        of(first, Promise.resolve({ data: 'second' }), { data: 'third' }),
+        throwError(() => new BadRequestException('feed ended')),
+      );
+
+      const done = routerResponseController.sse(
+        result,
+        response as unknown as ServerResponse,
+        new PassThrough() as unknown as IncomingMessage,
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      release({ data: 'first' });
+      await done;
+      await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+      expect(
+        response
+          .read()
+          .toString()
+          .match(/^(?:data|event): .*$/gm),
+      ).toEqual([
+        'data: first',
+        'data: second',
+        'data: third',
+        'event: error',
+        'data: feed ended',
+      ]);
+    });
+
+    it('should handle a queued rejection after the preceding event', async () => {
+      const response = new PassThrough();
+      let release!: (event: MessageEvent) => void;
+      const first = new Promise<MessageEvent>(resolve => (release = resolve));
+      const done = routerResponseController.sse(
+        of(first, Promise.reject(new BadRequestException('lookup failed')), {
+          data: 'after',
+        }),
+        response as unknown as ServerResponse,
+        new PassThrough() as unknown as IncomingMessage,
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      release({ id: 'job-1', data: 'first' });
+      await done;
+      await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+      expect(response.read().toString()).toBe(
+        '\nid: job-1\ndata: first\n\nevent: error\ndata: lookup failed\n\n',
+      );
+    });
+
+    it('should skip an event that resolves after disconnect', async () => {
+      const response = new PassThrough();
+      let release!: (event: MessageEvent) => void;
+      const pending = new Promise<MessageEvent>(resolve => (release = resolve));
+      const toJSON = vi.fn(() => 'late');
+      const done = routerResponseController.sse(
+        of(pending),
+        response as unknown as ServerResponse,
+        new PassThrough() as unknown as IncomingMessage,
+      );
+
+      await new Promise(resolve => setImmediate(resolve));
+      response.destroy();
+      await done;
+      release({ data: { toJSON } });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(toJSON).not.toHaveBeenCalled();
+    });
+
     it('should keep the id and data emitted before a queued event is reused', async () => {
       const response = new PassThrough();
       const request = new PassThrough();
