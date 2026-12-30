@@ -234,7 +234,12 @@ export class SseStream extends Transform {
     if (
       !hasId &&
       !isCommentOnly(message) &&
-      !(options?.preserveExplicitId && this.hasExplicitId)
+      // EventSource remembers an id even when there is no data to dispatch.
+      // A retry instruction must not replace the application's cursor.
+      !(
+        this.hasExplicitId &&
+        (options?.preserveExplicitId || isNil(message.data))
+      )
     ) {
       this.lastEventId!++;
       // The generated id goes on a copy: the message can be the handler's own
@@ -259,7 +264,7 @@ export class SseStream extends Transform {
       process.nextTick(cb, err as Error);
       return;
     }
-    // A comment without an id leaves the client's last event id unchanged.
+    // A message written without an id leaves the client's cursor unchanged.
     if (hasId || event !== message) {
       this.hasExplicitId = hasId;
     }
