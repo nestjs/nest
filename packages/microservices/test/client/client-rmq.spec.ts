@@ -4,7 +4,7 @@ import { ClientRMQ } from '../../client/client-rmq.js';
 import { RMQ_DEFAULT_MAX_MESSAGE_SIZE } from '../../constants.js';
 import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
 import { MaxRmqShortStringLengthExceededException } from '../../errors/max-rmq-short-string-length-exceeded.exception.js';
-import { ReadPacket, WritePacket } from '../../interfaces/index.js';
+import { ReadPacket, RmqOptions, WritePacket } from '../../interfaces/index.js';
 import { RmqRecord } from '../../record-builders/index.js';
 
 // amqplib settles a channel close on the broker's reply, which never arrives
@@ -698,6 +698,65 @@ describe('ClientRMQ', function () {
       expect(handleCloseSpy).not.toHaveBeenCalled();
       expect(pendingCallback).not.toHaveBeenCalled();
       expect(customClient['routingMap'].size).toBe(1);
+    });
+
+    describe('acknowledgement', () => {
+      const consumeReplies = async (options: RmqOptions['options']) => {
+        const ackClient = new ClientRMQ({ replyQueue: 'replies', ...options });
+        vi.spyOn(ackClient['logger'], 'error').mockImplementation(() => {});
+        ackClient['responseEmitter'] = new EventEmitter();
+        let deliver!: (msg: any) => void;
+        const ackChannel = {
+          ack: vi.fn(),
+          consume: vi.fn((_queue, fn) => {
+            deliver = fn;
+            return Promise.resolve({});
+          }),
+        };
+        await ackClient.consumeChannel(ackChannel as any);
+        return { ackClient, ackChannel, deliver };
+      };
+      const reply = { properties: { correlationId: '1' }, content: 'content' };
+
+      it('should acknowledge a reply when "noAck" is false', async () => {
+        const { ackClient, ackChannel, deliver } = await consumeReplies({
+          noAck: false,
+        });
+        const listener = vi.fn();
+        ackClient['responseEmitter'].on('1', listener);
+
+        deliver(reply);
+
+        expect(ackChannel.ack).toHaveBeenCalledExactlyOnceWith(reply);
+        expect(listener).toHaveBeenCalledExactlyOnceWith(reply);
+      });
+
+      it('should acknowledge a reply no request waits for when "noAck" is false', async () => {
+        const { ackChannel, deliver } = await consumeReplies({ noAck: false });
+
+        deliver(reply);
+
+        expect(ackChannel.ack).toHaveBeenCalledExactlyOnceWith(reply);
+      });
+
+      it('should not acknowledge a consumer cancellation', async () => {
+        const { ackChannel, deliver } = await consumeReplies({ noAck: false });
+
+        deliver(null);
+
+        expect(ackChannel.ack).not.toHaveBeenCalled();
+      });
+
+      it.each([{ noAck: true }, {}])(
+        'should not acknowledge a reply with options %o',
+        async options => {
+          const { ackChannel, deliver } = await consumeReplies(options);
+
+          deliver(reply);
+
+          expect(ackChannel.ack).not.toHaveBeenCalled();
+        },
+      );
     });
 
     it('should ignore a message no request waits for', () => {
