@@ -55,6 +55,8 @@ import { isNil, isString } from '@nestjs/common/internal';
 
 // Topic names the broker accepts ("." and ".." are refused)
 const KAFKA_TOPIC_NAME_REGEX = /^(?!\.{1,2}$)[a-zA-Z0-9._-]{1,249}$/;
+const KAFKA_PARTITION_REGEX = /^\d+$/;
+const KAFKA_MAX_PARTITION = 2_147_483_647;
 // The errors kafkajs tells by their name and never retries: a message handler
 // that rejects with one of them stops the consumer, which is not restarted
 const KAFKA_UNRECOVERABLE_ERRORS = [
@@ -505,6 +507,13 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     if (handler?.isEventHandler || !correlationId || !replyTopic) {
       return this.handleEvent(packet.pattern, packet, kafkaContext);
     }
+    const rawHeaders = payload.message.headers;
+    if (Array.isArray(rawHeaders?.[KafkaHeaders.CORRELATION_ID])) {
+      // A rejection would make kafkajs redeliver the message forever
+      return this.logger.error(
+        `The correlation id of the message is repeated, so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
+      );
+    }
     // The sender picks the correlation id too, and every reply carries a copy
     // of it, so it is held to the limit the other transports put on an id
     try {
@@ -518,7 +527,11 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     // The sender picks the reply topic. kafkajs keeps every topic a producer
     // is asked to send to, so one it cannot encode (such as a name longer
     // than a Kafka string) would fail every later reply of the producer too.
-    if (!isString(replyTopic) || !KAFKA_TOPIC_NAME_REGEX.test(replyTopic)) {
+    if (
+      Array.isArray(rawHeaders?.[KafkaHeaders.REPLY_TOPIC]) ||
+      !isString(replyTopic) ||
+      !KAFKA_TOPIC_NAME_REGEX.test(replyTopic)
+    ) {
       return this.logger.error(
         `The reply topic of the message is not a valid topic name, so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
       );
@@ -526,6 +539,14 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     if (!this.canReplyOn(replyTopic, correlationId)) {
       return this.logger.error(
         `The reply topic of the message is one this server does not reply on, so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
+      );
+    }
+    if (
+      Array.isArray(rawHeaders?.[KafkaHeaders.REPLY_PARTITION]) ||
+      (!isNil(replyPartition) && !this.isValidReplyPartition(replyPartition))
+    ) {
+      return this.logger.error(
+        `The reply partition of the message is not a valid partition, so it cannot be answered and has been dropped. Message pattern: ${packet.pattern}`,
       );
     }
 
@@ -740,6 +761,14 @@ export class ServerKafka extends Server<never, KafkaStatus> {
       return;
     }
     outgoingMessage.partition = parseFloat(replyPartition);
+  }
+
+  private isValidReplyPartition(value: unknown): boolean {
+    return (
+      isString(value) &&
+      KAFKA_PARTITION_REGEX.test(value) &&
+      Number(value) <= KAFKA_MAX_PARTITION
+    );
   }
 
   /**

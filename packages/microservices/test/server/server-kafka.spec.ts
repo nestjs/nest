@@ -1311,6 +1311,162 @@ describe('ServerKafka', () => {
       });
     });
 
+    describe('when reply routing headers are invalid or repeated', () => {
+      const withHeaders = (
+        overrides: Record<string, Buffer | Buffer[] | undefined>,
+      ): EachMessagePayload => ({
+        ...payload,
+        message: {
+          ...message,
+          headers: { ...message.headers, ...overrides },
+        } as KafkaMessage,
+      });
+      let loggerErrorSpy: ReturnType<typeof vi.spyOn>;
+      let getPublisher: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        loggerErrorSpy = vi
+          .spyOn(untypedServer.logger, 'error')
+          .mockImplementation(() => {});
+        getPublisher = vi.spyOn(server, 'getPublisher');
+      });
+
+      it.each([
+        [
+          'non-numeric partition',
+          KafkaHeaders.REPLY_PARTITION,
+          Buffer.from('abc'),
+        ],
+        ['empty partition', KafkaHeaders.REPLY_PARTITION, Buffer.from('')],
+        ['negative partition', KafkaHeaders.REPLY_PARTITION, Buffer.from('-1')],
+        [
+          'fractional partition',
+          KafkaHeaders.REPLY_PARTITION,
+          Buffer.from('1.5'),
+        ],
+        [
+          'comma-separated partition',
+          KafkaHeaders.REPLY_PARTITION,
+          Buffer.from('0,1'),
+        ],
+        [
+          'partition with trailing text',
+          KafkaHeaders.REPLY_PARTITION,
+          Buffer.from('0abc'),
+        ],
+        [
+          'partition with whitespace',
+          KafkaHeaders.REPLY_PARTITION,
+          Buffer.from(' 0 '),
+        ],
+        [
+          'scientific notation partition',
+          KafkaHeaders.REPLY_PARTITION,
+          Buffer.from('1e2'),
+        ],
+        [
+          'partition above int32 max',
+          KafkaHeaders.REPLY_PARTITION,
+          Buffer.from('2147483648'),
+        ],
+        [
+          'repeated partition',
+          KafkaHeaders.REPLY_PARTITION,
+          [Buffer.from('0'), Buffer.from('1')],
+        ],
+        [
+          'identical repeated partition',
+          KafkaHeaders.REPLY_PARTITION,
+          [Buffer.from('0'), Buffer.from('0')],
+        ],
+        [
+          'repeated correlation id',
+          KafkaHeaders.CORRELATION_ID,
+          [Buffer.from('id-1'), Buffer.from('id-2')],
+        ],
+        [
+          'repeated reply topic',
+          KafkaHeaders.REPLY_TOPIC,
+          [Buffer.from('a.reply'), Buffer.from('b.reply')],
+        ],
+      ] as [string, KafkaHeaders, Buffer | Buffer[]][])(
+        'should log an error and drop a request with %s',
+        async (_, header, value) => {
+          const handler = vi.fn();
+          untypedServer.messageHandlers = objectToMap({ [topic]: handler });
+          const handleEventSpy = vi.spyOn(server, 'handleEvent');
+
+          await expect(
+            server.handleMessage(withHeaders({ [header]: value })),
+          ).resolves.toBeUndefined();
+
+          expect(loggerErrorSpy).toHaveBeenCalledOnce();
+          expect(handler).not.toHaveBeenCalled();
+          expect(handleEventSpy).not.toHaveBeenCalled();
+          expect(getPublisher).not.toHaveBeenCalled();
+        },
+      );
+
+      it('should not publish NO_MESSAGE_HANDLER for an invalid reply partition', async () => {
+        await server.handleMessage(
+          withHeaders({
+            [KafkaHeaders.REPLY_PARTITION]: Buffer.from('invalid'),
+          }),
+        );
+
+        expect(loggerErrorSpy).toHaveBeenCalledOnce();
+        expect(getPublisher).not.toHaveBeenCalled();
+        expect(getPublisherSpy).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['absent', undefined, null],
+        ['0', Buffer.from('0'), '0'],
+        ['2147483647', Buffer.from('2147483647'), '2147483647'],
+      ] as [string, Buffer | undefined, string | null][])(
+        'should answer a request when reply partition is %s',
+        async (_, headerValue, expected) => {
+          const handler = vi.fn();
+          untypedServer.messageHandlers = objectToMap({ [topic]: handler });
+
+          await server.handleMessage(
+            withHeaders({ [KafkaHeaders.REPLY_PARTITION]: headerValue }),
+          );
+
+          expect(loggerErrorSpy).not.toHaveBeenCalled();
+          expect(handler).toHaveBeenCalled();
+          expect(getPublisher).toHaveBeenCalledWith(
+            replyTopic,
+            expected,
+            correlationId,
+            expect.any(KafkaContext),
+          );
+        },
+      );
+
+      it('should still pass repeated routing headers to an event handler', async () => {
+        const handler = Object.assign(vi.fn(), { isEventHandler: true });
+        untypedServer.messageHandlers = objectToMap({ [topic]: handler });
+
+        await server.handleMessage(
+          withHeaders({
+            [KafkaHeaders.CORRELATION_ID]: [
+              Buffer.from('id-1'),
+              Buffer.from('id-2'),
+            ],
+            [KafkaHeaders.REPLY_PARTITION]: [
+              Buffer.from('0'),
+              Buffer.from('1'),
+            ],
+          }),
+        );
+
+        expect(loggerErrorSpy).not.toHaveBeenCalled();
+        expect(handler).toHaveBeenCalled();
+        expect(getPublisher).not.toHaveBeenCalled();
+      });
+    });
+
     it('should reply with the correlation id as text', async () => {
       const jsonCorrelationId = '{"length":200000000}';
       const getPublisher = vi.spyOn(server, 'getPublisher');
