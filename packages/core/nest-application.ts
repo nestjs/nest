@@ -15,6 +15,7 @@ import {
   type WebSocketAdapter,
 } from '@nestjs/common';
 import { iterate } from 'iterare';
+import { createRequire } from 'module';
 import type { Socket } from 'net';
 import { platform } from 'os';
 import { Server as TlsServer } from 'tls';
@@ -37,7 +38,7 @@ import { type NestApplicationOptions, Logger } from '@nestjs/common';
 import {
   type GlobalPrefixOptions,
   loadPackage,
-  loadPackageCached,
+  loadPackageSync,
   tryLoadPackage,
   addLeadingSlash,
   isFunction,
@@ -457,9 +458,11 @@ export class NestApplication
     microserviceOptions: T,
     hybridAppOptions: NestHybridApplicationOptions = {},
   ): INestMicroservice {
-    const { NestMicroservice } = loadPackageCached(
+    const { NestMicroservice } = loadPackageSync(
       '@nestjs/microservices',
       'NestFactory',
+      // Not in the cache yet when a TestingModule has created the application
+      () => createRequire(import.meta.url)('@nestjs/microservices'),
     );
     const { inheritAppConfig } = hybridAppOptions;
     const applicationConfig = inheritAppConfig
@@ -748,8 +751,8 @@ export class NestApplication
    *
    * `@nestjs/platform-express` is deliberately not preloaded here: on this path
    * the HTTP adapter has already been created (or passed in) by
-   * `NestFactory.create()` before this runs, and `TestingModule` preloads the
-   * package itself in `compile()`. Importing it here would load Express,
+   * `NestFactory.create()` before this runs, and `TestingModule` loads the
+   * package itself. Importing it here would load Express,
    * body-parser and multer into every process that uses another adapter.
    */
   public async preloadLazyPackages(): Promise<void> {
