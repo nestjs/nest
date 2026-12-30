@@ -817,13 +817,12 @@ export class ConsoleLogger implements LoggerService {
         : item;
     const toHolder = (value: object): object => {
       if (Array.isArray(value)) {
-        return value.some(hasToJSON) ? value.map(deferToJSON) : value;
+        return value.map(deferToJSON);
       }
       const record = value as Record<string, unknown>;
-      const keys = Object.keys(record);
-      return keys.some(key => hasToJSON(record[key]))
-        ? Object.fromEntries(keys.map(key => [key, deferToJSON(record[key])]))
-        : value;
+      return Object.fromEntries(
+        Object.keys(record).map(key => [key, deferToJSON(record[key])]),
+      );
     };
 
     try {

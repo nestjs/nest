@@ -1326,6 +1326,30 @@ describe('Logger', () => {
         expect(json.message).toEqual([1, { list: '[Circular]' }]);
       });
 
+      it('should read each JSON message property and array item once', () => {
+        const logger = new ConsoleLogger({ json: true });
+        const next = vi
+          .fn()
+          .mockReturnValueOnce('first')
+          .mockReturnValueOnce('second');
+        const items = Object.defineProperty([], 0, { get: next });
+        logger.log({
+          get value() {
+            return next();
+          },
+          at: new Date(0),
+          items,
+        });
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.message).toEqual({
+          value: 'first',
+          at: '1970-01-01T00:00:00.000Z',
+          items: ['second'],
+        });
+        expect(next).toHaveBeenCalledTimes(2);
+      });
+
       it('should replace circular references next to values with a toJSON()', () => {
         const logger = new ConsoleLogger({ json: true });
         const list: any[] = [new Date(0)];
