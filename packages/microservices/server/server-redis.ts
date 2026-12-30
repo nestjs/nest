@@ -151,10 +151,12 @@ export class ServerRedis extends Server<RedisEvents, RedisStatus> {
   // The connections stay open, as the handlers in flight publish their
   // replies through them.
   private async stopReceivingMessages() {
-    if (
-      !this.subClient ||
-      (this.subClient.status && this.subClient.status !== 'ready')
-    ) {
+    if (!this.subClient) {
+      return;
+    }
+    if (this.subClient.status && this.subClient.status !== 'ready') {
+      // Once reconnected, it would subscribe again and receive new messages
+      this.subClient.disconnect();
       return;
     }
     try {
