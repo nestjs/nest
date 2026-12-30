@@ -460,9 +460,10 @@ export class WebSocketsController {
 
     return async (...args: unknown[]) => {
       const [client] = args;
+      let contextId: ContextId | undefined;
 
       try {
-        const contextId = this.getContextId(
+        contextId = this.getContextId(
           client as Record<any, any>,
           isTreeDurable,
         );
@@ -492,6 +493,14 @@ export class WebSocketsController {
           instanceWrapper.id,
         )(...args);
       } catch (err) {
+        const scopedExceptionFilter =
+          contextId &&
+          (await this.createScopedExceptionFilter(
+            instanceWrapper,
+            moduleKey,
+            methodName,
+            contextId,
+          ));
         exceptionFilter ??= this.exceptionFiltersContext.create(
           instance,
           instance[methodName],
@@ -502,12 +511,53 @@ export class WebSocketsController {
         const host = new ExecutionContextHost([...args, pattern]);
         host.setType('ws');
         // Waited for, as WsProxy does for a message that failed later on
-        const pending = exceptionFilter.handle(err as Error, host);
+        const pending = (scopedExceptionFilter || exceptionFilter).handle(
+          err as Error,
+          host,
+        );
         if (pending) {
           await pending;
         }
       }
     };
+  }
+
+  /**
+   * Creates the exception filters of a gateway that failed to resolve for a
+   * message. Request-scoped and transient filters only exist per context,
+   * where they are created after the gateway, so the filters for the static
+   * context leave them out. Only the filters are created here, so that a guard
+   * or an interceptor that depends on what failed does not get in the way.
+   * When one of them fails to resolve as well, the filters for the static
+   * context are left to handle the error.
+   */
+  private async createScopedExceptionFilter(
+    instanceWrapper: InstanceWrapper<NestGateway>,
+    moduleKey: string,
+    methodName: string,
+    contextId: ContextId,
+  ): Promise<WsExceptionsHandler | undefined> {
+    const { instance } = instanceWrapper;
+    const filters = (instanceWrapper.getEnhancersMetadata() ?? []).filter(
+      enhancer => enhancer.subtype === 'filter',
+    );
+    try {
+      await this.injector.loadEnhancersPerContext(
+        instanceWrapper,
+        contextId,
+        instanceWrapper,
+        filters,
+      );
+      return this.exceptionFiltersContext.create(
+        instance,
+        instance[methodName],
+        moduleKey,
+        contextId,
+        instanceWrapper.id,
+      );
+    } catch {
+      return undefined;
+    }
   }
 
   public createRequestScopedEventHandler(
