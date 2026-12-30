@@ -719,7 +719,7 @@ export class ServerKafka extends Server<never, KafkaStatus> {
     const stringifiedError =
       typeof outgoingResponse.err === 'object'
         ? JSON.stringify(outgoingResponse.err)
-        : outgoingResponse.err;
+        : String(outgoingResponse.err);
     outgoingMessage.headers![KafkaHeaders.NEST_ERR] =
       Buffer.from(stringifiedError);
   }

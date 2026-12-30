@@ -1,11 +1,15 @@
 import { Logger } from '@nestjs/common';
 import { concat, EMPTY, of, Subject, throwError } from 'rxjs';
 import { DEFAULT_GRACE_PERIOD, NO_MESSAGE_HANDLER } from '../../constants.js';
+import { RpcProxy } from '../../context/rpc-proxy.js';
 import { KafkaContext } from '../../ctx-host/index.js';
 import { KafkaHeaders } from '../../enums/index.js';
 import { InvalidPacketIdException } from '../../errors/invalid-packet-id.exception.js';
 import { MaxPacketLengthExceededException } from '../../errors/max-packet-length-exceeded.exception.js';
-import { KafkaRetriableException } from '../../exceptions/index.js';
+import {
+  KafkaRetriableException,
+  RpcException,
+} from '../../exceptions/index.js';
 import { RpcExceptionsHandler } from '../../exceptions/rpc-exceptions-handler.js';
 import {
   EachMessagePayload,
@@ -1624,6 +1628,38 @@ describe('ServerKafka', () => {
         expect(loggerErrorSpy).toHaveBeenCalledWith(heldError);
       });
     });
+
+    it.each([
+      { error: 409, expected: '409' },
+      { error: true, expected: 'true' },
+      { error: 'conflict', expected: 'conflict' },
+      { error: { code: 409 }, expected: '{"code":409}' },
+    ])(
+      'should include the error $error from a custom filter in the Kafka reply',
+      async ({ error, expected }) => {
+        const filters = new RpcExceptionsHandler();
+        filters.setCustomFilters([
+          {
+            exceptionMetatypes: [RpcException],
+            func: () => throwError(() => error),
+          },
+        ]);
+        const handler = new RpcProxy().create(async () => {
+          throw new RpcException('conflict');
+        }, filters);
+        bindHandler(handler, { isEventHandler: false });
+
+        await server.handleMessage(payload);
+        await flushPublishes();
+
+        expect(producerSend).toHaveBeenCalledOnce();
+        const [reply] = producerSend.mock.calls[0][0].messages;
+        expect(reply.headers[KafkaHeaders.NEST_ERR]).toEqual(
+          Buffer.from(expected),
+        );
+        expect(reply.headers).toHaveProperty(KafkaHeaders.NEST_IS_DISPOSED);
+      },
+    );
 
     it('should answer with an unknown error when the exception filter fails', async () => {
       const loggerErrorSpy = vi
