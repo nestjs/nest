@@ -1,4 +1,4 @@
-import { lastValueFrom, throwError } from 'rxjs';
+import { concat, lastValueFrom, of, Subject, throwError, toArray } from 'rxjs';
 import { WsProxy } from '../../context/ws-proxy.js';
 import { WsException } from '../../errors/ws-exception.js';
 import { WsExceptionsHandler } from '../../exceptions/ws-exceptions-handler.js';
@@ -63,6 +63,73 @@ describe('WsProxy', () => {
       expect(ws.getClient()).toBe(client);
       expect(ws.getData()).toBeUndefined();
       expect(ws.getPattern()).toBe('events');
+    });
+
+    describe('when the observable emits promises', () => {
+      const flush = () => new Promise(resolve => setImmediate(resolve));
+
+      it('should emit their values in the order of the promises', async () => {
+        let resolveFirst!: (value: string) => void;
+        const first = new Promise<string>(resolve => (resolveFirst = resolve));
+        const proxy = routerProxy.create(
+          async () => of(first, 'second', Promise.resolve('third')),
+          handler,
+        );
+
+        const values = lastValueFrom((await proxy(null, null)).pipe(toArray()));
+        await flush();
+        resolveFirst('first');
+
+        expect(await values).toEqual(['first', 'second', 'third']);
+      });
+
+      it('should hand a rejection to the exception filters once it is its turn', async () => {
+        const handleSpy = vi
+          .spyOn(handler, 'handle')
+          .mockImplementation(() => {});
+        const error = new WsException('test');
+        const source$ = new Subject<unknown>();
+        const proxy = routerProxy.create(async () => source$, handler);
+        const emitted: unknown[] = [];
+        (await proxy(null, null)).subscribe((value: unknown) =>
+          emitted.push(value),
+        );
+
+        let resolveFirst!: (value: string) => void;
+        source$.next(new Promise(resolve => (resolveFirst = resolve)));
+        source$.next(Promise.reject(error));
+        source$.next('third');
+        await flush();
+        expect(handleSpy).not.toHaveBeenCalled();
+
+        resolveFirst('first');
+        await flush();
+        expect(emitted).toEqual(['first']);
+        expect(handleSpy).toHaveBeenCalledExactlyOnceWith(
+          error,
+          expect.anything(),
+        );
+        expect(source$.observed).toBe(false);
+      });
+
+      it('should emit the values that precede an error of the observable', async () => {
+        const handleSpy = vi
+          .spyOn(handler, 'handle')
+          .mockImplementation(() => {});
+        const proxy = routerProxy.create(
+          async () =>
+            concat(
+              of(Promise.resolve('first')),
+              throwError(() => new WsException('test')),
+            ),
+          handler,
+        );
+
+        const values = (await proxy(null, null)).pipe(toArray());
+
+        expect(await lastValueFrom(values)).toEqual(['first']);
+        expect(handleSpy).toHaveBeenCalledOnce();
+      });
     });
 
     describe('when an asynchronous exception filter handles the error', () => {

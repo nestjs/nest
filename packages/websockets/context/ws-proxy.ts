@@ -1,7 +1,49 @@
-import { EMPTY, from, isObservable, type Observable } from 'rxjs';
-import { catchError, ignoreElements } from 'rxjs/operators';
+import {
+  EMPTY,
+  from,
+  isObservable,
+  type Observable,
+  type ObservableInput,
+  type ObservableNotification,
+  of,
+  type OperatorFunction,
+} from 'rxjs';
+import {
+  catchError,
+  dematerialize,
+  ignoreElements,
+  map,
+  materialize,
+} from 'rxjs/operators';
 import { WsExceptionsHandler } from '../exceptions/ws-exceptions-handler.js';
+import { mergeMapBounded } from '../utils/merge-map-bounded.util.js';
 import { ExecutionContextHost } from '@nestjs/core/internal';
+
+/**
+ * Replaces each promise a stream emits, e.g. as an interceptor passes an async
+ * function to `map()`, with the value it resolves to. Values stay in order,
+ * and a rejection fails the stream once the values before it were emitted. An
+ * error of the stream waits for them too.
+ */
+function resolvePromises<T>(): OperatorFunction<T | Promise<T>, T> {
+  return source =>
+    source.pipe(
+      materialize(),
+      map((notification): ObservableInput<ObservableNotification<any>> => {
+        const { value } = notification;
+        // Handled right away: a promise that rejects while it waits for its
+        // turn would be an unhandled rejection, which ends the process
+        return value instanceof Promise
+          ? value.then(
+              resolved => ({ kind: 'N', value: resolved }),
+              error => ({ kind: 'E', error }),
+            )
+          : of(notification);
+      }),
+      mergeMapBounded(notification$ => notification$, 1),
+      dematerialize(),
+    );
+}
 
 export class WsProxy {
   private readonly keptArgs = new WeakMap<Observable<unknown>, unknown[]>();
@@ -25,6 +67,7 @@ export class WsProxy {
           index === 1 ? undefined : arg,
         );
         return result.pipe(
+          resolvePromises(),
           catchError(error => {
             const pending = this.handleError(
               exceptionsHandler,
