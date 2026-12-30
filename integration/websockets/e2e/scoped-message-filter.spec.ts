@@ -104,6 +104,17 @@ class MethodFilterGateway {
   }
 }
 
+@Catch(WsException)
+class UnscopedFilter implements ExceptionFilter {
+  catch(exception: WsException, host: ArgumentsHost) {
+    host.switchToWs().getClient<WebSocket>().close(4401, exception.message);
+  }
+}
+
+@UseFilters(UnscopedFilter)
+@WebSocketGateway()
+class UnscopedFilterGateway extends UserGateway {}
+
 @UseFilters(DependentFilter)
 @WebSocketGateway()
 class DependentFilterGateway extends UserGateway {}
@@ -191,6 +202,12 @@ describe('WebSocketGateway request scope - message resolution errors', () => {
 
   it('should run a request-scoped filter of the message handler', async () => {
     await connect(MethodFilterGateway);
+
+    expect(await pingUntilClosed()).toEqual([4401, 'Unauthorized']);
+  });
+
+  it('should still run a filter without a scope', async () => {
+    await connect(UnscopedFilterGateway);
 
     expect(await pingUntilClosed()).toEqual([4401, 'Unauthorized']);
   });
