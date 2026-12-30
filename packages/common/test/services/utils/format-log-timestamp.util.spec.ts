@@ -27,6 +27,20 @@ describe('formatLogTimestamp', () => {
     expect(formatLogTimestamp()).toBe(formatter.format(now));
   });
 
+  it('should create the formatter with the first line, and only once', async () => {
+    const DateTimeFormat = vi.spyOn(Intl, 'DateTimeFormat');
+    vi.resetModules();
+    const util =
+      await import('../../../services/utils/format-log-timestamp.util.js');
+    expect(DateTimeFormat).not.toHaveBeenCalled();
+
+    vi.setSystemTime(new Date(2026, 10, 24, 10, 15, 30));
+    util.formatLogTimestamp();
+    vi.setSystemTime(new Date(2026, 10, 24, 10, 15, 31));
+    util.formatLogTimestamp();
+    expect(DateTimeFormat).toHaveBeenCalledTimes(1);
+  });
+
   it('should format the time once for all the lines of the same second', () => {
     const format = vi.spyOn(Intl.DateTimeFormat.prototype, 'format', 'get');
 
