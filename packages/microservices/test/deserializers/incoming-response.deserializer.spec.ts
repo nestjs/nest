@@ -74,6 +74,11 @@ describe('IncomingResponseDeserializer', () => {
         expect(instance.isExternal({ id: '1', array: [1, 2, 3] })).toBe(true);
       });
 
+      it('should treat a payload that only holds a status as external', () => {
+        expect(instance.isExternal({ status: 'ok' })).toBe(true);
+        expect(instance.isExternal({ id: 42, status: 'ok' })).toBe(true);
+      });
+
       it('should treat non-objects as external', () => {
         expect(instance.isExternal(42)).toBe(true);
         expect(instance.isExternal(null)).toBe(true);

@@ -80,7 +80,8 @@ export interface MultipartLimits {
 
 /**
  * Same keys and semantics as platform-express's `MulterOptions`, so option
- * objects can be moved between adapters as-is.
+ * objects can be moved between adapters as-is. Only `defCharset`, `fileHwm`,
+ * `highWaterMark` and `streamHandler` are not supported here.
  *
  * @publicApi
  */

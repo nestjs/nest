@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Readable } from 'stream';
 import { IFile } from '../../../../common/pipes/file/interfaces/index.js';
 import { PayloadTooLargeException } from '../../../exceptions/index.js';
@@ -488,6 +491,72 @@ describe('FileTypeValidator', () => {
       expect(await fileTypeValidator.isValid(requestFile)).toBe(false);
     });
 
+    describe('when the file starts with an XML declaration', () => {
+      const createFile = (mimetype: string) =>
+        ({
+          mimetype,
+          buffer: Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+          ),
+        }) as IFile;
+
+      it.each([
+        ['image/svg+xml', 'image/svg+xml'],
+        ['text/xml', 'text/xml'],
+        [/^image\/(png|svg\+xml)$/, 'image/svg+xml'],
+        ['application/xml', 'image/svg+xml'],
+      ])(
+        'should return true for %s when fallbackToMimetype is enabled and the mimetype is %s',
+        async (fileType, mimetype) => {
+          const validator = new FileTypeValidator({
+            fileType,
+            fallbackToMimetype: true,
+          });
+
+          expect(await validator.isValid(createFile(mimetype))).toBe(true);
+        },
+      );
+
+      it('should return false when the mimetype is not an XML one', async () => {
+        const validator = new FileTypeValidator({
+          fileType: 'image/png',
+          fallbackToMimetype: true,
+        });
+
+        expect(await validator.isValid(createFile('image/png'))).toBe(false);
+      });
+
+      it('should return false when the mimetype is another XML one', async () => {
+        const validator = new FileTypeValidator({
+          fileType: 'image/svg+xml',
+          fallbackToMimetype: true,
+        });
+
+        expect(await validator.isValid(createFile('text/xml'))).toBe(false);
+      });
+
+      it('should return false when fallbackToMimetype is disabled', async () => {
+        const validator = new FileTypeValidator({ fileType: 'image/svg+xml' });
+
+        expect(await validator.isValid(createFile('image/svg+xml'))).toBe(
+          false,
+        );
+      });
+    });
+
+    it('should return false when the content is detected as another type, even if its mimetype is an XML one', async () => {
+      const validator = new FileTypeValidator({
+        fileType: 'image/svg+xml',
+        fallbackToMimetype: true,
+      });
+      const requestFile = {
+        mimetype: 'image/svg+xml',
+        buffer: Buffer.from('%PDF-1.7'),
+      } as IFile;
+
+      expect(await validator.isValid(requestFile)).toBe(false);
+    });
+
     it('should return true when no buffer is provided but fallbackToMimetype is enabled and mimetype matches', async () => {
       const fileTypeValidator = new FileTypeValidator({
         fileType: 'image/jpeg',
@@ -512,6 +581,114 @@ describe('FileTypeValidator', () => {
       } as IFile;
 
       expect(await fileTypeValidator.isValid(requestFile)).toBe(false);
+    });
+  });
+
+  describe('files saved by a disk storage', () => {
+    let directory: string;
+
+    const save = async (
+      name: string,
+      content: Buffer | string,
+      mimetype: string,
+    ): Promise<IFile> => {
+      const path = join(directory, name);
+      await writeFile(path, content);
+      return { mimetype, size: content.length, path };
+    };
+
+    beforeEach(async () => {
+      directory = await mkdtemp(join(tmpdir(), 'nest-file-type-'));
+    });
+
+    afterEach(async () => {
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    it('should return true when the content of the saved file matches the type', async () => {
+      const validator = new FileTypeValidator({ fileType: 'image/png' });
+      const file = await save('upload', pngBuffer, 'image/png');
+
+      expect(await validator.isValid(file)).toBe(true);
+    });
+
+    it('should reject a saved file whose content is not of the declared type', async () => {
+      const validator = new FileTypeValidator({ fileType: 'image/png' });
+      const file = await save('upload', pdfBuffer, 'image/png');
+
+      expect(await validator.isValid(file)).toBe(false);
+      expect(validator.buildErrorMessage(file)).toBe(
+        'Validation failed (current file type is application/pdf, expected type is image/png)',
+      );
+    });
+
+    it('should check a saved file by its mimetype when fallbackToMimetype is enabled', async () => {
+      const validator = new FileTypeValidator({
+        fileType: 'application/msword',
+        fallbackToMimetype: true,
+      });
+      // Every .doc starts with this signature, detected as "application/x-cfb"
+      const doc = Buffer.from('d0cf11e0a1b11ae1', 'hex');
+      const file = await save('upload', doc, 'application/msword');
+
+      expect(await validator.isValid(file)).toBe(true);
+    });
+
+    it('should fall back to the mimetype when the content has no known signature', async () => {
+      const validator = new FileTypeValidator({
+        fileType: 'text/csv',
+        fallbackToMimetype: true,
+      });
+      const file = await save('upload', 'a,b,c', 'text/csv');
+
+      expect(await validator.isValid(file)).toBe(true);
+    });
+
+    it('should report that the type could not be detected from the saved file', async () => {
+      const validator = new FileTypeValidator({ fileType: 'text/csv' });
+      const file = await save('upload', 'a,b,c', 'text/csv');
+
+      expect(await validator.isValid(file)).toBe(false);
+      expect(validator.buildErrorMessage(file)).toBe(
+        'Validation failed (file type could not be detected from its content; expected type is text/csv)',
+      );
+    });
+
+    it('should override the mimetype with the one detected from the saved file', async () => {
+      const validator = new FileTypeValidator({
+        fileType: 'image/png',
+        overrideMimeType: true,
+      });
+      const file = await save('upload', pngBuffer, 'image/jpeg');
+
+      expect(await validator.isValid(file)).toBe(true);
+      expect(file.mimetype).toBe('image/png');
+    });
+
+    describe('when the path cannot be read', () => {
+      const file: IFile = {
+        mimetype: 'image/png',
+        size: 1,
+        path: 'https://storage.example.com/upload.png',
+      };
+
+      it('should report that the content is not available', async () => {
+        const validator = new FileTypeValidator({ fileType: 'image/png' });
+
+        expect(await validator.isValid(file)).toBe(false);
+        expect(validator.buildErrorMessage(file)).toBe(
+          'Validation failed (file buffer is not available; file type validation could not be performed; expected type is image/png)',
+        );
+      });
+
+      it('should fall back to the mimetype when fallbackToMimetype is enabled', async () => {
+        const validator = new FileTypeValidator({
+          fileType: 'image/png',
+          fallbackToMimetype: true,
+        });
+
+        expect(await validator.isValid(file)).toBe(true);
+      });
     });
   });
 

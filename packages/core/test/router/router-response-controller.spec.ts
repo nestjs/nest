@@ -2271,6 +2271,32 @@ data: test
       request.destroy();
     });
 
+    it('should keep the id and data emitted before a queued event is reused', async () => {
+      const response = new PassThrough();
+      const request = new PassThrough();
+      const progress = new Observable<MessageEvent>(subscriber => {
+        const event = { id: '', data: '' };
+        for (const [index, state] of ['queued', 'running', 'done'].entries()) {
+          event.id = String(index + 1);
+          event.data = state;
+          subscriber.next(event);
+        }
+        subscriber.complete();
+      });
+
+      await routerResponseController.sse(
+        progress,
+        response as unknown as ServerResponse,
+        request as unknown as IncomingMessage,
+      );
+      await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+      expect(response.read().toString()).toBe(
+        '\nid: 1\ndata: queued\n\nid: 2\ndata: running\n\nid: 3\ndata: done\n\n',
+      );
+      request.destroy();
+    });
+
     it('should keep the fields of an event implemented as a class with getters', async () => {
       class TypedEvent implements MessageEvent {
         constructor(readonly data: object) {}
@@ -2756,16 +2782,20 @@ data: test
       });
 
       it.each([
-        ['42', ['id: 42']],
-        ['', ['id: ']],
-        [undefined, ['id: 1', 'id: 2']],
+        [undefined, { id: '42', data: 'order' }, ['id: 42']],
+        [undefined, { id: '', data: 'order' }, ['id: ']],
+        [undefined, { data: 'order' }, ['id: 1', 'id: 2']],
+        ['42', { comment: 'heartbeat' }, null],
+        ['42', { data: 'order' }, ['id: 1', 'id: 2']],
       ] as const)(
-        'should preserve the reconnect cursor on error after id %j',
-        async (id, ids) => {
+        'should preserve the reconnect cursor on error with Last-Event-ID %j and event %j',
+        async (cursor, event, ids) => {
           const response = new PassThrough();
-          const request = new PassThrough();
+          const request = Object.assign(new PassThrough(), {
+            headers: { 'last-event-id': cursor },
+          });
           const result = concat(
-            of({ id, data: 'order' }),
+            of(event),
             throwError(() => new BadRequestException('feed ended')),
           );
 

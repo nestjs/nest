@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import {
   randomStringGenerator,
+  isClass,
   isFunction,
   isSymbol,
 } from '@nestjs/common/internal';
@@ -24,9 +25,6 @@ const stringify = ((_stringify as any).default ?? _stringify) as unknown as (
 const UNSERIALIZABLE = JSON.stringify(
   '[unable to serialize, circular reference is too complex to analyze]',
 );
-
-const CLASS_STR = 'class ';
-const CLASS_STR_LEN = CLASS_STR.length;
 
 export class DeepHashedModuleOpaqueKeyFactory implements ModuleOpaqueKeyFactory {
   private readonly moduleIdsCache = new WeakMap<Type<unknown>, string>();
@@ -136,13 +134,12 @@ export class DeepHashedModuleOpaqueKeyFactory implements ModuleOpaqueKeyFactory 
   }
 
   private replacer(key: string, value: any) {
+    if (isClass(value)) {
+      // The source is all that tells classes without a name apart
+      return value.name || value.toString();
+    }
     if (isFunction(value)) {
-      const funcAsString = value.toString();
-      const isClass = funcAsString.slice(0, CLASS_STR_LEN) === CLASS_STR;
-      if (isClass) {
-        return value.name;
-      }
-      return funcAsString;
+      return value.toString();
     }
     if (isSymbol(value)) {
       return value.toString();

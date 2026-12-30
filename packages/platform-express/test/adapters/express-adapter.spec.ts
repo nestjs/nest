@@ -632,6 +632,23 @@ describe('ExpressAdapter', () => {
         },
       );
 
+      it.each(['get', 'head'] as const)(
+        'should answer a premature close while waiting for the first chunk (%s)',
+        async method => {
+          expressAdapter.getInstance().get('/', (_req, res) => {
+            const source = new PassThrough();
+            const file = new StreamableFile(source).setErrorLogger(() => {});
+            expressAdapter.reply(res, file);
+            source.destroy();
+          });
+
+          await request(expressAdapter.getInstance())
+            [method]('/')
+            .timeout(2000)
+            .expect(400);
+        },
+      );
+
       it.each(['image/', 'pdf', 'image/png'])(
         'should answer a source that fails with a plain-text 400 (type "%s")',
         async type => {

@@ -68,15 +68,12 @@ jobs:
             equal:
               [
                 '<< parameters.node-version >>',
-                '<< pipeline.parameters.maintenance-node-version >>',
+                '<< pipeline.parameters.active-node-version >>',
               ]
           steps:
             - run:
                 name: Test (coverage)
                 command: npm run test:cov
-            - run:
-                name: Collect coverage
-                command: npm run coverage
             - store_artifacts:
                 path: coverage
       - when:
@@ -85,7 +82,7 @@ jobs:
               equal:
                 [
                   '<< parameters.node-version >>',
-                  '<< pipeline.parameters.maintenance-node-version >>',
+                  '<< pipeline.parameters.active-node-version >>',
                 ]
           steps:
             - *run-unit-tests
@@ -162,9 +159,9 @@ workflows:
             - build
           matrix:
             parameters:
+              # Vitest does not support the maintenance version (Node.js 20)
               node-version:
                 [
-                  '<< pipeline.parameters.maintenance-node-version >>',
                   '<< pipeline.parameters.active-node-version >>',
                   '<< pipeline.parameters.current-node-version >>',
                 ]

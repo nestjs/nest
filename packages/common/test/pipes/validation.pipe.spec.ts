@@ -26,6 +26,7 @@ import { UnprocessableEntityException } from '../../exceptions/index.js';
 import { ArgumentMetadata } from '../../interfaces/index.js';
 import { ValidationError } from '../../interfaces/external/validation-error.interface.js';
 import { ValidationPipe } from '../../pipes/validation.pipe.js';
+import { Logger } from '../../services/logger.service.js';
 
 @Exclude()
 class TestModelInternal {
@@ -65,6 +66,45 @@ class TestModelNoValidation {
 }
 
 describe('ValidationPipe', () => {
+  describe('when "forbidNonWhitelisted" is set', () => {
+    let warnSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      warnSpy = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+    });
+    afterEach(() => warnSpy.mockRestore());
+
+    it('should warn that it has no effect without "whitelist"', async () => {
+      class Dto {
+        @IsString()
+        name: string;
+      }
+      const pipe = new ValidationPipe({ forbidNonWhitelisted: true });
+
+      expect(warnSpy).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining('has no effect without "whitelist: true"'),
+      );
+      await expect(
+        pipe.transform(
+          { name: 'test', isAdmin: true },
+          { type: 'body', metatype: Dto },
+        ),
+      ).resolves.toEqual({ name: 'test', isAdmin: true });
+    });
+
+    it('should not warn with "whitelist"', () => {
+      new ValidationPipe({ forbidNonWhitelisted: true, whitelist: true });
+
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('should not warn when it is turned off', () => {
+      new ValidationPipe({ forbidNonWhitelisted: false });
+
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+  });
+
   it('should retain array constraints alongside nested property errors', async () => {
     class Child {
       @IsString()

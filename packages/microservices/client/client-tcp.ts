@@ -208,6 +208,11 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
 
   public registerErrorListener(socket: TcpSocket) {
     socket.on(TcpEventsMap.ERROR, err => {
+      // A retry can run between 'error' and 'close', even from a status
+      // subscriber. It must not reuse the failed connection attempt.
+      if (this.socket === socket && !this.connectedSockets.has(socket)) {
+        this.connectionPromise = null;
+      }
       if (err.code !== ECONNREFUSED) {
         this.handleError(err);
       } else if (!this.isReplacedSocket(socket)) {
@@ -311,6 +316,17 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
       ...packet,
       pattern,
     });
-    return this.socket!.sendMessage(serializedPacket);
+    const socket = this.socket!;
+    // Read from the socket, as an overridden "createSocket()" can return one of
+    // another class. Custom sockets may ignore the optional write callback.
+    const socketClass = socket.constructor;
+    if (socketClass !== JsonSocket) {
+      return socket.sendMessage(serializedPacket);
+    }
+    return new Promise<void>((resolve, reject) => {
+      socket.sendMessage(serializedPacket, err =>
+        err ? reject(err) : resolve(),
+      );
+    });
   }
 }

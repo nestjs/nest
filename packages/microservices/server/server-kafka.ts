@@ -48,6 +48,7 @@ import {
 } from '../interfaces/index.js';
 import { KafkaRequestSerializer } from '../serializers/kafka-request.serializer.js';
 import { toPacketMetadata } from '../utils/packet-metadata.utils.js';
+import { subscribeToKafkaTopics } from '../utils/subscribe-to-kafka-topics.utils.js';
 import { Server } from './server.js';
 import { Logger } from '@nestjs/common';
 import { isNil, isString } from '@nestjs/common/internal';
@@ -284,14 +285,22 @@ export class ServerKafka extends Server<never, KafkaStatus> {
   }
 
   public async bindEvents(consumer: Consumer) {
+    const closeCount = this.closeCount;
     const registeredPatterns = [...this.messageHandlers.keys()];
     const consumerSubscribeOptions = this.options.subscribe || {};
 
     if (registeredPatterns.length > 0) {
-      await this.consumer!.subscribe({
-        ...consumerSubscribeOptions,
-        topics: registeredPatterns,
-      });
+      await subscribeToKafkaTopics(
+        consumer,
+        {
+          ...consumerSubscribeOptions,
+          topics: registeredPatterns,
+        },
+        {
+          allowAutoTopicCreation: this.options.consumer?.allowAutoTopicCreation,
+          isClosed: () => this.closeCount !== closeCount,
+        },
+      );
     }
 
     const consumerRunOptions = {

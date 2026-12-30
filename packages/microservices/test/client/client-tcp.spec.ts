@@ -446,6 +446,23 @@ describe('ClientTCP', () => {
       ]);
     });
 
+    it('should retry a refused connection before the failed socket closes', async () => {
+      const refused = Object.assign(new Error('refused'), {
+        code: ECONNREFUSED,
+      });
+      const first = client.connect();
+      socketA.netSocket.emit('error', refused);
+      await expect(first).rejects.toBe(refused);
+
+      const retry = client.connect();
+      socketA.netSocket.emit('close');
+      socketB.netSocket.emit('connect');
+
+      await expect(retry).resolves.toBeUndefined();
+      expect(client.unwrap()).toBe(socketB.netSocket);
+      expect(client.connect()).toBe(retry);
+    });
+
     it('should report the disconnection when a closed socket finishes closing', async () => {
       await connectWith(socketA);
       client.close();
@@ -573,20 +590,61 @@ describe('ClientTCP', () => {
   });
   describe('dispatchEvent', () => {
     const msg = { pattern: 'pattern', data: 'data' };
-    let sendMessageStub: ReturnType<typeof vi.fn>, internalSocket;
 
-    beforeEach(() => {
-      sendMessageStub = vi.fn();
-      internalSocket = {
-        sendMessage: sendMessageStub,
-      };
-      untypedClient.socket = internalSocket;
+    it('should reject an event when the socket write fails', async () => {
+      const transport = new JsonSocket(new NetSocket());
+      untypedClient.socket = transport;
+      const error = new Error('write failed');
+      vi.spyOn(transport, 'sendMessage').mockImplementation((_, callback) => {
+        callback?.(error);
+      });
+
+      await expect(client['dispatchEvent'](msg)).rejects.toBe(error);
     });
 
-    it('should publish packet', async () => {
-      await client['dispatchEvent'](msg);
+    it('should wait for the buffered event to be written', async () => {
+      const transport = new JsonSocket(new NetSocket());
+      untypedClient.socket = transport;
+      let flush!: () => void;
+      vi.spyOn(transport, 'sendMessage').mockImplementation((_, callback) => {
+        flush = callback!;
+      });
 
-      expect(sendMessageStub).toHaveBeenCalled();
+      const sent = vi.fn();
+      const pending = client['dispatchEvent'](msg).then(sent);
+      await Promise.resolve();
+      expect(sent).not.toHaveBeenCalled();
+      flush();
+      await pending;
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it('should still publish with a custom socket that ignores callbacks', async () => {
+      class CustomSocket extends JsonSocket {
+        sendMessage = vi.fn();
+      }
+      const custom = new ClientTCP({ socketClass: CustomSocket });
+      const transport = new CustomSocket(new NetSocket());
+      custom['socket'] = transport;
+
+      await custom['dispatchEvent'](msg);
+
+      expect(transport.sendMessage).toHaveBeenCalledWith(msg);
+    });
+
+    it('should still publish when "createSocket()" returns a socket that ignores callbacks', async () => {
+      const transport = new FakeTcpSocket();
+      class CustomClient extends ClientTCP {
+        public createSocket() {
+          return transport as unknown as TcpSocket;
+        }
+      }
+      const custom = new CustomClient({});
+      custom['socket'] = custom.createSocket();
+
+      await custom['dispatchEvent'](msg);
+
+      expect(transport.sendMessage).toHaveBeenCalledWith(msg);
     });
   });
 

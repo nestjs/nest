@@ -4,6 +4,9 @@ import { Logger } from '../services/logger.service.js';
 const MISSING_REQUIRED_DEPENDENCY = (name: string, reason: string) =>
   `The "${name}" package is missing. Please, make sure to install it to use ${reason}.`;
 
+const FAILED_REQUIRED_DEPENDENCY = (name: string, reason: string) =>
+  `The "${name}" package, required to use ${reason}, failed to load.`;
+
 const logger = new Logger('PackageLoader');
 
 /**
@@ -12,6 +15,34 @@ const logger = new Logger('PackageLoader');
  * return the module without another async import().
  */
 const packageCache = new Map<string, any>();
+
+/**
+ * Whether the package itself is not installed. One that is installed can fail
+ * to load too, e.g. when a dependency of its own is missing.
+ */
+export function isPackageMissing(packageName: string, error: any): boolean {
+  return (
+    ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'].includes(error?.code) &&
+    String(error.message).includes(`'${packageName}'`)
+  );
+}
+
+function exitWithLoadError(
+  packageName: string,
+  context: string,
+  error: any,
+): never {
+  if (isPackageMissing(packageName, error)) {
+    logger.error(MISSING_REQUIRED_DEPENDENCY(packageName, context));
+  } else {
+    logger.error(
+      FAILED_REQUIRED_DEPENDENCY(packageName, context),
+      error?.stack ?? error,
+    );
+  }
+  Logger.flush();
+  process.exit(1);
+}
 
 export async function loadPackage(
   packageName: string,
@@ -27,9 +58,7 @@ export async function loadPackage(
     packageCache.set(packageName, pkg);
     return pkg;
   } catch (e) {
-    logger.error(MISSING_REQUIRED_DEPENDENCY(packageName, context));
-    Logger.flush();
-    process.exit(1);
+    exitWithLoadError(packageName, context, e);
   }
 }
 
@@ -66,9 +95,7 @@ export function loadPackageSync(
     packageCache.set(packageName, pkg);
     return pkg;
   } catch (e) {
-    logger.error(MISSING_REQUIRED_DEPENDENCY(packageName, context));
-    Logger.flush();
-    process.exit(1);
+    exitWithLoadError(packageName, context, e);
   }
 }
 

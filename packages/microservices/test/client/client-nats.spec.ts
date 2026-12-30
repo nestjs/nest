@@ -438,6 +438,28 @@ describe('ClientNats', () => {
         });
       });
     });
+    describe('reply that only holds a status', () => {
+      it('should pass the reply as it is to the callback', async () => {
+        const foreignReply = { status: 'ok' };
+        callback = vi.fn();
+        subscription = client.createSubscriptionHandler(
+          msg,
+          callback as (packet: WritePacket) => any,
+        );
+
+        await subscription(undefined, {
+          data: JSON.stringify(foreignReply),
+          json: () => foreignReply,
+        });
+
+        expect(callback).toHaveBeenCalledTimes(1);
+        expect(callback).toHaveBeenCalledWith({
+          isDisposed: true,
+          response: foreignReply,
+          err: undefined,
+        });
+      });
+    });
     describe('reply that cannot be deserialized', () => {
       const error = new SyntaxError('Unexpected token');
       const createHandler = () => {

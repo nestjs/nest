@@ -43,8 +43,7 @@ const tlsFixtures = new URL(
 let server: http.Server | https.Server | undefined;
 let handlerError: unknown;
 
-afterEach(async () => {
-  handlerError = undefined;
+async function closeServer() {
   if (!server) {
     return;
   }
@@ -52,6 +51,11 @@ afterEach(async () => {
   server = undefined;
   closing.closeAllConnections();
   await new Promise(resolve => closing.close(resolve));
+}
+
+afterEach(async () => {
+  handlerError = undefined;
+  await closeServer();
 });
 
 // A throwing handler resets the connection, and "request()" rethrows its
@@ -68,6 +72,7 @@ function guard(handler: Handler) {
 }
 
 async function start(created: http.Server | https.Server) {
+  await closeServer();
   server = created;
   await new Promise<void>(resolve => created.listen(0, '127.0.0.1', resolve));
   return (created.address() as AddressInfo).port;
@@ -1252,10 +1257,16 @@ describe('NodeResponse', () => {
       it('should answer with a 500 when the stream fails before sending anything', async () => {
         const response = await respond((req, res) => {
           res.setHeader('Content-Length', '5');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Disposition', 'attachment');
+          res.setHeader('Cache-Control', 'no-store');
           res.send(createReadStream(join(dir, 'missing.txt')));
         });
 
         expect(response.statusCode).toBe(500);
+        expect(response.headers['content-encoding']).toBeUndefined();
+        expect(response.headers['content-disposition']).toBeUndefined();
+        expect(response.headers['cache-control']).toBe('no-store');
         expect(response.headers['content-type']).toBe(
           'text/plain; charset=utf-8',
         );
@@ -1272,11 +1283,63 @@ describe('NodeResponse', () => {
 
         const response = await respond((req, res) => {
           res.setHeader('Content-Length', '5');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Disposition', 'attachment');
+          res.setHeader('Cache-Control', 'no-store');
           res.send(source);
         });
 
         expect(response.statusCode).toBe(500);
+        expect(response.headers['content-encoding']).toBeUndefined();
+        expect(response.headers['content-disposition']).toBeUndefined();
+        expect(response.headers['cache-control']).toBe('no-store');
         expect(response.body.toString()).toBe('Internal Server Error');
+      });
+
+      for (const method of ['GET', 'HEAD']) {
+        it(`should answer ${method} with a 500 when the stream closes without ending`, async () => {
+          const response = await respond(
+            (req, res) => {
+              const source = new PassThrough();
+              res.setHeader('Content-Length', '5');
+              res.send(source);
+              source.destroy();
+            },
+            { method, signal: AbortSignal.timeout(2000) },
+          );
+
+          expect(response.statusCode).toBe(500);
+          expect(response.body.toString()).toBe(
+            method === 'HEAD' ? '' : 'Internal Server Error',
+          );
+        });
+      }
+
+      it('should send a stream that emits "close" before its data is read', async () => {
+        const response = await respond((req, res) => {
+          const source = new Readable({ read() {} });
+          res.send(source);
+          source.push('hello');
+          source.push(null);
+          source.emit('close');
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(response.body.toString()).toBe('hello');
+      });
+
+      it('should abort a partial response when the stream closes without ending', async () => {
+        const sending = respond(
+          (req, res) => {
+            const source = new PassThrough();
+            res.send(source);
+            source.write('partial');
+            setImmediate(() => source.destroy());
+          },
+          { signal: AbortSignal.timeout(2000) },
+        );
+
+        await expect(sending).rejects.toMatchObject({ code: 'ECONNRESET' });
       });
 
       it('should answer with a 500 when the stream was destroyed before send()', async () => {

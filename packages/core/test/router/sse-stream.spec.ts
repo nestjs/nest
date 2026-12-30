@@ -613,9 +613,9 @@ data: pong
         sse.writeMessage({ data: 'hello' }, noop);
       });
 
-      server.listen(() => {
+      server.listen(0, '127.0.0.1', () => {
         const es = new EventSource(
-          `http://localhost:${(server.address() as AddressInfo).port}`,
+          `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
         );
         es.onmessage = e => {
           expect(e.data).toBe('hello');

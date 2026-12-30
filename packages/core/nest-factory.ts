@@ -374,6 +374,11 @@ export class NestFactoryStatic {
       return;
     }
     const { logger, bufferLogs, autoFlushLogs, forceConsole } = options;
+    if (forceConsole && Array.isArray(logger)) {
+      // Log levels are set on the current logger, so replace it first
+      // with one that writes through the console
+      Logger.overrideLogger(new ConsoleLogger({ forceConsole: true }));
+    }
     if ((logger as boolean) !== true && !isNil(logger)) {
       Logger.overrideLogger(logger);
     } else if (forceConsole) {

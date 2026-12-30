@@ -247,6 +247,49 @@ describe('ServerKafka', () => {
         expect(disconnect).toHaveBeenCalledTimes(4);
       },
     );
+    describe('when the broker has yet to create the topics', () => {
+      const missingTopicError = Object.assign(
+        new Error('This server does not host this topic-partition'),
+        { type: 'UNKNOWN_TOPIC_OR_PARTITION' },
+      );
+
+      beforeEach(() => {
+        vi.useFakeTimers();
+        server.addHandler('topic', vi.fn() as any);
+      });
+
+      afterEach(() => vi.useRealTimers());
+
+      it('should subscribe again and start', async () => {
+        subscribe.mockRejectedValueOnce(missingTopicError);
+
+        const listening = server.listen(callback);
+        await vi.runAllTimersAsync();
+        await listening;
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith();
+        expect(subscribe).toHaveBeenCalledTimes(2);
+        expect(run).toHaveBeenCalledOnce();
+      });
+
+      it('should not subscribe again once closed', async () => {
+        subscribe.mockRejectedValue(missingTopicError);
+
+        const listening = server.listen(callback);
+        await vi.advanceTimersByTimeAsync(0);
+        untypedServer.consumer.disconnect = vi.fn();
+        untypedServer.producer.disconnect = vi.fn();
+        await server.close();
+        await vi.runAllTimersAsync();
+        await listening;
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(
+          new Error('Connection closed'),
+        );
+        expect(subscribe).toHaveBeenCalledOnce();
+        expect(run).not.toHaveBeenCalled();
+      });
+    });
     describe('when "start" throws an exception', () => {
       it('should call callback with a thrown error as an argument', async () => {
         const error = new Error('random error');

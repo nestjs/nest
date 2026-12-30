@@ -10,7 +10,8 @@ export const ip = '127.0.0.1';
 
 export function createServer(callback: (err?: any, server?: Server) => void) {
   const server = netCreateServer();
-  server.listen();
+  // A server without a host can get a port another process holds on `ip`
+  server.listen(0, ip);
 
   server.on('listening', () => {
     callback(null, server);

@@ -60,7 +60,11 @@ export default defineConfig({
       '@nestjs/platform-node': './packages/platform-node',
       '@nestjs/platform-socket.io': './packages/platform-socket.io',
     },
-    setupFiles: ['reflect-metadata'],
+    // Run the spec files in reused workers: starting a process and loading the
+    // dependencies for each file took most of the time. "vitest.setup.mts"
+    // still gives each file its own instances of the modules of this repository.
+    isolate: false,
+    setupFiles: ['reflect-metadata', './vitest.setup.mts'],
   },
   plugins: [resolveTypescriptSource()],
 });

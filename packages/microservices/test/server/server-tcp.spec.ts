@@ -1185,6 +1185,8 @@ describe('ServerTCP', () => {
         untypedServer.options.retryDelay = 3;
         const result = server.handleClose();
         expect(result).toBeDefined();
+        // Cancels the retry, which would listen on the default port
+        server.close();
       });
     });
   });

@@ -5,6 +5,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from 'fs';
 import { createRequire } from 'module';
 import { tmpdir } from 'os';
@@ -52,4 +53,20 @@ describe('package.json "exports" map', () => {
       expect(sandboxRequire(pkgPath).name).toBe(`@nestjs/${name}`);
     },
   );
+
+  it('should allow resolving the "@nestjs/common/interfaces" directory', () => {
+    const interfacesDir = join(
+      sandboxDir,
+      'node_modules',
+      '@nestjs',
+      'common',
+      'interfaces',
+    );
+    mkdirSync(interfacesDir);
+    writeFileSync(join(interfacesDir, 'index.js'), '');
+
+    expect(sandboxRequire.resolve('@nestjs/common/interfaces')).toBe(
+      join(interfacesDir, 'index.js'),
+    );
+  });
 });

@@ -1022,6 +1022,49 @@ describe('ClientKafka', () => {
       expect(run).toHaveBeenCalledOnce();
     });
 
+    describe('when the broker has yet to create the reply topics', () => {
+      const missingTopicError = Object.assign(
+        new Error('This server does not host this topic-partition'),
+        { type: 'UNKNOWN_TOPIC_OR_PARTITION' },
+      );
+
+      beforeEach(() => {
+        vi.useFakeTimers();
+        untypedClient.responsePatterns = [replyTopic];
+        untypedClient._consumer = kafkaClient.consumer();
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('should subscribe again', async () => {
+        subscribe.mockRejectedValueOnce(missingTopicError);
+
+        const binding = client.bindTopics();
+        await vi.runAllTimersAsync();
+        await binding;
+
+        expect(subscribe).toHaveBeenCalledTimes(2);
+        expect(run).toHaveBeenCalledOnce();
+      });
+
+      it('should not subscribe again once closed', async () => {
+        subscribe.mockRejectedValue(missingTopicError);
+
+        const rejection = expect(client.bindTopics()).rejects.toThrow(
+          'Connection closed',
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        await client.close();
+        await vi.runAllTimersAsync();
+        await rejection;
+
+        expect(subscribe).toHaveBeenCalledOnce();
+        expect(run).not.toHaveBeenCalled();
+      });
+    });
+
     it('should reject when close() runs while the consumer subscribes', async () => {
       let releaseSubscribe!: () => void;
       const consumer = {
