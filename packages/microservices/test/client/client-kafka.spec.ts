@@ -1,5 +1,6 @@
 import { Producer } from 'kafkajs';
 import { lastValueFrom, Observable } from 'rxjs';
+import { Logger } from '@nestjs/common';
 import { ClientKafka } from '../../client/client-kafka.js';
 import { NO_MESSAGE_HANDLER } from '../../constants.js';
 import { KafkaHeaders } from '../../enums/index.js';
@@ -1284,6 +1285,23 @@ describe('ClientKafka', () => {
           },
         });
       });
+    });
+
+    it('should log the error of a failed batch when nobody subscribes', async () => {
+      const error = new Error('broker is down');
+      const errorSpy = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      vi.spyOn(client, 'connect').mockRejectedValue(error);
+
+      client.emitBatch('order.created', { messages: [] });
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+        'Failed to send the event "order.created": broker is down',
+        error.stack,
+      );
+      errorSpy.mockRestore();
     });
 
     describe('when is connected', () => {

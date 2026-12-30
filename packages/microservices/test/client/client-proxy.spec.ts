@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'async_hooks';
-import { firstValueFrom, Observable } from 'rxjs';
+import { firstValueFrom, lastValueFrom, Observable } from 'rxjs';
+import { Logger } from '@nestjs/common';
 import { ClientProxy } from '../../client/client-proxy.js';
 import { ReadPacket, WritePacket } from '../../interfaces/index.js';
 
@@ -262,6 +263,131 @@ describe('ClientProxy', function () {
           expect(dispatchEventSpy).toHaveBeenCalledOnce();
         });
       });
+    });
+    describe('when the event cannot be sent', () => {
+      const error = new Error('broker is down');
+      const settle = () => new Promise(resolve => setImmediate(resolve));
+      let errorSpy: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        errorSpy = vi
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        vi.spyOn(client, 'connect').mockRejectedValue(error);
+      });
+
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      it('should log the error of a failed connection when nobody subscribes', async () => {
+        client.emit('order.created', { id: 1 });
+        await settle();
+
+        expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+          'Failed to send the event "order.created": broker is down',
+          error.stack,
+        );
+      });
+
+      it('should log the error of a failed dispatch when nobody subscribes', async () => {
+        vi.spyOn(client, 'connect').mockResolvedValue(undefined);
+        vi.spyOn(client as any, 'dispatchEvent').mockRejectedValue(error);
+
+        client.emit({ cmd: 'order' }, { id: 1 });
+        await settle();
+
+        expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+          'Failed to send the event "{"cmd":"order"}": broker is down',
+          error.stack,
+        );
+      });
+
+      it('should pass the error to a subscriber instead of logging it', async () => {
+        const onError = vi.fn();
+
+        client.emit('order.created', {}).subscribe({ error: onError });
+        await settle();
+
+        expect(onError).toHaveBeenCalledExactlyOnceWith(error);
+        expect(errorSpy).not.toHaveBeenCalled();
+      });
+
+      it('should not log the error when the event is awaited', async () => {
+        await expect(
+          lastValueFrom(client.emit('order.created', {})),
+        ).rejects.toBe(error);
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      });
+
+      it('should log the error when the subscriber left before the failure', async () => {
+        client.emit('order.created', {}).subscribe().unsubscribe();
+        await settle();
+
+        expect(errorSpy).toHaveBeenCalledOnce();
+      });
+
+      it('should still pass the error to a subscriber that comes after the failure', async () => {
+        const event$ = client.emit('order.created', {});
+        await settle();
+
+        await expect(lastValueFrom(event$)).rejects.toBe(error);
+      });
+
+      it('should log each failed event', async () => {
+        client.emit('order.created', {});
+        client.emit('order.paid', {});
+        await settle();
+
+        expect(errorSpy.mock.calls.map(([message]) => message)).toEqual([
+          'Failed to send the event "order.created": broker is down',
+          'Failed to send the event "order.paid": broker is down',
+        ]);
+      });
+
+      it('should not log the broker url of a failed rmq connection', async () => {
+        vi.spyOn(client, 'connect').mockRejectedValue({
+          err: error,
+          url: 'amqp://user:password@localhost',
+        });
+
+        client.emit('order.created', {});
+        await settle();
+
+        expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+          'Failed to send the event "order.created": broker is down',
+          error.stack,
+        );
+      });
+
+      it.each([
+        [
+          'an error without a message',
+          Object.assign(new AggregateError([]), { code: 'ECONNREFUSED' }),
+          'ECONNREFUSED',
+        ],
+        ['a string', 'Connection lost', 'Connection lost'],
+        ['nothing', undefined, 'undefined'],
+      ])('should log the reason when %s is thrown', async (_, err, reason) => {
+        vi.spyOn(client, 'connect').mockRejectedValue(err);
+
+        client.emit('order.created', {});
+        await settle();
+
+        expect(errorSpy.mock.calls[0][0]).toBe(
+          `Failed to send the event "order.created": ${reason}`,
+        );
+      });
+    });
+    it('should not log anything when the event is sent', async () => {
+      const errorSpy = vi.spyOn(Logger.prototype, 'error');
+
+      client.emit('order.created', {});
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(errorSpy).not.toHaveBeenCalled();
+      errorSpy.mockRestore();
     });
     it('should return Observable with error', () => {
       const err$ = client.emit(null, null);

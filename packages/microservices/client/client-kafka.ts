@@ -1,10 +1,4 @@
-import {
-  throwError as _throw,
-  connectable,
-  defer,
-  Observable,
-  Subject,
-} from 'rxjs';
+import { throwError as _throw, defer, Observable } from 'rxjs';
 import { mergeMap } from 'rxjs/operators';
 import {
   KAFKA_DEFAULT_BROKER,
@@ -48,6 +42,7 @@ import {
   KafkaRequestSerializer,
 } from '../serializers/kafka-request.serializer.js';
 import { hasPacketMetadata } from '../utils/packet-metadata.utils.js';
+import { sendEvent } from '../utils/send-event.utils.js';
 import { subscribeToKafkaTopics } from '../utils/subscribe-to-kafka-topics.utils.js';
 import { ClientProxy } from './client-proxy.js';
 import { Logger } from '@nestjs/common';
@@ -453,12 +448,7 @@ export class ClientKafka
     const source = defer(async () => this.connect()).pipe(
       mergeMap(() => this.dispatchBatchEvent(this.createPacket(pattern, data))),
     );
-    const connectableSource = connectable(source, {
-      connector: () => new Subject(),
-      resetOnDisconnect: false,
-    });
-    connectableSource.connect();
-    return connectableSource;
+    return sendEvent(pattern, source);
   }
 
   public commitOffsets(

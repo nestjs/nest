@@ -1,14 +1,12 @@
 import { randomUUID } from 'crypto';
 import {
   throwError as _throw,
-  connectable,
   defer,
   fromEvent,
   merge,
   Observable,
   Observer,
   ReplaySubject,
-  Subject,
 } from 'rxjs';
 import { distinctUntilChanged, map, mergeMap, take } from 'rxjs/operators';
 import { IncomingResponseDeserializer } from '../deserializers/incoming-response.deserializer.js';
@@ -31,6 +29,7 @@ import { ProducerSerializer } from '../interfaces/serializer.interface.js';
 import { IdentitySerializer } from '../serializers/identity.serializer.js';
 import { transformPatternToRoute } from '../utils/index.js';
 import { observeInSubscriberContext } from '../utils/observe-in-subscriber-context.utils.js';
+import { sendEvent } from '../utils/send-event.utils.js';
 import { isNil } from '@nestjs/common/internal';
 
 /**
@@ -121,12 +120,7 @@ export abstract class ClientProxy<
     const source = defer(async () => this.connect()).pipe(
       mergeMap(() => this.dispatchEvent(this.createPacket(pattern, data))),
     );
-    const connectableSource = connectable(source, {
-      connector: () => new Subject(),
-      resetOnDisconnect: false,
-    });
-    connectableSource.connect();
-    return connectableSource;
+    return sendEvent(pattern, source);
   }
 
   /**
