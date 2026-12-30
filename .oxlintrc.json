@@ -15,5 +15,25 @@
     "typescript/no-explicit-any": "off",
     "typescript/no-non-null-asserted-optional-chain": "warn",
     "typescript/no-require-imports": "off"
-  }
+  },
+  "overrides": [
+    {
+      "files": ["packages/**/*.ts"],
+      "excludeFiles": ["packages/*/test/**", "packages/platform-node/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "http",
+                "allowTypeImports": true,
+                "message": "An ES import of \"http\" makes Node.js load undici at startup. Use process.getBuiltinModule('http') instead."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
 }

@@ -9,9 +9,9 @@ import {
   Logger,
   Optional,
 } from '@nestjs/common';
-import { STATUS_CODES } from 'http';
 import { AbstractHttpAdapter } from '../adapters/index.js';
 import { MESSAGES } from '../constants.js';
+import { getHttpModule } from '../helpers/get-http-module.js';
 import { HttpAdapterHost } from '../helpers/http-adapter-host.js';
 import { isFunction, isObject } from '@nestjs/common/internal';
 
@@ -187,7 +187,8 @@ export class BaseExceptionFilter<T = any> implements ExceptionFilter<T> {
     // "http-errors" sets "expose" to false when the message must not
     // reach the client (5xx errors, file system errors from "send")
     return err.expose === false
-      ? (STATUS_CODES[err.statusCode] ?? MESSAGES.UNKNOWN_EXCEPTION_MESSAGE)
+      ? (getHttpModule().STATUS_CODES[err.statusCode] ??
+          MESSAGES.UNKNOWN_EXCEPTION_MESSAGE)
       : err.message;
   }
 }

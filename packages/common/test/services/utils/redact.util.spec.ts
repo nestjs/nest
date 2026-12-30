@@ -9,6 +9,37 @@ describe('createRedactor', () => {
     expect(createRedactor(['', ' . '])).toBeUndefined();
   });
 
+  it('should not read the classes of the fetch API when it is loaded', async () => {
+    // Node.js loads undici on the first access to any of them
+    const read: string[] = [];
+    const classes = { Headers, FormData };
+    const names = Object.keys(classes) as (keyof typeof classes)[];
+    const descriptors = names.map(name =>
+      Object.getOwnPropertyDescriptor(globalThis, name)!,
+    );
+    names.forEach(name =>
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        get: () => {
+          read.push(name);
+          return classes[name];
+        },
+      }),
+    );
+    try {
+      vi.resetModules();
+      const util = await import('../../../services/utils/redact.util.js');
+      expect(read).toEqual([]);
+
+      util.createRedactor(['password'])!(new classes.Headers());
+      expect(read).toEqual(names);
+    } finally {
+      names.forEach((name, i) =>
+        Object.defineProperty(globalThis, name, descriptors[i]),
+      );
+    }
+  });
+
   describe('key names', () => {
     it('should redact a key at any depth', () => {
       expect(

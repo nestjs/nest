@@ -337,14 +337,12 @@ type EntryList = Headers | URLSearchParams | FormData;
  * properties, so that a copy must be built through their API. They are
  * printed with their entries, as `Map`s are.
  */
-const ENTRY_LIST_TYPES: (new () => EntryList)[] = [
-  Headers,
-  URLSearchParams,
-  FormData,
-];
+let entryListTypes: (new () => EntryList)[] | undefined;
 
 function getEntryListType(value: object): (new () => EntryList) | undefined {
-  return ENTRY_LIST_TYPES.find(type => value instanceof type);
+  // Not read before it is needed, as Node.js then loads its whole fetch API
+  entryListTypes ??= [Headers, URLSearchParams, FormData];
+  return entryListTypes.find(type => value instanceof type);
 }
 
 /**

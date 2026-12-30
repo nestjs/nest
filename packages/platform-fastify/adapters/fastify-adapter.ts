@@ -40,7 +40,7 @@ import {
 } from 'fastify';
 import Reply from 'fastify/lib/reply.js';
 import fastifySymbols from 'fastify/lib/symbols.js';
-import * as http from 'http';
+import type * as http from 'http';
 import * as http2 from 'http2';
 import * as https from 'https';
 import { contentType as lookupContentType } from 'mime-types';
@@ -91,6 +91,9 @@ import {
   NestFastifyListenOptions,
 } from '../interfaces/index.js';
 const { safeDecodeURI } = urlSanitizer;
+// Not imported, as Node.js would then load undici too (see `getHttpModule()` of
+// `@nestjs/core`)
+const { STATUS_CODES } = process.getBuiltinModule('http');
 
 // The HTTP methods Nest routes requests for (see `RequestMethod`) that a
 // Fastify instance does not support until they are added to it.
@@ -1120,7 +1123,7 @@ export class FastifyAdapter<
     ) {
       body = {
         statusCode: fastifyReply.statusCode,
-        message: http.STATUS_CODES[fastifyReply.statusCode] ?? 'Error',
+        message: STATUS_CODES[fastifyReply.statusCode] ?? 'Error',
       };
     }
     const responseContentType = fastifyReply.getHeader('Content-Type');
@@ -2079,7 +2082,7 @@ export class FastifyAdapter<
         // An error that must not reach the client only gets a status text,
         // like the built-in exception filter answers it
         error.expose === false
-          ? (http.STATUS_CODES[error.statusCode] ?? 'Internal server error')
+          ? (STATUS_CODES[error.statusCode] ?? 'Internal server error')
           : error.message,
         error.statusCode,
         { cause: error },

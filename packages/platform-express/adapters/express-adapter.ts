@@ -13,7 +13,7 @@ import {
 import cors from 'cors';
 import express from 'express';
 import type { Server } from 'http';
-import * as http from 'http';
+import type * as http from 'http';
 import * as https from 'https';
 import { pathToRegexp } from 'path-to-regexp';
 import { Duplex, Readable, Transform, Writable } from 'stream';
@@ -46,6 +46,10 @@ import {
   RouterMethodFactory,
   LegacyRouteConverter,
 } from '@nestjs/core/internal';
+
+// Not imported, as Node.js would then load undici too (see `getHttpModule()` of
+// `@nestjs/core`)
+const { createServer, STATUS_CODES } = process.getBuiltinModule('http');
 
 type VersionedRoute = <
   TRequest extends Record<string, any> = any,
@@ -279,7 +283,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
     ) {
       body = {
         statusCode: response.statusCode,
-        message: http.STATUS_CODES[response.statusCode] ?? 'Error',
+        message: STATUS_CODES[response.statusCode] ?? 'Error',
       };
     }
     const responseContentType = response.getHeader('Content-Type');
@@ -619,7 +623,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
         this.getInstance(),
       );
     } else {
-      this.httpServer = http.createServer(this.getInstance());
+      this.httpServer = createServer(this.getInstance());
     }
     this.return503OnClosing = !!options?.return503OnClosing;
     this.closeConnectionsOnShutdown();
@@ -874,7 +878,7 @@ export class ExpressAdapter extends AbstractHttpAdapter<
           // An error that must not reach the client only gets a status text,
           // like the built-in exception filter answers it
           error.expose === false
-            ? (http.STATUS_CODES[error.statusCode] ?? 'Internal server error')
+            ? (STATUS_CODES[error.statusCode] ?? 'Internal server error')
             : error.message,
           error.statusCode,
           { cause: error },

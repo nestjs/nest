@@ -1,4 +1,4 @@
-import { IncomingMessage, OutgoingHttpHeaders } from 'http';
+import type { IncomingMessage, OutgoingHttpHeaders } from 'http';
 import { Transform } from 'stream';
 import type { MessageEvent } from '@nestjs/common';
 import {

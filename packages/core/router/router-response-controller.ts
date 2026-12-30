@@ -10,7 +10,7 @@ import {
   SSE_ABORT_CONTROLLER,
   StreamableFile,
 } from '@nestjs/common';
-import { IncomingMessage, ServerResponse, STATUS_CODES } from 'http';
+import type { IncomingMessage, ServerResponse } from 'http';
 import {
   EMPTY,
   lastValueFrom,
@@ -22,6 +22,7 @@ import { catchError, map } from 'rxjs/operators';
 import { Socket } from 'net';
 import { Readable } from 'stream';
 import type { AbstractHttpAdapter } from '../adapters/http-adapter.js';
+import { getHttpModule } from '../helpers/get-http-module.js';
 import { MESSAGES } from '../constants.js';
 import { BaseExceptionFilter } from '../exceptions/base-exception-filter.js';
 import {
@@ -783,7 +784,8 @@ export class RouterResponseController {
                   const data =
                     err instanceof HttpException
                       ? err.getResponse() instanceof Error
-                        ? (STATUS_CODES[err.getStatus()] ?? 'Error')
+                        ? (getHttpModule().STATUS_CODES[err.getStatus()] ??
+                          'Error')
                         : err.message
                       : this.exceptionFilter.isHttpError(err)
                         ? this.exceptionFilter.getHttpErrorMessage(err)
@@ -843,7 +845,7 @@ export class RouterResponseController {
           // request on one connection, past the limit of each. Runtimes that
           // emulate "node:http" without a real socket never assign one.
           if (
-            response instanceof ServerResponse &&
+            response instanceof getHttpModule().ServerResponse &&
             !response.socket &&
             request.socket instanceof Socket
           ) {

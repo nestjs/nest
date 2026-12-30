@@ -31,7 +31,7 @@ import {
 } from '@nestjs/common/internal';
 import * as commonInternal from '@nestjs/common/internal';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import { IncomingMessage } from 'http';
+import type { IncomingMessage } from 'http';
 import {
   EmptyError,
   isObservable,

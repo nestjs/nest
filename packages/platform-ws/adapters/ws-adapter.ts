@@ -1,7 +1,7 @@
 import { type INestApplicationContext, Logger } from '@nestjs/common';
 import { AbstractWsAdapter } from '@nestjs/websockets';
 import { AsyncResource } from 'async_hooks';
-import * as http from 'http';
+import type * as http from 'http';
 import type { Socket } from 'net';
 import type { Duplex } from 'stream';
 import { defer, EMPTY, fromEvent, Observable } from 'rxjs';
@@ -107,6 +107,9 @@ export type WsAdapterOptions = {
   gracePeriod?: number;
 };
 
+// Not imported, as Node.js would then load undici too (see `getHttpModule()` of
+// `@nestjs/core`)
+const { createServer, STATUS_CODES } = process.getBuiltinModule('http');
 const UNDERLYING_HTTP_SERVER_PORT = 0;
 // How many messages of a client are handled at the same time. Kept here, like
 // mergeMapBounded(), so that this package still loads with an older
@@ -154,7 +157,7 @@ const defaultMessageParser: WsMessageParser = (data: WsData) => {
 // answer keeps its connection open, and Node goes on queueing the requests
 // pipelined behind it until the heap runs out.
 const rejectNonUpgradeRequest: http.RequestListener = (_, res) => {
-  const body = http.STATUS_CODES[426]!;
+  const body = STATUS_CODES[426]!;
   res.writeHead(426, {
     'Content-Length': body.length,
     'Content-Type': 'text/plain',
@@ -308,7 +311,7 @@ export class WsAdapter extends AbstractWsAdapter {
     }
     // The HTTP server is created here rather than by ws, which keeps its own
     // to itself, so that closeServer() can close its idle connections too
-    const httpServer = http.createServer(rejectNonUpgradeRequest);
+    const httpServer = createServer(rejectNonUpgradeRequest);
     const wsServer = this.bindErrorHandler(
       new WebSocketServer({
         server: httpServer,
@@ -921,7 +924,7 @@ export class WsAdapter extends AbstractWsAdapter {
 
   protected ensureHttpServerExists(
     port: number,
-    httpServer = http.createServer(rejectNonUpgradeRequest),
+    httpServer = createServer(rejectNonUpgradeRequest),
   ) {
     if (this.httpServersRegistry.has(port)) {
       return;
@@ -1018,7 +1021,7 @@ export class WsAdapter extends AbstractWsAdapter {
     socket.on(ERROR_EVENT, () => socket.destroy());
     socket.once('finish', () => socket.destroy());
     socket.end(
-      `HTTP/1.1 ${statusCode} ${http.STATUS_CODES[statusCode]}\r\n` +
+      `HTTP/1.1 ${statusCode} ${STATUS_CODES[statusCode]}\r\n` +
         'Connection: close\r\nContent-Length: 0\r\n\r\n',
     );
   }
