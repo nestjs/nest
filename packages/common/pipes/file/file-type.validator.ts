@@ -282,17 +282,21 @@ export class FileTypeValidator extends FileValidator<
     if (fileType == null || fileType === '') {
       return false;
     }
-    // A string is coerced into a RegExp by `String#match`, so MIME types holding
-    // regex metacharacters (the `+` in `image/svg+xml`) never match themselves.
-    if (typeof fileType === 'string' && mimetype === fileType) {
-      return true;
-    }
     if (typeof fileType === 'string') {
+      // A string is coerced into a RegExp by `String#match`, so MIME types holding
+      // regex metacharacters (the `+` in `image/svg+xml`) never match themselves.
+      if (mimetype === fileType) {
+        return true;
+      }
       // A string that ends in a letter or a digit must match up to the end
       // of a name, or "audio/wav" would accept "audio/wavpack" and
       // "font/woff" would accept "font/woff2".
-      return !!mimetype.match(
-        /[a-z\d]$/i.test(fileType) ? `(?:${fileType})(?![\\w-])` : fileType,
+      const suffix = /[a-z\d]$/i.test(fileType) ? '(?![\\w-])' : '';
+      const escaped = fileType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return (
+        !!mimetype.match(suffix ? `(?:${escaped})${suffix}` : escaped) ||
+        (escaped !== fileType &&
+          !!mimetype.match(suffix ? `(?:${fileType})${suffix}` : fileType))
       );
     }
     // Stateful expressions must start at zero for each file, without changing

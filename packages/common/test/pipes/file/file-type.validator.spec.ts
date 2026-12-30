@@ -363,6 +363,8 @@ describe('FileTypeValidator', () => {
         'application/vnd.oasis.opendocument.text',
         'application/vnd.oasis.opendocument.text-template',
       ],
+      ['svg+xml', 'image/svg+xml-extra'],
+      ['application/ld+json', 'application/ld+json-seq'],
     ])(
       'should return false when %s is only the start of a name in %s',
       async (fileType, mimetype) => {
@@ -383,6 +385,9 @@ describe('FileTypeValidator', () => {
       ['image', 'image/png'],
       ['image/', 'image/png'],
       ['svg', 'image/svg+xml'],
+      ['svg+xml', 'image/svg+xml'],
+      ['application/ld+json', 'application/ld+json; charset=utf-8'],
+      ['application/manifest+json', 'application/manifest+json; charset=utf-8'],
       ['text/plain', 'text/plain; charset=utf-8'],
       ['audio/ogg', 'audio/ogg; codecs=opus'],
       [
@@ -425,6 +430,20 @@ describe('FileTypeValidator', () => {
 
       const requestFile = {
         mimetype: 'application/ld+json',
+        buffer: Buffer.from('{}'),
+      } as IFile;
+
+      expect(await fileTypeValidator.isValid(requestFile)).toBe(true);
+    });
+
+    it('should return true when fallbackToMimetype is enabled and the mimetype has metacharacters and parameters', async () => {
+      const fileTypeValidator = new FileTypeValidator({
+        fileType: 'application/ld+json',
+        fallbackToMimetype: true,
+      });
+
+      const requestFile = {
+        mimetype: 'application/ld+json; charset=utf-8',
         buffer: Buffer.from('{}'),
       } as IFile;
 
@@ -502,6 +521,7 @@ describe('FileTypeValidator', () => {
 
       it.each([
         ['image/svg+xml', 'image/svg+xml'],
+        ['svg+xml', 'image/svg+xml'],
         ['text/xml', 'text/xml'],
         [/^image\/(png|svg\+xml)$/, 'image/svg+xml'],
         ['application/xml', 'image/svg+xml'],
