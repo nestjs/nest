@@ -110,8 +110,29 @@ export function openStreamingBody(source: BodySource): StreamingBodyIterator {
     };
   }
   const iterator = source[Symbol.asyncIterator]();
+  // A generator may refill its buffer as soon as we ask for the next
+  // chunk, while the socket still holds the previous one. Keep the bytes
+  // it yielded. Node and web streams already own the chunks they enqueue.
+  const copyBytes = !(source instanceof Readable);
   return {
-    next: async () => iterator.next(),
+    next: async () => {
+      const result = await iterator.next();
+      if (copyBytes && !result.done) {
+        const { value } = result;
+        if (ArrayBuffer.isView(value)) {
+          const bytes = new Uint8Array(
+            value.buffer,
+            value.byteOffset,
+            value.byteLength,
+          );
+          return { done: false, value: Buffer.from(bytes) };
+        }
+        if (types.isAnyArrayBuffer(value)) {
+          return { done: false, value: Buffer.from(new Uint8Array(value)) };
+        }
+      }
+      return result;
+    },
     return: async () => {
       // Its iterator only listens once it is read, and a stream that is still
       // opening what it reads from reports a failure after it is destroyed.

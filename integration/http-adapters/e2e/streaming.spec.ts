@@ -372,6 +372,12 @@ describe.each(adapters('express', 'fastify', 'node'))(
         expect(res.complete).toBe(true);
       });
 
+      it('should preserve each chunk when the generator reuses a buffer', async () => {
+        const res = await send('/generator/reused-buffer');
+
+        expect(res.text).toBe('abcefghi');
+      });
+
       it('should send binary chunks as they are', async () => {
         const res = await send('/generator/bytes');
 
