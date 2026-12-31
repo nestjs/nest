@@ -25,6 +25,9 @@ const appPromise = bootstrap();
 if (import.meta.webpackHot) {
   import.meta.webpackHot.accept();
   import.meta.webpackHot.dispose(data => {
-    data.closePromise = appPromise.then(app => app.close());
+    data.closePromise = appPromise.then(
+      app => app.close(),
+      () => undefined,
+    );
   });
 }
