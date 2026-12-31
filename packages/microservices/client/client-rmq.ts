@@ -398,6 +398,12 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
       }
 
       if (this.options.exchange && this.options.routingKey) {
+        // The server declares the exchange as well, but it may start after the
+        // client, and the broker closes the channel on a bind to an exchange
+        // that does not exist
+        if (!this.noAssert) {
+          await this.assertExchange(channel, this.options.exchange);
+        }
         await channel.bindQueue(
           this.queue,
           this.options.exchange,
@@ -410,20 +416,24 @@ export class ClientRMQ extends ClientProxy<RmqEvents, RmqStatus> {
         'exchange',
         this.options.queue,
       );
-      const exchangeType = this.getOptionsProp(
-        this.options,
-        'exchangeType',
-        'topic',
-      );
-      await channel.assertExchange(exchange, exchangeType, {
-        durable: true,
-        arguments: this.getOptionsProp(this.options, 'exchangeArguments', {}),
-      });
+      await this.assertExchange(channel, exchange);
     }
 
     await channel.prefetch(prefetchCount, isGlobalPrefetchCount);
     await this.consumeChannel(channel);
     resolve();
+  }
+
+  private async assertExchange(channel: Channel, exchange: string | undefined) {
+    const exchangeType = this.getOptionsProp(
+      this.options,
+      'exchangeType',
+      'topic',
+    );
+    await channel.assertExchange(exchange, exchangeType, {
+      durable: true,
+      arguments: this.getOptionsProp(this.options, 'exchangeArguments', {}),
+    });
   }
 
   public async consumeChannel(channel: Channel) {

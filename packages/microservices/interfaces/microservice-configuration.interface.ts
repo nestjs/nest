@@ -496,6 +496,7 @@ export interface RmqOptions {
     headers?: Record<string, string>;
     /**
      * When true, a queue will not be asserted before consuming.
+     * A client does not assert the exchange it binds the queue to either (see "routingKey").
      * @default false
      */
     noAssert?: boolean;

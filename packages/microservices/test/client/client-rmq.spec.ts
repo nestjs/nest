@@ -846,6 +846,58 @@ describe('ClientRMQ', function () {
       await client.setupChannel(channel, () => null);
       expect(channel.bindQueue).not.toHaveBeenCalled();
     });
+    describe('when "exchange" and "routingKey" are set', () => {
+      const routingKey = 'orders.created';
+
+      beforeEach(() => {
+        client['noAssert'] = false;
+        untypedClient['options']['exchange'] = exchange;
+        untypedClient['options']['routingKey'] = routingKey;
+      });
+      it('should assert the exchange before binding the queue to it', async () => {
+        await client.setupChannel(channel, () => null);
+        expect(channel.assertExchange).toHaveBeenCalledExactlyOnceWith(
+          exchange,
+          'topic',
+          { durable: true, arguments: {} },
+        );
+        expect(channel.bindQueue).toHaveBeenCalledExactlyOnceWith(
+          queue,
+          exchange,
+          routingKey,
+        );
+        expect(channel.assertExchange).toHaveBeenCalledBefore(
+          channel.bindQueue,
+        );
+      });
+      it('should assert the exchange with the configured type and arguments', async () => {
+        const exchangeArguments = { 'alternate-exchange': 'unrouted' };
+        untypedClient['options']['exchangeType'] = 'direct';
+        untypedClient['options']['exchangeArguments'] = exchangeArguments;
+        await client.setupChannel(channel, () => null);
+        expect(channel.assertExchange).toHaveBeenCalledWith(
+          exchange,
+          'direct',
+          { durable: true, arguments: exchangeArguments },
+        );
+      });
+      it('should only bind the queue when noAssert is true', async () => {
+        client['noAssert'] = true;
+        await client.setupChannel(channel, () => null);
+        expect(channel.assertExchange).not.toHaveBeenCalled();
+        expect(channel.bindQueue).toHaveBeenCalledWith(
+          queue,
+          exchange,
+          routingKey,
+        );
+      });
+    });
+    it('should not assert an exchange when "routingKey" is not set', async () => {
+      untypedClient['options']['exchange'] = exchange;
+      await client.setupChannel(channel, () => null);
+      expect(channel.assertExchange).not.toHaveBeenCalled();
+      expect(channel.bindQueue).not.toHaveBeenCalled();
+    });
     it('should call "prefetch" with prefetchCount and "isGlobalPrefetchCount"', async () => {
       await client.setupChannel(channel, () => null);
       expect(channel.prefetch).toHaveBeenCalledWith(
