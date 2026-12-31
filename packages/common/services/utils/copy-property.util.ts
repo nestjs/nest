@@ -21,6 +21,11 @@ export function copyProperty(
   } catch {
     descriptor.get = Object.getOwnPropertyDescriptor(source, key)?.get;
   }
+  if (descriptor.writable && key !== '__proto__' && !(key in target)) {
+    // Faster than defining the property
+    (target as Record<string | symbol, unknown>)[key] = descriptor.value;
+    return;
+  }
   Object.defineProperty(target, key, descriptor);
 }
 
