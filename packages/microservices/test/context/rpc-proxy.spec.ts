@@ -113,9 +113,12 @@ describe('RpcProxy', () => {
         expect(value).toBe(promise);
       });
 
-      it('should not produce an unhandled rejection when finalize throws on complete after a promise', async () => {
+      it('should log the error and not produce an unhandled rejection when finalize throws on complete after a promise', async () => {
         const unhandled: unknown[] = [];
         const onUnhandled = (reason: unknown) => unhandled.push(reason);
+        const loggerErrorSpy = vi
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => {});
         process.on('unhandledRejection', onUnhandled);
         try {
           const source$ = new Subject<unknown>();
@@ -136,7 +139,12 @@ describe('RpcProxy', () => {
 
           expect(emitted).toEqual(['first']);
           expect(unhandled).toEqual([]);
+          expect(loggerErrorSpy).toHaveBeenCalledOnce();
+          expect(String(loggerErrorSpy.mock.calls[0][0])).toContain(
+            'finalize failed',
+          );
         } finally {
+          loggerErrorSpy.mockRestore();
           process.off('unhandledRejection', onUnhandled);
         }
       });

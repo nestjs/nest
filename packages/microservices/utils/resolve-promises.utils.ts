@@ -1,4 +1,7 @@
+import { Logger } from '@nestjs/common';
 import { Observable, type OperatorFunction } from 'rxjs';
+
+const logger = new Logger('resolvePromises');
 
 type NotificationKind = 'P' | 'N' | 'E' | 'C';
 
@@ -17,8 +20,8 @@ interface QueuedNotification<T> {
  * Notifications are kept in a linked list rather than chained promises so
  * settling stays O(1) without extra microtask hops, queued items are dropped
  * immediately on unsubscribe, and a synchronous throw while delivering a
- * notification (e.g. from a downstream `finalize()` hook) cannot turn into an
- * unhandled rejection that exits the process.
+ * notification (e.g. from a downstream `finalize()` hook) is logged instead of
+ * turning into an unhandled rejection that exits the process.
  */
 export function resolvePromises<T>(): OperatorFunction<T | Promise<T>, T> {
   return source =>
@@ -33,13 +36,15 @@ export function resolvePromises<T>(): OperatorFunction<T | Promise<T>, T> {
         } catch (err) {
           // A downstream throw during next() goes to subscriber.error();
           // one thrown by teardown (e.g. finalize()) while closing finds
-          // subscriber.closed true and is kept from rejecting unhandled.
+          // subscriber.closed true and is logged instead of rejecting unhandled.
           if (!subscriber.closed) {
             try {
               subscriber.error(err);
-            } catch {
-              // Teardown threw while reporting the error.
+            } catch (teardownErr) {
+              logger.error(teardownErr);
             }
+          } else {
+            logger.error(err);
           }
         }
       };

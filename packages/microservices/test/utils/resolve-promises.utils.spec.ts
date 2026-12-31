@@ -1,3 +1,5 @@
+import { Logger } from '@nestjs/common';
+import type { MockInstance } from 'vitest';
 import { Subject, of, concat, throwError, lastValueFrom, toArray } from 'rxjs';
 import { finalize, map, take } from 'rxjs/operators';
 import { resolvePromises } from '../../utils/resolve-promises.utils.js';
@@ -14,16 +16,21 @@ function createSeededRng(seed: number) {
 
 describe('resolvePromises', () => {
   let unhandledRejections: unknown[];
+  let loggerErrorSpy: MockInstance;
   const onUnhandledRejection = (reason: unknown) => {
     unhandledRejections.push(reason);
   };
 
   beforeEach(() => {
     unhandledRejections = [];
+    loggerErrorSpy = vi
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => {});
     process.on('unhandledRejection', onUnhandledRejection);
   });
 
   afterEach(() => {
+    loggerErrorSpy.mockRestore();
     process.off('unhandledRejection', onUnhandledRejection);
   });
 
@@ -94,7 +101,7 @@ describe('resolvePromises', () => {
     expect(emitted).toEqual(['first', 'second', 'reentrant']);
   });
 
-  it('should not produce an unhandled rejection when finalize throws on complete after a promise', async () => {
+  it('should log the error and not produce an unhandled rejection when finalize throws on complete after a promise', async () => {
     const source$ = new Subject<number | Promise<number>>();
     const emitted: number[] = [];
     source$
@@ -112,9 +119,13 @@ describe('resolvePromises', () => {
 
     expect(emitted).toEqual([1]);
     expect(unhandledRejections).toEqual([]);
+    expect(loggerErrorSpy).toHaveBeenCalledOnce();
+    expect(String(loggerErrorSpy.mock.calls[0][0])).toContain(
+      'finalize-on-complete',
+    );
   });
 
-  it('should not produce an unhandled rejection when finalize throws on a rejected promise', async () => {
+  it('should log the error and not produce an unhandled rejection when finalize throws on a rejected promise', async () => {
     const source$ = new Subject<number | Promise<number>>();
     const errors: unknown[] = [];
     const err = new Error('promise-failed');
@@ -132,9 +143,13 @@ describe('resolvePromises', () => {
 
     expect(errors).toEqual([err]);
     expect(unhandledRejections).toEqual([]);
+    expect(loggerErrorSpy).toHaveBeenCalledOnce();
+    expect(String(loggerErrorSpy.mock.calls[0][0])).toContain(
+      'finalize-on-reject',
+    );
   });
 
-  it('should not produce an unhandled rejection when finalize throws on a stream error after a promise', async () => {
+  it('should log the error and not produce an unhandled rejection when finalize throws on a stream error after a promise', async () => {
     const source$ = new Subject<number | Promise<number>>();
     const emitted: number[] = [];
     const errors: unknown[] = [];
@@ -158,6 +173,10 @@ describe('resolvePromises', () => {
     expect(emitted).toEqual([1]);
     expect(errors).toEqual([err]);
     expect(unhandledRejections).toEqual([]);
+    expect(loggerErrorSpy).toHaveBeenCalledOnce();
+    expect(String(loggerErrorSpy.mock.calls[0][0])).toContain(
+      'finalize-on-stream-error',
+    );
   });
 
   it('should route a downstream operator throw during next to error without breaking subsequent subscriptions', async () => {
@@ -190,9 +209,10 @@ describe('resolvePromises', () => {
     expect(errors).toEqual([boom]);
     expect(source$.observed).toBe(false);
     expect(unhandledRejections).toEqual([]);
+    expect(loggerErrorSpy).not.toHaveBeenCalled();
   });
 
-  it('should swallow a finalize throw while reporting a downstream operator throw', async () => {
+  it('should log a finalize throw while reporting a downstream operator throw', async () => {
     const source$ = new Subject<number | Promise<number>>();
     const boom = new Error('map-failed');
     const errors: unknown[] = [];
@@ -214,9 +234,13 @@ describe('resolvePromises', () => {
 
     expect(errors).toEqual([boom]);
     expect(unhandledRejections).toEqual([]);
+    expect(loggerErrorSpy).toHaveBeenCalledOnce();
+    expect(String(loggerErrorSpy.mock.calls[0][0])).toContain(
+      'finalize-during-error',
+    );
   });
 
-  it('should not produce an unhandled rejection if reporting a thrown next error also throws', async () => {
+  it('should log the error and not produce an unhandled rejection if reporting a thrown next error also throws', async () => {
     const source$ = new Subject<number | Promise<number>>();
     const boom = new Error('next-boom');
     const teardownBoom = new Error('error-boom');
@@ -244,6 +268,7 @@ describe('resolvePromises', () => {
 
     expect(reported).toEqual([boom]);
     expect(unhandledRejections).toEqual([]);
+    expect(loggerErrorSpy).toHaveBeenCalledExactlyOnceWith(teardownBoom);
   });
 
   it('should drop queued items on unsubscribe without unhandled rejections', async () => {
