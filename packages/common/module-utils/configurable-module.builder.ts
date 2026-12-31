@@ -276,7 +276,7 @@ export class ConfigurableModuleBuilder<
         if (!extras || !isObject(input)) {
           return input;
         }
-        const moduleOptions = {};
+        const moduleOptions = Object.create(Object.getPrototypeOf(input));
         const extrasKeys = Object.keys(extras);
 
         Object.keys(input as object)

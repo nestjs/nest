@@ -1,4 +1,4 @@
-import { Provider } from '../../interfaces/index.js';
+import { Provider, ValueProvider } from '../../interfaces/index.js';
 import { ConfigurableModuleBuilder } from '../../module-utils/index.js';
 
 describe('ConfigurableModuleBuilder', () => {
@@ -75,6 +75,37 @@ describe('ConfigurableModuleBuilder', () => {
         });
       },
     );
+
+    it('should keep the getters and methods of an options class instance', () => {
+      class ConnectionOptions {
+        isGlobal = true;
+        host = 'localhost';
+
+        get url() {
+          return `http://${this.host}`;
+        }
+
+        getHeaders() {
+          return { host: this.host };
+        }
+      }
+      const { ConfigurableModuleClass, MODULE_OPTIONS_TOKEN } =
+        new ConfigurableModuleBuilder<ConnectionOptions>()
+          .setExtras({ isGlobal: false })
+          .build();
+
+      const definition = ConfigurableModuleClass.register(
+        new ConnectionOptions(),
+      );
+
+      const { useValue } = definition.providers!.find(
+        provider =>
+          (provider as ValueProvider).provide === MODULE_OPTIONS_TOKEN,
+      ) as ValueProvider<ConnectionOptions>;
+      expect(Object.keys(useValue)).toEqual(['host']);
+      expect(useValue.url).toBe('http://localhost');
+      expect(useValue.getHeaders()).toEqual({ host: 'localhost' });
+    });
   });
   describe('setClassMethodName', () => {
     it('should set static class method name and return typed builder', () => {
