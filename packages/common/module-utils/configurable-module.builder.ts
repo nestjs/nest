@@ -282,7 +282,14 @@ export class ConfigurableModuleBuilder<
         Object.keys(input as object)
           .filter(key => !extrasKeys.includes(key))
           .forEach(key => {
-            moduleOptions[key] = input[key];
+            // Defined rather than assigned, as an assignment would go through
+            // an accessor of the same name on the prototype
+            Object.defineProperty(moduleOptions, key, {
+              value: input[key],
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
           });
         return moduleOptions as ModuleOptions;
       }

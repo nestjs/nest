@@ -106,6 +106,39 @@ describe('ConfigurableModuleBuilder', () => {
       expect(useValue.url).toBe('http://localhost');
       expect(useValue.getHeaders()).toEqual({ host: 'localhost' });
     });
+
+    it('should copy an own property that shadows an inherited accessor', () => {
+      class BaseOptions {
+        get host() {
+          return 'base';
+        }
+
+        get port() {
+          return 0;
+        }
+
+        set port(_value: number) {
+          throw new Error('The inherited setter should not be called');
+        }
+      }
+      const options = Object.defineProperties(new BaseOptions(), {
+        host: { value: 'localhost', enumerable: true },
+        port: { value: 3000, enumerable: true },
+      });
+      const { ConfigurableModuleClass, MODULE_OPTIONS_TOKEN } =
+        new ConfigurableModuleBuilder<BaseOptions>()
+          .setExtras({ isGlobal: false })
+          .build();
+
+      const definition = ConfigurableModuleClass.register(options);
+
+      const { useValue } = definition.providers!.find(
+        provider =>
+          (provider as ValueProvider).provide === MODULE_OPTIONS_TOKEN,
+      ) as ValueProvider<BaseOptions>;
+      expect(useValue).toBeInstanceOf(BaseOptions);
+      expect({ ...useValue }).toEqual({ host: 'localhost', port: 3000 });
+    });
   });
   describe('setClassMethodName', () => {
     it('should set static class method name and return typed builder', () => {
