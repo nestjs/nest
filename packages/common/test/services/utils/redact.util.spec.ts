@@ -390,6 +390,26 @@ describe('createRedactor', () => {
       expect(redact(['token'], url)).toBe(url);
     });
 
+    it.each([
+      'access_token=secret&flag',
+      'access_token=secret?token_type=Bearer',
+      '/callback?access_token=secret&flag',
+    ])('should redact the token of "#%s"', fragment => {
+      const url = new URL(`https://example.com/#${fragment}`);
+
+      const redacted = redact(['access_token'], url) as URL;
+
+      expect(redacted.href).not.toContain('secret');
+    });
+
+    it('should redact a plain fragment by its own key', () => {
+      const url = new URL('https://example.com/#secret');
+      const urlWithoutFragment = new URL('https://example.com/');
+
+      expect((redact(['hash'], url) as URL).hash).toBe('#[REDACTED]');
+      expect(redact(['hash'], urlWithoutFragment)).toBe(urlWithoutFragment);
+    });
+
     it('should not add credentials a url does not have', () => {
       const url = new URL('https://example.com/?token=abc');
 
