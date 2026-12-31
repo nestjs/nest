@@ -329,7 +329,10 @@ describe('IoAdapter (graceful shutdown)', () => {
       code = details.context.code;
     });
 
+    const disconnected = next(socket, 'disconnect');
     await app.close();
+    expect(adapter['trackedConnections'].size).toBe(0);
+    await disconnected;
 
     // 1006 if the connection was destroyed, which can drop the last reply
     expect(code).toBe(1005);
