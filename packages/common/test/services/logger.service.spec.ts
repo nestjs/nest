@@ -1283,6 +1283,29 @@ describe('Logger', () => {
         },
       );
 
+      it('should not let a "toJSON" function of the params replace the record when flattenParams is true', () => {
+        const logger = new ConsoleLogger({ json: true, flattenParams: true });
+        logger.warn('Rejected', { toJSON: () => ({ b: 2 }), a: 1 });
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json).toEqual({
+          level: 'warn',
+          pid: process.pid,
+          timestamp: expect.any(Number),
+          message: 'Rejected',
+          a: 1,
+        });
+      });
+
+      it('should keep a "toJSON" param that is not a function when flattenParams is true', () => {
+        const logger = new ConsoleLogger({ json: true, flattenParams: true });
+        logger.warn('Rejected', { toJSON: 'x' });
+
+        const json = JSON.parse(processStdoutWriteSpy.mock.calls[0][0]);
+        expect(json.message).toBe('Rejected');
+        expect(json.toJSON).toBe('x');
+      });
+
       it('should log the value of a getter of the params', () => {
         const logger = new ConsoleLogger({ json: true });
         logger.log('State', {

@@ -545,6 +545,11 @@ export class ConsoleLogger implements LoggerService {
             copyProperty(logObject, options.params, key);
           }
         }
+        // `JSON.stringify` would call it and print its result as the record.
+        const toJSON = Object.getOwnPropertyDescriptor(logObject, 'toJSON');
+        if (isFunction(toJSON?.value)) {
+          delete logObject.toJSON;
+        }
       } else {
         logObject.params = options.params;
       }
