@@ -88,9 +88,10 @@ export class ParseArrayPipe implements PipeTransform {
    * The exceptions created by a custom exception factory. Such an exception
    * can be an `Error` that is not an `HttpException` (e.g. an `RpcException`
    * or a `WsException`), and it is told apart this way from an error thrown
-   * by the code that validates an item.
+   * by the code that validates an item. Each is kept with the error that the
+   * factory was given.
    */
-  private readonly createdExceptions = new WeakSet<object>();
+  private readonly createdExceptions = new WeakMap<object, unknown>();
 
   constructor(
     @Optional() protected readonly options: ParseArrayPipeOptions = {},
@@ -99,7 +100,8 @@ export class ParseArrayPipe implements PipeTransform {
       options;
     const trackedExceptionFactory =
       exceptionFactory &&
-      ((error: any) => this.trackCreatedException(exceptionFactory(error)));
+      ((error: any) =>
+        this.trackCreatedException(exceptionFactory(error), error));
 
     this.validationPipe = new ValidationPipe({
       transform: true,
@@ -226,7 +228,7 @@ export class ParseArrayPipe implements PipeTransform {
             }
             let message: string[] | string;
             if (err.getResponse) {
-              const response = err.getResponse();
+              const response = this.getItemResponse(err);
               if (Array.isArray(response.message)) {
                 message = response.message.map(
                   (item: string) => `[${i}] ${item}`,
@@ -287,14 +289,16 @@ export class ParseArrayPipe implements PipeTransform {
     return value;
   }
 
-  private trackCreatedException(exception: unknown): unknown {
+  private trackCreatedException(exception: unknown, error: unknown): unknown {
     // The validation pipe awaits the result of the factory, so an async
     // factory's exception is tracked once it is resolved.
     if (exception instanceof Promise) {
-      return exception.then(resolved => this.trackCreatedException(resolved));
+      return exception.then(resolved =>
+        this.trackCreatedException(resolved, error),
+      );
     }
     if (isObject(exception)) {
-      this.createdExceptions.add(exception);
+      this.createdExceptions.set(exception, error);
     }
     return exception;
   }
@@ -312,11 +316,30 @@ export class ParseArrayPipe implements PipeTransform {
   }
 
   /**
+   * The message of an item's `HttpException`: the one in its response, or the
+   * response itself when it is a string or a list (e.g. of
+   * `new HttpException(errors, 422)`). A response that holds none (e.g.
+   * `{ code }`) does not tell what is wrong with the item, so the error that
+   * the factory was given is used instead.
+   */
+  private getItemResponse(exception: any): { message: any } {
+    const response = exception.getResponse();
+    const isMessage =
+      isString(response) || (Array.isArray(response) && response.length > 0);
+    return {
+      message:
+        (isMessage ? response : response?.message) ??
+        this.createdExceptions.get(exception) ??
+        exception.message,
+    };
+  }
+
+  /**
    * The messages of an item's exception that the pipe writes out one by one.
    */
   private getListedMessages(exception: any): unknown[] {
     if (exception.getResponse) {
-      const { message } = exception.getResponse() ?? {};
+      const { message } = this.getItemResponse(exception);
       if (Array.isArray(message)) {
         return message;
       }

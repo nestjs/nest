@@ -12,7 +12,7 @@ import {
   ValidatorConstraint,
   ValidatorConstraintInterface,
 } from 'class-validator';
-import { BadRequestException } from '../../exceptions/index.js';
+import { BadRequestException, HttpException } from '../../exceptions/index.js';
 import { ArgumentMetadata } from '../../interfaces/features/pipe-transform.interface.js';
 import { ParseArrayPipe } from '../../pipes/parse-array.pipe.js';
 
@@ -766,6 +766,95 @@ describe('ParseArrayPipe', () => {
                 {} as ArgumentMetadata,
               ),
             ).rejects.toBe(error);
+          });
+        });
+
+        describe('and a custom exception factory returns an HttpException whose response has no "message"', () => {
+          class ArrItemWithProp {
+            @IsNumber()
+            number: number;
+          }
+          const items = [{ number: 'a' }, { number: 1 }, { number: 'b' }];
+
+          it('should list the text of a string response', async () => {
+            const pipe = new ParseArrayPipe({
+              items: Number,
+              stopAtFirstError: false,
+              exceptionFactory: (error: any) =>
+                new HttpException(
+                  Array.isArray(error) ? error : `ids: ${error}`,
+                  422,
+                ),
+            });
+
+            const error = await pipe
+              .transform('a,1,b', {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error.getResponse()).toEqual([
+              '[0] ids: item must be a number',
+              '[2] ids: item must be a number',
+            ]);
+          });
+
+          it('should list the error of the item when the response does not tell it', async () => {
+            const pipe = new ParseArrayPipe({
+              items: Number,
+              stopAtFirstError: false,
+              exceptionFactory: (error: any) =>
+                new BadRequestException({
+                  code: 'INVALID_IDS',
+                  details: error,
+                }),
+            });
+
+            const error = await pipe
+              .transform('a,1,b', {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error.getResponse().details).toEqual([
+              '[0] item must be a number',
+              '[2] item must be a number',
+            ]);
+          });
+
+          it('should count the errors of a list against "maxErrorMessagesLength"', async () => {
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              maxErrorMessagesLength: 100,
+              exceptionFactory: (errors: any) => new HttpException(errors, 422),
+            });
+
+            const error = await pipe
+              .transform(items as any[], {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error.getResponse()).toEqual([
+              expect.stringMatching(/^\[0\] .*property number has failed/s),
+              'Further validation errors were omitted',
+            ]);
+          });
+
+          it('should list the error of the item when the response is an empty list', async () => {
+            const pipe = new ParseArrayPipe({
+              items: ArrItemWithProp,
+              stopAtFirstError: false,
+              exceptionFactory: (errors: any) =>
+                new HttpException(
+                  typeof errors[0] === 'string' ? errors : [],
+                  422,
+                ),
+            });
+
+            const error = await pipe
+              .transform(items as any[], {} as ArgumentMetadata)
+              .catch(err => err);
+
+            expect(error.getResponse()).toEqual([
+              expect.stringMatching(/^\[0\] .*property number has failed/s),
+              expect.stringMatching(/^\[2\] .*property number has failed/s),
+            ]);
           });
         });
 
