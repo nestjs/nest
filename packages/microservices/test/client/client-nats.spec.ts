@@ -460,6 +460,40 @@ describe('ClientNats', () => {
         });
       });
     });
+    describe('reply that only holds an "id"', () => {
+      const reply = async (packet: Record<string, unknown>) => {
+        callback = vi.fn();
+        subscription = client.createSubscriptionHandler(
+          msg,
+          callback as (packet: WritePacket) => any,
+        );
+        await subscription(undefined, {
+          data: JSON.stringify(packet),
+          json: () => packet,
+        });
+      };
+
+      it('should pass the reply as it is when the "id" is not the one of the request', async () => {
+        await reply({ id: 42 });
+
+        expect(callback).toHaveBeenCalledTimes(1);
+        expect(callback).toHaveBeenCalledWith({
+          isDisposed: true,
+          response: { id: 42 },
+          err: undefined,
+        });
+      });
+
+      it('should not complete the request when a Nest handler emits undefined', async () => {
+        await reply({ id: msg.id });
+
+        expect(callback).toHaveBeenCalledTimes(1);
+        expect(callback).toHaveBeenCalledWith({
+          response: undefined,
+          err: undefined,
+        });
+      });
+    });
     describe('reply that cannot be deserialized', () => {
       const error = new SyntaxError('Unexpected token');
       const createHandler = () => {

@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { isObject, loadPackage } from '@nestjs/common/internal';
+import { isObject, isUndefined, loadPackage } from '@nestjs/common/internal';
 import { randomBytes } from 'crypto';
 import { EventEmitter } from 'events';
 import { NATS_DEFAULT_URL } from '../constants.js';
@@ -291,9 +291,16 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
       } catch (err) {
         return callback({ err, isDisposed: true });
       }
+      if (this.isForeignIdOnlyReply(message, packet.id)) {
+        return callback({
+          err: undefined,
+          response: message,
+          isDisposed: true,
+        });
+      }
       // The inbox belongs to this request alone, so whatever arrives on it is
-      // its reply. The "id" is not compared: in a reply from a service that is
-      // not a Nest app, it is part of the payload.
+      // its reply. A different "id" does not make it a stray one: in a reply
+      // from a service that is not a Nest app, it is part of the payload.
       const { err, response, isDisposed } = message;
       if (isDisposed || err) {
         return callback({
@@ -307,6 +314,23 @@ export class ClientNats extends ClientProxy<NatsEvents, NatsStatus> {
         response,
       });
     };
+  }
+
+  /**
+   * A Nest server sends a packet that only holds an "id" when a handler emits
+   * `undefined`, but always with the "id" of the request.
+   */
+  private isForeignIdOnlyReply(
+    message: IncomingResponse,
+    requestId: string,
+  ): boolean {
+    return (
+      !isUndefined(message.id) &&
+      message.id !== requestId &&
+      isUndefined(message.err) &&
+      isUndefined(message.response) &&
+      isUndefined(message.isDisposed)
+    );
   }
 
   protected publish(
