@@ -2146,10 +2146,13 @@ export class Injector {
       ),
       // The load that waits is still the one of `inquirer`
       inquirerSignal: resolutionContext.inquirerSignal,
-      // A factory has no class, so its own consumer stands for it
-      consumer: resolutionContext.inquirer?.isNotMetatype
-        ? resolutionContext.consumer
-        : resolutionContext.inquirer,
+      // A factory has no class, so its own consumer stands for it, unless
+      // several consumers share the factory
+      consumer:
+        resolutionContext.inquirer?.isNotMetatype &&
+        resolutionContext.inquirer.isTransient
+          ? resolutionContext.consumer
+          : resolutionContext.inquirer,
     };
   }
 

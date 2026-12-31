@@ -177,6 +177,45 @@ describe('Transient scope', () => {
     });
   });
 
+  describe('when a request-scoped factory injects a provider that injects INQUIRER', () => {
+    @Injectable({ scope: Scope.TRANSIENT })
+    class TransientLogger {
+      constructor(@Inject(INQUIRER) public readonly inquirer: object) {}
+    }
+
+    @Injectable()
+    class UsersService {
+      constructor(@Inject('DB') public readonly logger: TransientLogger) {}
+    }
+
+    @Injectable()
+    class OrdersService {
+      constructor(@Inject('DB') public readonly logger: TransientLogger) {}
+    }
+
+    it('should not inject the consumer that was resolved first', async () => {
+      const module = await Test.createTestingModule({
+        providers: [
+          TransientLogger,
+          UsersService,
+          OrdersService,
+          {
+            provide: 'DB',
+            scope: Scope.REQUEST,
+            inject: [TransientLogger],
+            useFactory: (logger: TransientLogger) => logger,
+          },
+        ],
+      }).compile();
+      const contextId = ContextIdFactory.create();
+
+      await module.resolve(UsersService, contextId);
+      const { logger } = await module.resolve(OrdersService, contextId);
+
+      expect(logger.inquirer).toBeUndefined();
+    });
+  });
+
   describe('when two transient providers depend on each other', () => {
     @Injectable({ scope: Scope.TRANSIENT })
     class LogShipper {
