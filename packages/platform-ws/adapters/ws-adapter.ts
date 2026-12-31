@@ -23,6 +23,13 @@ import {
 import type { MessageMappingProperties } from '@nestjs/websockets';
 import { mergeMapBounded } from '../utils/merge-map-bounded.util.js';
 
+// What BaseWsExceptionFilter sends for an unknown error, without the "cause".
+// The filters have already run when a reply is serialized.
+const UNSERIALIZABLE_REPLY_ERROR = JSON.stringify({
+  event: 'exception',
+  data: { status: 'error', message: 'Internal server error' },
+});
+
 enum READY_STATE {
   CONNECTING_STATE = 0,
   OPEN_STATE = 1,
@@ -612,7 +619,8 @@ export class WsAdapter extends AbstractWsAdapter {
         payload = JSON.stringify(response);
       } catch (err) {
         this.logger.error(err);
-        return;
+        // Without a reply the client would wait for one forever
+        payload = UNSERIALIZABLE_REPLY_ERROR;
       }
       pendingReplies++;
       this.incrementClientWork(client, this.clientPendingReplies);

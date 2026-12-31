@@ -402,9 +402,28 @@ export class IoAdapter extends AbstractWsAdapter {
           }
         } catch (err) {
           this.logger.error(err);
+          this.emitReplyError(socket);
         }
       });
     });
+  }
+
+  /**
+   * Tells the client that its reply could not be sent, as it would wait for
+   * one forever otherwise. This is what BaseWsExceptionFilter sends for an
+   * unknown error, without the "cause": the filters have already run when a
+   * reply is encoded.
+   */
+  private emitReplyError(socket: Socket) {
+    // A throw here would end the process, e.g. from an outgoing listener
+    try {
+      socket.emit('exception', {
+        status: 'error',
+        message: 'Internal server error',
+      });
+    } catch (err) {
+      this.logger.error(err);
+    }
   }
 
   /**

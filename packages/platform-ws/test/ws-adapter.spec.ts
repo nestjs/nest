@@ -496,6 +496,24 @@ describe('WsAdapter', () => {
         expect(logWarn).toHaveBeenCalledTimes(1);
       });
 
+      it('should count the error for an unserializable response towards "maxSendBufferSize"', () => {
+        const client = pausableClient();
+        const adapter = new WsAdapter(undefined, { maxSendBufferSize: 10 });
+        vi.spyOn(adapter['logger'], 'warn').mockImplementation(() => undefined);
+        vi.spyOn(adapter['logger'], 'error').mockImplementation(
+          () => undefined,
+        );
+        client.send = vi.fn(
+          (payload: string) => (client.bufferedAmount += payload.length),
+        );
+        bindHandler(adapter, client, () => 10n);
+
+        client.emit('message', frame({ event: 'event' }));
+
+        expect(client.send).toHaveBeenCalledTimes(1);
+        expect(client.terminate).toHaveBeenCalledTimes(1);
+      });
+
       it('should not handle the messages of a client with more than "maxSendBufferSize" bytes queued', () => {
         const client = pausableClient();
         const callback = vi.fn();
@@ -708,7 +726,7 @@ describe('WsAdapter', () => {
       });
     });
 
-    it('should not let an unserializable response escape as an uncaught error', async () => {
+    it('should answer with an exception event when a response cannot be serialized', async () => {
       const unhandled: unknown[] = [];
       config.onUnhandledError = err => unhandled.push(err);
 
@@ -749,7 +767,13 @@ describe('WsAdapter', () => {
       expect(unhandled).toEqual([]);
       expect(logError).toHaveBeenCalledTimes(1);
       expect(logError.mock.calls[0][0]).toBeInstanceOf(TypeError);
-      expect(replies).toEqual([{ event: 'echo', data: 'ok' }]);
+      expect(replies).toEqual([
+        {
+          event: 'exception',
+          data: { status: 'error', message: 'Internal server error' },
+        },
+        { event: 'echo', data: 'ok' },
+      ]);
     });
 
     it('should not handle messages from a client the server has started closing', () => {

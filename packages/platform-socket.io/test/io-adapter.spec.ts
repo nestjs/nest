@@ -410,7 +410,7 @@ describe('IoAdapter', () => {
       expect(logError).toHaveBeenCalledTimes(1);
     });
 
-    it('should not let a response the encoder chokes on escape as an uncaught error', async () => {
+    it('should answer with an exception event when the encoder chokes on a response', async () => {
       const unhandled: unknown[] = [];
       config.onUnhandledError = err => unhandled.push(err);
       const logError = vi
@@ -421,8 +421,8 @@ describe('IoAdapter', () => {
       const socket = new EventEmitter() as any;
       const replies: any[] = [];
       socket.emit = function (event: string, ...args: any[]) {
-        if (event === 'echo-reply') {
-          replies.push(JSON.parse(JSON.stringify(args[0])));
+        if (event === 'echo-reply' || event === 'exception') {
+          replies.push([event, JSON.parse(JSON.stringify(args[0]))]);
           return true;
         }
         return EventEmitter.prototype.emit.call(this, event, ...args);
@@ -464,8 +464,56 @@ describe('IoAdapter', () => {
       expect(logError).toHaveBeenCalledTimes(2);
       expect(logError.mock.calls[0][0]).toBeInstanceOf(TypeError);
       expect(logError.mock.calls[1][0]).toBeInstanceOf(TypeError);
-      expect(replies).toEqual(['ok']);
+      const exception = [
+        'exception',
+        { status: 'error', message: 'Internal server error' },
+      ];
+      expect(replies).toEqual([exception, ['echo-reply', 'ok'], exception]);
+      expect(ack).toHaveBeenCalledTimes(2);
       expect(ack).toHaveBeenLastCalledWith('ok');
+    });
+
+    it('should log an exception event that cannot be sent either', async () => {
+      const unhandled: unknown[] = [];
+      config.onUnhandledError = err => unhandled.push(err);
+      const logError = vi
+        .spyOn(adapter['logger'], 'error')
+        .mockImplementation(() => undefined);
+
+      // e.g. an "onAnyOutgoing" listener that throws for every event
+      const error = new Error('listener failed');
+      const socket = new EventEmitter() as any;
+      const receive = socket.emit.bind(socket);
+      socket.emit = vi.fn(() => {
+        throw error;
+      });
+
+      adapter.bindMessageHandlers(
+        socket,
+        [
+          {
+            message: 'echo',
+            methodName: 'echo',
+            callback: (data: any) => ({ event: 'echo-reply', data }),
+            isAckHandledManually: false,
+          },
+        ],
+        (data: any) => of(data),
+      );
+
+      receive('echo', 'first');
+      receive('echo', 'second');
+      await new Promise(resolve => setTimeout(resolve, 5));
+      config.onUnhandledError = null;
+
+      expect(unhandled).toEqual([]);
+      expect(socket.emit.mock.calls.map(([event]: any[]) => event)).toEqual([
+        'echo-reply',
+        'exception',
+        'echo-reply',
+        'exception',
+      ]);
+      expect(logError.mock.calls).toEqual([[error], [error], [error], [error]]);
     });
   });
 
