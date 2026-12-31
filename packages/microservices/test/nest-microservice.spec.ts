@@ -395,6 +395,64 @@ describe('NestMicroservice', () => {
       expect(closeApplicationSpy).not.toHaveBeenCalled();
     });
 
+    it('should close the server after "onModuleDestroy" and "beforeApplicationShutdown" on a regular close', async () => {
+      const instance = createInstance();
+      const calls: string[] = [];
+      const record = (name: string) => () => {
+        calls.push(name);
+        return Promise.resolve();
+      };
+      vi.spyOn(instance as any, 'callDestroyHook').mockImplementation(
+        record('onModuleDestroy'),
+      );
+      vi.spyOn(instance as any, 'callBeforeShutdownHook').mockImplementation(
+        record('beforeApplicationShutdown'),
+      );
+      vi.spyOn(instance as any, 'callShutdownHook').mockImplementation(
+        record('onApplicationShutdown'),
+      );
+      vi.spyOn(
+        instance.getTransportServer() as Server,
+        'close',
+      ).mockImplementation(record('server.close'));
+
+      await instance.close();
+
+      expect(calls).toEqual([
+        'onModuleDestroy',
+        'beforeApplicationShutdown',
+        'server.close',
+        'onApplicationShutdown',
+      ]);
+    });
+
+    it('should close the server once on a regular close', async () => {
+      const instance = createInstance();
+      const closeSpy = vi.spyOn(
+        instance.getTransportServer() as Server,
+        'close',
+      );
+
+      await instance.close();
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('should close the server without running the hooks when already terminated', async () => {
+      const instance = createInstance();
+      const destroySpy = vi.spyOn(instance as any, 'callDestroyHook');
+      const closeSpy = vi.spyOn(
+        instance.getTransportServer() as Server,
+        'close',
+      );
+
+      instance.setIsTerminated(true);
+      await instance.close();
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(destroySpy).not.toHaveBeenCalled();
+    });
+
     it('should detach process signal listeners on a regular close', async () => {
       const instance = createInstance();
       const baseline = process.listenerCount('SIGTERM');

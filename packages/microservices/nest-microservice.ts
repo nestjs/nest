@@ -338,7 +338,6 @@ export class NestMicroservice
    * @returns {Promise<void>}
    */
   public async close(): Promise<any> {
-    await this.serverInstance.close();
     if (this.isTerminated) {
       // A hybrid application flags every connected microservice as terminated
       // before closing it, because the parent owns the shared container and
@@ -346,10 +345,10 @@ export class NestMicroservice
       // execute the whole chain twice. The process signal listeners this
       // instance registered on its own are not shared, though, so they still
       // have to be detached here; nothing else holds a reference to them.
+      await this.serverInstance.close();
       this.unsubscribeFromProcessSignals();
       return;
     }
-    this.setIsTerminated(true);
     await this.closeApplication();
   }
 
@@ -420,9 +419,9 @@ export class NestMicroservice
   }
 
   protected async closeApplication(): Promise<any> {
-    this.socketModule && (await this.socketModule.close());
-    this.microservicesModule && (await this.microservicesModule.close());
-
+    // The same sequence as on a process signal: "dispose()" closes the server
+    // and the clients after "onModuleDestroy" and "beforeApplicationShutdown",
+    // so that those hooks can still send messages (e.g. to deregister).
     await super.close();
     this.setIsTerminated(true);
   }

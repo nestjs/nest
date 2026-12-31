@@ -7,12 +7,16 @@
  * message handlers kept executing on it.
  */
 import {
+  BeforeApplicationShutdown,
   Controller,
   INestMicroservice,
   Injectable,
   OnApplicationShutdown,
+  OnModuleDestroy,
 } from '@nestjs/common';
 import {
+  ClientProxy,
+  ClientsModule,
   MessagePattern,
   MicroserviceOptions,
   Transport,
@@ -22,6 +26,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import * as tls from 'tls';
+import { lastValueFrom } from 'rxjs';
 
 let handlerCalls = 0;
 
@@ -484,6 +489,108 @@ describe('TCP transport shutdown with "gracefulShutdown"', () => {
     ]);
     expect(replies).toEqual([
       { id: '1', response: 'reply 1', isDisposed: true },
+    ]);
+  });
+});
+
+describe('TCP transport shutdown hooks', () => {
+  let app: INestMicroservice | undefined;
+  let results: string[];
+
+  @Controller()
+  class PingController {
+    @MessagePattern('ping')
+    ping() {
+      return 'pong';
+    }
+  }
+
+  /**
+   * Sends a message to the microservice itself from each shutdown hook, as a
+   * hook that deregisters the instance or flushes pending work would.
+   */
+  @Injectable()
+  class Deregistration
+    implements OnModuleDestroy, BeforeApplicationShutdown, OnApplicationShutdown
+  {
+    constructor(private readonly client: ClientProxy) {}
+
+    private async ping(hook: string) {
+      const reply = await lastValueFrom(this.client.send('ping', {})).catch(
+        () => 'no reply',
+      );
+      results.push(`${hook}: ${reply}`);
+    }
+
+    onModuleDestroy() {
+      return this.ping('onModuleDestroy');
+    }
+
+    beforeApplicationShutdown() {
+      return this.ping('beforeApplicationShutdown');
+    }
+
+    onApplicationShutdown() {
+      return this.ping('onApplicationShutdown');
+    }
+  }
+
+  async function createServer() {
+    // The client is registered on a port the server is told to listen on, as
+    // it is created before the server listens
+    const port = await new Promise<number>(resolve => {
+      const probe = net.createServer().listen(0, '127.0.0.1', () => {
+        const { port } = probe.address() as net.AddressInfo;
+        probe.close(() => resolve(port));
+      });
+    });
+    const module = await Test.createTestingModule({
+      imports: [
+        ClientsModule.register([
+          {
+            name: 'SELF',
+            transport: Transport.TCP,
+            options: { host: '127.0.0.1', port },
+          },
+        ]),
+      ],
+      controllers: [PingController],
+      providers: [
+        {
+          provide: Deregistration,
+          useFactory: (client: ClientProxy) => new Deregistration(client),
+          inject: ['SELF'],
+        },
+      ],
+    }).compile();
+
+    app = module.createNestMicroservice<MicroserviceOptions>({
+      transport: Transport.TCP,
+      options: { host: '127.0.0.1', port },
+    });
+    await app.listen();
+    return app;
+  }
+
+  beforeEach(() => {
+    results = [];
+  });
+
+  afterEach(async () => {
+    await app?.close();
+    app = undefined;
+  });
+
+  it('should close the server and the clients after "onModuleDestroy" and "beforeApplicationShutdown" on close()', async () => {
+    const server = await createServer();
+
+    await server.close();
+    app = undefined;
+
+    expect(results).toEqual([
+      'onModuleDestroy: pong',
+      'beforeApplicationShutdown: pong',
+      'onApplicationShutdown: no reply',
     ]);
   });
 });
