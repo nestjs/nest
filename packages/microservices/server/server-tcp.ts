@@ -448,10 +448,14 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
   }
 
   protected init() {
+    // With Nagle's algorithm, a reply sent while the client has yet to
+    // acknowledge an earlier one waits for that acknowledgment, which a peer
+    // with nothing to send may delay for 40ms and more
+    const noDelay = true;
     if (this.tlsOptions) {
       // TLS enabled, use tls server
       this.server = tlsCreateServer(
-        this.tlsOptions,
+        { noDelay, ...this.tlsOptions },
         this.bindHandler.bind(this),
       );
       // "bindHandler" only runs once the TLS handshake is over. The raw socket
@@ -460,7 +464,7 @@ export class ServerTCP extends Server<TcpEvents, TcpStatus> {
       this.server.on('connection', socket => this.trackOpenSocket(socket));
     } else {
       // TLS disabled, use net server
-      this.server = net.createServer(this.bindHandler.bind(this));
+      this.server = net.createServer({ noDelay }, this.bindHandler.bind(this));
     }
     this.registerListeningListener(this.server);
     this.registerErrorListener(this.server);

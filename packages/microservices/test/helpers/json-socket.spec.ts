@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { Duplex } from 'stream';
 import { CorruptedPacketLengthException } from '../../errors/corrupted-packet-length.exception.js';
 import { DrainTimeoutException } from '../../errors/drain-timeout.exception.js';
 import { IncompleteMessageTimeoutException } from '../../errors/incomplete-message-timeout.exception.js';
@@ -434,6 +435,78 @@ describe('JsonSocket', () => {
       }
 
       expect(socket.destroy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('messages sent in one turn', () => {
+    const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+    let writes: string[];
+    let stream: Duplex;
+
+    beforeEach(() => {
+      writes = [];
+      stream = new Duplex({
+        decodeStrings: false,
+        read() {},
+        write(chunk, _, callback) {
+          writes.push(chunk);
+          callback();
+        },
+        writev(chunks, callback) {
+          writes.push(chunks.map(({ chunk }) => chunk).join(''));
+          callback();
+        },
+      });
+    });
+
+    it('writes them together, in order', async () => {
+      const jsonSocket = new JsonSocket(stream as any);
+
+      jsonSocket.sendMessage({ n: 1 });
+      await Promise.resolve();
+      jsonSocket.sendMessage({ n: 2 });
+      jsonSocket.sendMessage({ n: 3 });
+      await nextTurn();
+      expect(writes).toEqual([
+        frame({ n: 1 }) + frame({ n: 2 }) + frame({ n: 3 }),
+      ]);
+
+      jsonSocket.sendMessage({ n: 4 });
+      await nextTurn();
+      expect(writes.slice(1)).toEqual([frame({ n: 4 })]);
+    });
+
+    it('writes them before the socket ends', async () => {
+      const jsonSocket = new JsonSocket(stream as any);
+
+      jsonSocket.sendMessage({ n: 1 });
+      jsonSocket.sendMessage({ n: 2 });
+      jsonSocket.end();
+      await nextTurn();
+
+      expect(writes).toEqual([frame({ n: 1 }) + frame({ n: 2 })]);
+    });
+
+    it.each([
+      ['the high-water mark', {}],
+      ['maxSendBufferSize', { maxSendBufferSize: 1000 }],
+    ])('does not hold back more than %s', async (_, options) => {
+      const jsonSocket = new JsonSocket(stream as any, options);
+      const pauseSpy = vi.spyOn(stream, 'pause');
+      const { writableHighWaterMark } = stream;
+      const limit = options.maxSendBufferSize ?? writableHighWaterMark;
+      const packet = frame({ text: 'x'.repeat(limit / 4) });
+
+      for (let i = 0; i < 20; i++) {
+        jsonSocket.sendMessage({ text: 'x'.repeat(limit / 4) });
+        expect(stream.writableLength).toBeLessThan(limit);
+      }
+      await nextTurn();
+
+      expect(stream.destroyed).toBe(false);
+      expect(pauseSpy).not.toHaveBeenCalled();
+      expect(writes.join('')).toBe(packet.repeat(20));
+      expect(writes.length).toBeLessThan(20);
     });
   });
 

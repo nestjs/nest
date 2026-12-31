@@ -119,6 +119,7 @@ export class JsonSocket extends TcpSocket {
 
   protected handleSend(message: any, callback?: (err?: any) => void) {
     const data = this.formatMessageData(message);
+    this.batchWrites(data.length);
     const flushed = this.socket.write(data, 'utf-8', callback);
     this.writtenLength += data.length;
 
@@ -131,6 +132,27 @@ export class JsonSocket extends TcpSocket {
       this.applyBackpressure();
     }
     this.assertSendBufferWithinLimit();
+  }
+
+  /**
+   * With Nagle's algorithm off, every write goes out as a packet of its own,
+   * which slows down long streams. So the messages sent in one turn of the
+   * event loop are written together, as Node does for HTTP. Nothing is held
+   * back once a limit would be reached, so that backpressure and
+   * "maxSendBufferSize" still only depend on what the peer is slow to read.
+   */
+  private batchWrites(nextLength: number) {
+    const { writableLength, writableHighWaterMark } = this.socket;
+    const maxLength = this.maxSendBufferSize || Infinity;
+    if (
+      writableLength + nextLength >=
+      Math.min(writableHighWaterMark, maxLength)
+    ) {
+      this.socket.uncork();
+    } else if (this.socket.writableCorked === 0) {
+      this.socket.cork();
+      process.nextTick(() => this.socket.uncork());
+    }
   }
 
   /**

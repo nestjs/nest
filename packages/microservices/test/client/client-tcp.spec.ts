@@ -660,6 +660,25 @@ describe('ClientTCP', () => {
     });
   });
 
+  describe('no delay', () => {
+    it.each([
+      ['TCP', {}],
+      ['TLS', { tlsOptions: {} }],
+    ])(
+      'should send requests over %s without waiting for earlier ones to be acknowledged',
+      (_, options) => {
+        const setNoDelaySpy = vi.spyOn(NetSocket.prototype, 'setNoDelay');
+
+        const { netSocket } = new ClientTCP(options).createSocket();
+        netSocket.destroy();
+
+        expect(setNoDelaySpy.mock.contexts).toContain(netSocket);
+        expect(setNoDelaySpy).toHaveBeenLastCalledWith(true);
+        setNoDelaySpy.mockRestore();
+      },
+    );
+  });
+
   describe('write backpressure', () => {
     it('should keep reading replies while its own writes are backed up', () => {
       const jsonSocket = new ClientTCP({}).createSocket();
