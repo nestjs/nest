@@ -237,26 +237,16 @@ export function createRedactor(
       ) as URLSearchParams;
       // A fragment can hold parameters too ("#access_token=...&token_type=
       // Bearer", as an OAuth redirect does, or after the "?" of a hash
-      // route). A plain fragment ("#top") holds none, and is left as it is.
+      // route). A plain fragment ("#top") holds none.
       const fragment = url.hash.slice(1);
-      const queryIndex = fragment.indexOf('?');
-      const fragmentPrefix =
-        queryIndex === -1 ? '' : fragment.slice(0, queryIndex + 1);
-      const fragmentQuery =
-        queryIndex === -1 ? fragment : fragment.slice(queryIndex + 1);
-      const fragmentParams =
-        fragmentQuery &&
-        fragmentQuery.split('&').every(part => part.includes('='))
-          ? new URLSearchParams(fragmentQuery)
-          : undefined;
-      const redactedFragment = fragmentParams
-        ? visitProperty('hash', fragmentParams)
-        : undefined;
+      const route = /^[^=&]*\?/.exec(fragment)?.[0] ?? '';
+      const query = fragment.slice(route.length);
+      const hash = query.includes('=') ? new URLSearchParams(query) : fragment;
+      const redactedHash = fragment && visitProperty('hash', hash);
       if (
         credentials.length === 0 &&
         searchParams === url.searchParams &&
-        (redactedFragment === undefined ||
-          redactedFragment === fragmentParams)
+        redactedHash === hash
       ) {
         return url;
       }
@@ -267,14 +257,11 @@ export function createRedactor(
       if (searchParams !== url.searchParams) {
         copy.search = searchParams.toString();
       }
-      if (typeof redactedFragment === 'string') {
-        copy.hash = redactedFragment;
-      } else if (
-        redactedFragment !== undefined &&
-        redactedFragment !== fragmentParams
-      ) {
+      if (redactedHash !== hash) {
         copy.hash =
-          fragmentPrefix + (redactedFragment as URLSearchParams).toString();
+          typeof redactedHash === 'string'
+            ? redactedHash
+            : route + redactedHash;
       }
       return copy;
     };
