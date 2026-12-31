@@ -29,6 +29,11 @@
                 "name": "http",
                 "allowTypeImports": true,
                 "message": "An ES import of \"http\" makes Node.js load undici at startup. Use process.getBuiltinModule('http') instead."
+              },
+              {
+                "name": "node:http",
+                "allowTypeImports": true,
+                "message": "An ES import of \"http\" makes Node.js load undici at startup. Use process.getBuiltinModule('http') instead."
               }
             ]
           }
