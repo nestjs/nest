@@ -9,6 +9,7 @@ import {
   throwError,
   toArray,
 } from 'rxjs';
+import { finalize } from 'rxjs/operators';
 import { RpcProxy } from '../../context/rpc-proxy.js';
 import { BaseRpcExceptionFilter } from '../../exceptions/base-rpc-exception-filter.js';
 import { KafkaRetriableException } from '../../exceptions/kafka-retriable-exception.js';
@@ -110,6 +111,34 @@ describe('RpcProxy', () => {
 
         const [value] = await lastValueFrom((await proxy()).pipe(toArray()));
         expect(value).toBe(promise);
+      });
+
+      it('should not produce an unhandled rejection when finalize throws on complete after a promise', async () => {
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => unhandled.push(reason);
+        process.on('unhandledRejection', onUnhandled);
+        try {
+          const source$ = new Subject<unknown>();
+          const proxy = routerProxy.create(async () => source$, handler);
+          const emitted: unknown[] = [];
+
+          (await proxy())
+            .pipe(
+              finalize(() => {
+                throw new Error('finalize failed');
+              }),
+            )
+            .subscribe(value => emitted.push(value));
+
+          source$.next(Promise.resolve('first'));
+          source$.complete();
+          await flush();
+
+          expect(emitted).toEqual(['first']);
+          expect(unhandled).toEqual([]);
+        } finally {
+          process.off('unhandledRejection', onUnhandled);
+        }
       });
     });
 
