@@ -7,7 +7,10 @@ import { AbstractInstanceResolver } from './abstract-instance-resolver.js';
 import { STATIC_CONTEXT } from './constants.js';
 import { NestContainer } from './container.js';
 import { Injector } from './injector.js';
-import { InstanceLinksHost } from './instance-links-host.js';
+import {
+  getInstanceLinksHost,
+  InstanceLinksHost,
+} from './instance-links-host.js';
 import {
   ContextId,
   INSTANCE_ID_SYMBOL,
@@ -36,7 +39,7 @@ export abstract class ModuleRef extends AbstractInstanceResolver {
 
   protected get instanceLinksHost() {
     if (!this._instanceLinksHost) {
-      this._instanceLinksHost = new InstanceLinksHost(this.container);
+      this._instanceLinksHost = getInstanceLinksHost(this.container);
     }
     return this._instanceLinksHost;
   }

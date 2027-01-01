@@ -24,6 +24,7 @@ const moduleRevisions = new WeakMap<object, number>();
  * is done (see `LazyModuleLoader`).
  */
 const modulesInLazyLoad = new WeakSet<Module>();
+const instanceLinksHosts = new WeakMap<NestContainer, InstanceLinksHost>();
 
 /**
  * @internal
@@ -48,9 +49,30 @@ export function invalidateInstanceLinks(modules: object) {
   moduleRevisions.set(modules, (moduleRevisions.get(modules) ?? 0) + 1);
 }
 
+/**
+ * Returns the links of a container. Its module references (one per module) and
+ * application contexts share them: links of their own would take memory for
+ * every instance of the application, for each of them.
+ *
+ * @internal
+ */
+export function getInstanceLinksHost(
+  container: NestContainer,
+): InstanceLinksHost {
+  let instanceLinksHost = instanceLinksHosts.get(container);
+  if (instanceLinksHost) {
+    instanceLinksHost.refresh();
+  } else {
+    instanceLinksHost = new InstanceLinksHost(container);
+    instanceLinksHosts.set(container, instanceLinksHost);
+  }
+  return instanceLinksHost;
+}
+
 export class InstanceLinksHost {
   private readonly instanceLinks = new Map<InjectionToken, InstanceLink[]>();
   private revision: number | undefined;
+  private instancesCount: number;
 
   constructor(private readonly container: NestContainer) {
     this.initialize();
@@ -91,9 +113,21 @@ export class InstanceLinksHost {
     return instanceLink;
   }
 
+  /**
+   * Indexes the links again if instances were registered since, e.g. the mocks
+   * of a testing module.
+   */
+  refresh() {
+    if (this.instancesCount !== this.countInstances()) {
+      this.instanceLinks.clear();
+      this.initialize();
+    }
+  }
+
   private initialize() {
     const modules = this.container.getModules();
     this.revision = moduleRevisions.get(modules);
+    this.instancesCount = this.countInstances();
     modules.forEach(moduleRef => {
       if (modulesInLazyLoad.has(moduleRef)) {
         return;
@@ -109,6 +143,15 @@ export class InstanceLinksHost {
         this.addLink(wrapper, token, moduleRef, 'controllers'),
       );
     });
+  }
+
+  private countInstances(): number {
+    let count = 0;
+    this.container.getModules().forEach(moduleRef => {
+      const { providers, injectables, controllers } = moduleRef;
+      count += providers.size + injectables.size + controllers.size;
+    });
+    return count;
   }
 
   private addLink(
