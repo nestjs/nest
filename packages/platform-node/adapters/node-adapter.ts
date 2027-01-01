@@ -68,6 +68,7 @@ import {
   NodeRequest,
   NodeResponse,
   omitInvalidTrailer,
+  REPLY_HEADERS,
   ROUTE_ERROR_HANDLER,
   SHUTTING_DOWN,
   toBytes,
@@ -1117,6 +1118,14 @@ export class NodeAdapter extends AbstractHttpAdapter<
         ? { 'Content-Type': defaultContentType, ...length }
         : length,
     );
+    // Node keeps them itself when another header was set, by now or by a
+    // middleware that wraps writeHead()
+    if (!response.hasHeader('Content-Type')) {
+      response[REPLY_HEADERS] = {
+        'content-type': defaultContentType,
+        'content-length': contentLength,
+      };
+    }
     return response.end(payload);
   }
 

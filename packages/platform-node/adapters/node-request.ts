@@ -50,6 +50,15 @@ export const ROUTE_ERROR_HANDLER = Symbol('nestjs.node.routeErrorHandler');
 export const SHUTTING_DOWN = Symbol('nestjs.node.shuttingDown');
 
 /**
+ * The headers, by lower-case name, the `NodeAdapter` handed to `writeHead()`.
+ * Node does not keep them when no other header was set, so the response
+ * remembers them for what reads its headers once it is sent (loggers, mostly).
+ *
+ * @internal
+ */
+export const REPLY_HEADERS = Symbol('nestjs.node.replyHeaders');
+
+/**
  * What `req.app` returns: middleware written for Express reads settings from
  * it (`express-rate-limit` checks `req.app.get('trust proxy')`). There are no
  * Express settings here; `get()` reports the adapter's behavior.
@@ -288,6 +297,28 @@ export class NodeResponse<
   Request extends IncomingMessage = NodeRequest,
 > extends ServerResponse<Request> {
   declare [LOCALS]: Record<string, any> | undefined;
+  declare [REPLY_HEADERS]: OutgoingHttpHeaders | undefined;
+
+  getHeader(name: string) {
+    return super.getHeader(name) ?? this[REPLY_HEADERS]?.[name.toLowerCase()];
+  }
+
+  getHeaders(): OutgoingHttpHeaders {
+    return Object.assign(super.getHeaders(), this[REPLY_HEADERS]);
+  }
+
+  getHeaderNames(): string[] {
+    return this[REPLY_HEADERS]
+      ? Object.keys(this.getHeaders())
+      : super.getHeaderNames();
+  }
+
+  hasHeader(name: string): boolean {
+    return (
+      super.hasHeader(name) ||
+      this[REPLY_HEADERS]?.[name.toLowerCase()] !== undefined
+    );
+  }
 
   /**
    * Values scoped to this response, like Express' `res.locals`, for
