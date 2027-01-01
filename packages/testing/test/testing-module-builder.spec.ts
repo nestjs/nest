@@ -794,6 +794,26 @@ describe('TestingModuleBuilder', () => {
       expect(instance.dep).toEqual({ mockValue: 'mocked-dep' });
     });
 
+    it('should use mocker with a core that has no "setLazyInjector()"', async () => {
+      @Injectable()
+      class MissingDepClass {}
+
+      @Injectable()
+      class NeedsMissing {
+        constructor(public readonly dep: MissingDepClass) {}
+      }
+
+      const builder = Test.createTestingModule({
+        providers: [NeedsMissing],
+      }).useMocker(() => ({ mockValue: 'mocked-dep' }));
+      builder['container'].setLazyInjector = undefined!;
+      const testingModule = await builder.compile();
+
+      expect(testingModule.get(NeedsMissing).dep).toEqual({
+        mockValue: 'mocked-dep',
+      });
+    });
+
     it('should use mocker for unresolved dependencies of request-scoped providers', async () => {
       @Injectable()
       class MissingDepClass {}
