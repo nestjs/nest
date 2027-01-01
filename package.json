@@ -68,7 +68,7 @@
     "express": "5.3.0",
     "fast-json-stringify": "7.4.2",
     "fast-safe-stringify": "2.1.1",
-    "file-type": "22.3.0",
+    "file-type": "22.4.0",
     "iterare": "1.2.1",
     "object-hash": "3.0.0",
     "path-to-regexp": "8.4.2",
