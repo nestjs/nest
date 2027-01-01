@@ -243,6 +243,75 @@ describe('WsAdapter', () => {
       expect(counts.running).toBe(1000);
     });
 
+    describe('when gateways share a client', () => {
+      const bindGateway = (adapter: WsAdapter, client: any, event: string) => {
+        const callback = vi.fn();
+        adapter.bindMessageHandlers(
+          client,
+          [
+            {
+              message: event,
+              methodName: event,
+              callback,
+              isAckHandledManually: false,
+            },
+          ],
+          (data: any) => of(data),
+        );
+        return callback;
+      };
+
+      it('should read a message once for all of them', () => {
+        const client = openClient();
+        const messageParser = vi.fn(data => JSON.parse(data));
+        const adapter = new WsAdapter(undefined, { messageParser });
+        const callbacks = ['a', 'b', 'c'].map(event =>
+          bindGateway(adapter, client, event),
+        );
+        expect(client.listenerCount('message')).toBe(1);
+        expect(client.listenerCount('close')).toBe(1);
+
+        client.emit('message', frame({ event: 'c', data: 1 }));
+        expect(callbacks.map(({ mock }) => mock.calls)).toEqual([
+          [],
+          [],
+          [[1, 'c']],
+        ]);
+        expect(messageParser).toHaveBeenCalledTimes(1);
+
+        client.emit('message', frame({ event: 'unknown' }));
+        expect(messageParser).toHaveBeenCalledTimes(2);
+      });
+
+      it('should give each of them that handles an event its own copy of the data', () => {
+        const client = openClient();
+        const adapter = new WsAdapter();
+        const callbacks = ['a', 'b', 'a'].map(event =>
+          bindGateway(adapter, client, event),
+        );
+
+        client.emit('message', frame({ event: 'a', data: { id: 1 } }));
+
+        const [first, , last] = callbacks.map(({ mock }) => mock.calls[0]?.[0]);
+        expect(first).toEqual({ id: 1 });
+        expect(last).toEqual({ id: 1 });
+        expect(last).not.toBe(first);
+        expect(callbacks[1]).not.toHaveBeenCalled();
+      });
+
+      it('should read the messages again once handlers are bound after a close', () => {
+        const client = openClient();
+        const adapter = new WsAdapter();
+        bindGateway(adapter, client, 'a');
+        client.emit('close');
+        expect(client.eventNames()).toEqual([]);
+
+        const callback = bindGateway(adapter, client, 'a');
+        client.emit('message', frame({ event: 'a' }));
+        expect(callback).toHaveBeenCalledTimes(1);
+      });
+    });
+
     describe('flow control', () => {
       const pausableClient = () => {
         const client = openClient();

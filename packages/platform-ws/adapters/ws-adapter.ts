@@ -4,7 +4,7 @@ import { AsyncResource } from 'async_hooks';
 import * as http from 'http';
 import type { Socket } from 'net';
 import type { Duplex } from 'stream';
-import { defer, EMPTY, fromEvent, Observable } from 'rxjs';
+import { defer, EMPTY, fromEvent, Observable, Subscriber } from 'rxjs';
 import {
   catchError,
   filter,
@@ -42,6 +42,13 @@ type UpgradeListener = (
 type UpgradeHook = (...args: any[]) => any;
 type WsData = string | Buffer | ArrayBuffer | Buffer[];
 type WsMessageParser = (data: WsData) => { event: string; data: any } | void;
+type ClientStream = {
+  messages$: Observable<unknown>;
+  close$: Observable<unknown>;
+  reply: (response: any) => void;
+  updateBacklog: (isBacklogged: boolean) => void;
+  probeSendBuffer: () => void;
+};
 /**
  * @publicApi
  */
@@ -192,10 +199,15 @@ export class WsAdapter extends AbstractWsAdapter {
   protected readonly maxPayload: number;
   protected readonly gracefulShutdown: boolean;
   protected readonly gracePeriod: number;
-  // How many gateways hold each client back. Gateways that share a server
-  // bind their handlers to the same client, and a single resume() undoes
-  // every pause().
-  private readonly pauseRequests = new WeakMap<object, number>();
+  // Gateways that share a server bind their handlers to the same client, whose
+  // messages are read once for all of them
+  private readonly clientStreams = new WeakMap<object, ClientStream>();
+  // Messages parsed for a gateway that does not handle their event, kept for
+  // the next gateway of the client
+  private readonly parsedMessages = new WeakMap<
+    object,
+    ReturnType<WsMessageParser>
+  >();
   // Upgrade requests whose "handleProtocols" threw, which ws goes on to
   // complete anyway
   private readonly refusedUpgrades = new WeakSet<object>();
@@ -479,12 +491,60 @@ export class WsAdapter extends AbstractWsAdapter {
     const handlersMap = new Map<string, MessageMappingProperties>();
     handlers.forEach(handler => handlersMap.set(handler.message, handler));
 
+    const { messages$, close$, reply, updateBacklog, probeSendBuffer } =
+      this.getClientStream(client);
+    const source$ = messages$.pipe(
+      // How many messages are pending at once is up to the client: ws emits
+      // all the messages of a read before any handler can settle.
+      mergeMapBounded(
+        data =>
+          defer(() => {
+            // A message that had to wait was only checked when it arrived.
+            // Since then a handler of an earlier one may have closed the
+            // client, and "close" is not emitted before the closing handshake
+            // ends, which a paused client with waiting messages holds up.
+            if (client.readyState !== READY_STATE.OPEN_STATE) {
+              return EMPTY;
+            }
+            this.incrementClientWork(client, this.clientActiveHandlers);
+            return this.bindMessageHandler(data, handlersMap, transform).pipe(
+              filter(result => !isNil(result)),
+              // a handler that rejects through an error filter that rethrows
+              // would error the client's stream and silence every later message;
+              // that rethrow is an app bug, so it gets logged, not dropped silently
+              catchError(err => {
+                this.logger.error(err);
+                return EMPTY;
+              }),
+              finalize(() => {
+                this.decrementClientWork(client, this.clientActiveHandlers);
+                probeSendBuffer();
+              }),
+            );
+          }),
+        this.maxConcurrentMessages,
+        updateBacklog,
+      ),
+      takeUntil(close$),
+    );
+    source$.subscribe(reply);
+  }
+
+  /**
+   * Returns the messages of a client and what controls their flow, both shared
+   * by the gateways that bind their handlers to it.
+   */
+  private getClientStream(client: any): ClientStream {
+    const clientStream = this.clientStreams.get(client);
+    if (clientStream) {
+      return clientStream;
+    }
     // ws reads everything a client sends, whether or not its messages can be
     // handled yet and whether or not it reads the replies. Reading stops while
     // messages wait for their turn, or while replies the client has not read
     // pile up, and resumes once it has caught up with every gateway whose
     // handlers are bound to it.
-    let isBacklogged = false;
+    let backlogsCount = 0;
     let pendingReplies = 0;
     let isPaused = false;
     // A socket that is neither read from nor written to does not learn that
@@ -526,7 +586,7 @@ export class WsAdapter extends AbstractWsAdapter {
     };
     const updatePaused = () => {
       const shouldPause =
-        isBacklogged ||
+        backlogsCount > 0 ||
         ((pendingReplies > 0 || isProbingSendBuffer) &&
           client.bufferedAmount > SEND_BUFFER_HIGH_WATER_MARK);
       if (shouldPause === isPaused) {
@@ -537,13 +597,8 @@ export class WsAdapter extends AbstractWsAdapter {
       if (isPaused) {
         pingTimer = setInterval(pingPausedClient, PAUSED_CLIENT_PING_INTERVAL);
         pingTimer.unref?.();
-      }
-      const pauseRequests =
-        (this.pauseRequests.get(client) ?? 0) + (isPaused ? 1 : -1);
-      this.pauseRequests.set(client, pauseRequests);
-      if (isPaused && pauseRequests === 1) {
         client.pause?.();
-      } else if (!isPaused && pauseRequests === 0) {
+      } else {
         // Frames read while the client was paused are emitted from here, in
         // the async context of whatever let it go on, e.g. a write callback
         // of another client's reply, so it is resumed in its own
@@ -551,55 +606,37 @@ export class WsAdapter extends AbstractWsAdapter {
       }
     };
 
+    const updateBacklog = (isBacklogged: boolean) => {
+      backlogsCount += isBacklogged ? 1 : -1;
+      updatePaused();
+    };
+
     const close$ = fromEvent(client, CLOSE_EVENT).pipe(share(), first());
-    const source$ = fromEvent(client, 'message').pipe(
+    const gateways = new Set<Subscriber<unknown>>();
+    const subscription = fromEvent(client, 'message').subscribe(data => {
       // ws still emits what a client sent before it got the close frame, e.g.
       // after handleConnection() called client.close(). Like socket.io does
       // for a disconnected socket, drop those instead of handling them.
-      filter(
-        () =>
-          !this.clientClosing.has(client) &&
-          client.readyState === READY_STATE.OPEN_STATE,
-      ),
-      filter(() => this.ensureSendBufferWithinLimit(client)),
-      // How many messages are pending at once is up to the client: ws emits
-      // all the messages of a read before any handler can settle.
-      mergeMapBounded(
-        data =>
-          defer(() => {
-            // A message that had to wait was only checked when it arrived.
-            // Since then a handler of an earlier one may have closed the
-            // client, and "close" is not emitted before the closing handshake
-            // ends, which a paused client with waiting messages holds up.
-            if (client.readyState !== READY_STATE.OPEN_STATE) {
-              return EMPTY;
-            }
-            this.incrementClientWork(client, this.clientActiveHandlers);
-            return this.bindMessageHandler(data, handlersMap, transform).pipe(
-              filter(result => !isNil(result)),
-              // a handler that rejects through an error filter that rethrows
-              // would error the client's stream and silence every later message;
-              // that rethrow is an app bug, so it gets logged, not dropped silently
-              catchError(err => {
-                this.logger.error(err);
-                return EMPTY;
-              }),
-              finalize(() => {
-                this.decrementClientWork(client, this.clientActiveHandlers);
-                probeSendBuffer();
-              }),
-            );
-          }),
-        this.maxConcurrentMessages,
-        backlogged => {
-          isBacklogged = backlogged;
-          updatePaused();
-        },
-      ),
-      takeUntil(close$),
-      finalize(() => clearInterval(pingTimer)),
-    );
-    const onMessage = (response: any) => {
+      if (
+        !this.clientClosing.has(client) &&
+        client.readyState === READY_STATE.OPEN_STATE &&
+        this.ensureSendBufferWithinLimit(client)
+      ) {
+        gateways.forEach(gateway => gateway.next(data));
+      }
+    });
+    const messages$ = new Observable<unknown>(gateway => {
+      gateways.add(gateway);
+      return () => {
+        gateways.delete(gateway);
+        if (gateways.size === 0) {
+          this.clientStreams.delete(client);
+          subscription.unsubscribe();
+          clearInterval(pingTimer);
+        }
+      };
+    });
+    const reply = (response: any) => {
       if (client.readyState !== READY_STATE.OPEN_STATE) {
         return;
       }
@@ -631,7 +668,15 @@ export class WsAdapter extends AbstractWsAdapter {
         updatePaused();
       }
     };
-    source$.subscribe(onMessage);
+    const stream = {
+      messages$,
+      close$,
+      reply,
+      updateBacklog,
+      probeSendBuffer,
+    };
+    this.clientStreams.set(client, stream);
+    return stream;
   }
 
   public bindMessageHandler(
@@ -639,9 +684,9 @@ export class WsAdapter extends AbstractWsAdapter {
     handlersMap: Map<string, MessageMappingProperties>,
     transform: (data: any) => Observable<any>,
   ): Observable<any> {
-    let message: ReturnType<WsMessageParser>;
+    let message = this.parsedMessages.get(buffer);
     try {
-      message = this.messageParser(buffer.data);
+      message ??= this.messageParser(buffer.data);
     } catch (err) {
       // A custom parser that throws is an application bug, and swallowing it
       // leaves no trace of it anywhere. The default parser, on the other hand,
@@ -661,8 +706,11 @@ export class WsAdapter extends AbstractWsAdapter {
     if (!messageHandler) {
       // An unrecognised event is an expected condition on a public socket,
       // not an error. It used to reach the catch below as a TypeError.
+      this.parsedMessages.set(buffer, message);
       return EMPTY;
     }
+    // Another gateway that handles the same event gets a copy of its own
+    this.parsedMessages.delete(buffer);
 
     try {
       return transform(messageHandler.callback(message.data, message.event));
