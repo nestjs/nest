@@ -958,7 +958,9 @@ export function urlencoded(options?: NodeUrlencodedParserOptions): Middleware {
         arraySlots = {
           maxIndexByPrefix: new Map(),
           count: 0,
-          limit: ARRAY_SLOTS_PER_PARAMETER * Math.max(100, parameterCount),
+          limit:
+            ARRAY_SLOTS_PER_PARAMETER *
+            Math.max(100, Math.min(1000, parameterLimit), parameterCount),
         };
       }
       try {
@@ -999,10 +1001,12 @@ export function urlencoded(options?: NodeUrlencodedParserOptions): Middleware {
 }
 
 /**
- * How many array slots a form may make "qs" allocate, per parameter (and for
- * at least 100 parameters). An index such as `a[999]` makes an array of 1000
- * slots, and each nested index (`a[999][999]`) another one, so a few short
- * keys could otherwise allocate far more memory than the body takes.
+ * How many array slots a form may make "qs" allocate, per parameter. An index
+ * such as `a[999]` makes an array of 1000 slots, and each nested index
+ * (`a[999][999]`) another one, so a few short keys could otherwise allocate far
+ * more memory than the body takes. A short form gets the slots of one with
+ * `parameterLimit` parameters (at least 100, at most 1000), as each list keyed
+ * by ids, such as `price[5001]`, can take 1025.
  */
 const ARRAY_SLOTS_PER_PARAMETER = 100;
 

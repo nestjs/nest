@@ -1098,6 +1098,43 @@ describe('body parsers', () => {
         expect(req.body.m[29][29]).toBe('899');
       });
 
+      it('should accept a short form keyed by numeric ids', async () => {
+        const body = Array.from(
+          { length: 50 },
+          (_, i) => `orders[${5001 + i}][lines][${7001 + i}][quantity]=${i}`,
+        ).join('&');
+
+        const { status, req } = await send(urlencoded({ extended: true }), {
+          headers: FORM_TYPE,
+          body,
+        });
+
+        expect(status).toBe(200);
+        expect(Object.keys(req.body.orders)).toHaveLength(50);
+        expect(req.body.orders[5050].lines[7050]).toEqual({ quantity: '49' });
+      });
+
+      it.each([
+        { parameterLimit: 100, keys: 1 },
+        { parameterLimit: 10_000, keys: 4 },
+      ])(
+        'should reject short keys that nest large indices with 413 (parameterLimit: $parameterLimit)',
+        async ({ parameterLimit, keys }) => {
+          const body = Array.from(
+            { length: keys },
+            (_, i) => `k${i}${'[999]'.repeat(32)}=1`,
+          ).join('&');
+
+          const { status, error } = await send(
+            urlencoded({ extended: true, parameterLimit }),
+            { headers: FORM_TYPE, body },
+          );
+
+          expect(status).toBe(413);
+          expectHttpError(error, 413, 'parameters.too.many');
+        },
+      );
+
       it('should reject a form whose indices ask for too many array slots with 413', async () => {
         const body = Array.from(
           { length: 1000 },
