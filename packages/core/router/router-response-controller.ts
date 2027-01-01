@@ -21,6 +21,7 @@ import {
 import { catchError, map } from 'rxjs/operators';
 import { Socket } from 'net';
 import { Readable } from 'stream';
+import { types } from 'util';
 import type { AbstractHttpAdapter } from '../adapters/http-adapter.js';
 import { MESSAGES } from '../constants.js';
 import { BaseExceptionFilter } from '../exceptions/base-exception-filter.js';
@@ -746,7 +747,7 @@ export class RouterResponseController {
             subscription = observableResult
               .pipe(
                 map(message => {
-                  if (!(message instanceof Promise)) {
+                  if (!types.isPromise(message)) {
                     return prepare(message);
                   }
                   // Count the event while it waits, then its actual size.
@@ -761,7 +762,7 @@ export class RouterResponseController {
                   return pending;
                 }),
                 concatMapWrites(message =>
-                  message instanceof Promise
+                  types.isPromise(message)
                     ? message.then(event => {
                         if (event && !settled) return write(event);
                       })

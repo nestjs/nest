@@ -12,6 +12,7 @@ import {
 } from 'rxjs';
 import { EventEmitter } from 'events';
 import { Socket } from 'net';
+import { runInNewContext } from 'vm';
 import { PassThrough, Writable } from 'stream';
 import {
   BadRequestException,
@@ -2269,6 +2270,22 @@ data: test
       );
       expect(response.writableFinished).toBe(true);
       request.destroy();
+    });
+
+    it('should write promised events from another realm in order', async () => {
+      const response = new PassThrough();
+      const first = runInNewContext("Promise.resolve({ data: 'first' })");
+
+      await routerResponseController.sse(
+        of(first, { data: 'second' }),
+        response as unknown as ServerResponse,
+        new PassThrough() as unknown as IncomingMessage,
+      );
+      await vi.waitFor(() => expect(response.writableFinished).toBe(true));
+
+      expect(response.read().toString()).toBe(
+        '\nid: 1\ndata: first\n\nid: 2\ndata: second\n\n',
+      );
     });
 
     it('should write promised events in emission order before a producer error', async () => {
