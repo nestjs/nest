@@ -1,11 +1,13 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import {
+  concat,
   config,
   finalize,
   from,
   lastValueFrom,
   of,
   Subject,
+  throwError,
   toArray,
 } from 'rxjs';
 import { Readable } from 'stream';
@@ -620,6 +622,42 @@ describe('StandardSchemaSerializerInterceptor', () => {
         ),
       ).rejects.toThrow('Serialization failed: Invalid');
       expect(validate).toHaveBeenCalledTimes(2);
+    });
+
+    it('should emit the values ahead of an error of the source before it', async () => {
+      const error = new Error('boom');
+      (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+        concat(
+          of({ id: 1, secret: 'x' }, { id: 2, secret: 'x' }),
+          throwError(() => error),
+        ),
+      );
+      const events: unknown[] = [];
+      interceptor.intercept(mockExecutionContext, mockCallHandler).subscribe({
+        next: value => events.push(value),
+        error: err => events.push(err),
+      });
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(events).toEqual([{ id: 1 }, { id: 2 }, error]);
+    });
+
+    it('should fail with a value that fails ahead of an error of the source', async () => {
+      interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+        schema: createSchema(() => ({ issues: [{ message: 'Invalid' }] })),
+      });
+      (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+        concat(
+          of({ id: 1 }),
+          throwError(() => new Error('boom')),
+        ),
+      );
+
+      await expect(
+        lastValueFrom(
+          interceptor.intercept(mockExecutionContext, mockCallHandler),
+        ),
+      ).rejects.toThrow('Serialization failed: Invalid');
     });
 
     it('should stop serializing once unsubscribed', async () => {

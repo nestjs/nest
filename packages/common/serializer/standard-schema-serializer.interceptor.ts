@@ -43,7 +43,8 @@ interface WaitingValue<T> {
  * value off an array of all the waiting ones, so a stream that emits many
  * values at once (e.g. `from()` an array) took time quadratic in their
  * number, without the event loop running in between. Here they wait in a
- * linked list.
+ * linked list, and unlike with `concatMap()`, an error of the source waits
+ * for them too, or the client would lose what the handler emitted before it.
  *
  * As in the operators of rxjs, an error thrown while a notification is
  * delivered (e.g. by the `finalize()` of an outer interceptor, which runs
@@ -59,7 +60,7 @@ function concatMapAsync<T, R>(
       let head: WaitingValue<T> | undefined;
       let tail: WaitingValue<T> | undefined;
       let isProjecting = false;
-      let isSourceComplete = false;
+      let onDrained: (() => void) | undefined;
 
       const deliver = (notify: () => void) => {
         try {
@@ -75,8 +76,8 @@ function concatMapAsync<T, R>(
         }
         if (!head) {
           isProjecting = false;
-          if (isSourceComplete) {
-            deliver(() => subscriber.complete());
+          if (onDrained) {
+            deliver(onDrained);
           }
           return;
         }
@@ -93,6 +94,16 @@ function concatMapAsync<T, R>(
         );
       };
 
+      // An error of the source, like its completion, follows the values that
+      // wait. A value that fails to be projected still ends the stream at once.
+      const finish = (notify: () => void) => {
+        if (isProjecting) {
+          onDrained = notify;
+        } else {
+          deliver(notify);
+        }
+      };
+
       subscriber.add(
         source.subscribe({
           next: value => {
@@ -102,13 +113,8 @@ function concatMapAsync<T, R>(
               projectNext();
             }
           },
-          error: err => deliver(() => subscriber.error(err)),
-          complete: () => {
-            isSourceComplete = true;
-            if (!isProjecting) {
-              deliver(projectNext);
-            }
-          },
+          error: err => finish(() => subscriber.error(err)),
+          complete: () => finish(() => subscriber.complete()),
         }),
       );
     });
