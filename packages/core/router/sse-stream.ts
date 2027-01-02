@@ -18,10 +18,11 @@ function serializeSseLines(value: string, prefix: string): string {
 
 function toDataString(data: string | object): string {
   if (isObject(data)) {
-    return toDataString(JSON.stringify(data));
+    const serialized = JSON.stringify(data);
+    return isUndefined(serialized) ? '' : toDataString(serialized);
   }
 
-  return serializeSseLines(data, 'data: ');
+  return serializeSseLines(String(data), 'data: ');
 }
 
 function toCommentString(comment: string): string {

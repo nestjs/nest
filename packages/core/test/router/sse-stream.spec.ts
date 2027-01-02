@@ -247,6 +247,36 @@ data: hello
     expect(sink.content).toBe(['', 'id: 1', 'data: ', '', ''].join('\n'));
   });
 
+  it('omits data when object toJSON() returns undefined', async () => {
+    const sse = new SseStream();
+    const sink = new Sink();
+    sse.pipe(sink);
+
+    const error = await new Promise<Error | null | undefined>(resolve =>
+      sse.writeMessage({ data: { toJSON: () => undefined } }, resolve),
+    );
+    sse.end();
+    await written(sink);
+
+    expect(error).toBeUndefined();
+    expect(sink.content).toBe(['', 'id: 1', '', ''].join('\n'));
+  });
+
+  it('serializes primitive non-string data values', async () => {
+    const sse = new SseStream();
+    const sink = new Sink();
+    sse.pipe(sink);
+
+    sse.writeMessage({ data: 0 } as any, noop);
+    sse.writeMessage({ data: false } as any, noop);
+    sse.end();
+    await written(sink);
+
+    expect(sink.content).toBe(
+      ['', 'id: 1', 'data: 0', '', 'id: 2', 'data: false', '', ''].join('\n'),
+    );
+  });
+
   it('passes a message that cannot be formatted to the callback and keeps writing', async () => {
     const sse = new SseStream();
     const sink = new Sink();
