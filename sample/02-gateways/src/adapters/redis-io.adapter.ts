@@ -16,6 +16,11 @@ export class RedisIoAdapter extends IoAdapter {
     });
     const subClient = pubClient.duplicate();
 
+    // Without a listener, an error (e.g., Redis is not up yet) would be thrown
+    // instead of letting the clients reconnect
+    pubClient.on('error', err => this.logger.error(err));
+    subClient.on('error', err => this.logger.error(err));
+
     await Promise.all([pubClient.connect(), subClient.connect()]);
 
     this.adapterConstructor = createAdapter(pubClient, subClient);
