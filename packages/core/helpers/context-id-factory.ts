@@ -33,7 +33,7 @@ export interface ContextIdResolver {
 
 export interface ContextIdStrategy<T = any> {
   /**
-   * Allows to attach a parent context id to the existing child context id.
+   * Allows you to attach a parent context id to the existing child context id.
    * This lets you construct durable DI sub-trees that can be shared between contexts.
    * @param contextId auto-generated child context id
    * @param request request object
