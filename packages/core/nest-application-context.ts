@@ -20,7 +20,10 @@ import { AbstractInstanceResolver } from './injector/abstract-instance-resolver.
 import { ModuleCompiler } from './injector/compiler.js';
 import { NestContainer } from './injector/container.js';
 import { Injector } from './injector/injector.js';
-import { InstanceLinksHost } from './injector/instance-links-host.js';
+import {
+  getInstanceLinksHost,
+  InstanceLinksHost,
+} from './injector/instance-links-host.js';
 import { ContextId } from './injector/instance-wrapper.js';
 import { Module } from './injector/module.js';
 import type { Abstract, DynamicModule, Type } from '@nestjs/common';
@@ -62,7 +65,7 @@ export class NestApplicationContext<
 
   protected get instanceLinksHost() {
     if (!this._instanceLinksHost) {
-      this._instanceLinksHost = new InstanceLinksHost(this.container);
+      this._instanceLinksHost = getInstanceLinksHost(this.container);
     }
     return this._instanceLinksHost;
   }

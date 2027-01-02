@@ -15,6 +15,8 @@ import { DeterministicUuidRegistry } from '../../inspector/deterministic-uuid-re
 import { GraphInspector } from '../../inspector/graph-inspector';
 import { UuidFactory, UuidFactoryMode } from '../../inspector/uuid-factory.js';
 import { InstanceWrapper } from '../../injector/instance-wrapper';
+import { InstanceLinksHost } from '../../injector/instance-links-host.js';
+import { NestApplicationContext } from '../../nest-application-context.js';
 
 class ConcreteModuleRef extends ModuleRef {
   get<TInput = any, TResult = TInput>(
@@ -646,6 +648,39 @@ describe('ModuleRef', () => {
       );
       const instances = moduleRef.get(TOKEN, { each: true });
       expect(instances).toHaveLength(3);
+    });
+
+    it('should collect the instances once for every module reference and context', () => {
+      container.addProvider({ provide: 'TOKEN', useValue: 1 }, module.token);
+      const addLink = vi.spyOn(InstanceLinksHost.prototype as any, 'addLink');
+
+      expect(moduleRef.get('TOKEN')).toBe(1);
+      const linksCount = addLink.mock.calls.length;
+      expect(new ConcreteModuleRef(container).get('TOKEN')).toBe(1);
+      expect(new NestApplicationContext(container).get('TOKEN')).toBe(1);
+
+      expect(linksCount).toBeGreaterThan(0);
+      expect(addLink).toHaveBeenCalledTimes(linksCount);
+      addLink.mockRestore();
+    });
+
+    it('should find a provider registered after a lookup of another module reference', async () => {
+      const { moduleRef: otherModule } = (await container.addModule(
+        class OtherModule {},
+        [],
+      ))!;
+      container.addProvider({ provide: 'TOKEN', useValue: 1 }, module.token);
+      moduleRef.get('TOKEN');
+      container.addProvider(
+        { provide: 'TOKEN', useValue: 2 },
+        otherModule.token,
+      );
+
+      expect(
+        new NestApplicationContext(container, {}, otherModule).get('TOKEN', {
+          strict: true,
+        }),
+      ).toBe(2);
     });
   });
 
