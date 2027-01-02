@@ -122,28 +122,42 @@ export class InterceptorsContextCreator extends ContextCreator {
       return [] as unknown[] as T;
     }
     const globalInterceptors = this.config.getGlobalInterceptors() as T;
+    // Module-scoped interceptors run after the global ones and before any
+    // `@UseInterceptors()` metadata (see `ContextCreator#createContext`).
+    const moduleInterceptors = this.config.getModuleInterceptors(
+      this.moduleContext,
+    ) as T;
     if (contextId === STATIC_CONTEXT && !inquirerId) {
-      return globalInterceptors;
+      return globalInterceptors.concat(moduleInterceptors) as T;
     }
-    const scopedInterceptorWrappers =
-      this.config.getGlobalRequestInterceptors() as InstanceWrapper[];
-    const scopedInterceptors = iterate(scopedInterceptorWrappers)
-      .map(wrapper =>
-        wrapper.getInstanceByContextId(
-          this.getContextId(contextId, wrapper),
-          inquirerId,
-        ),
-      )
-      .filter(host => !!host)
-      .map(host => {
-        // A scoped instance only exists here, once per context
-        if (host.isConstructorCalled) {
-          assertEnhancer(host.instance, 'interceptor');
-        }
-        return host.instance;
-      })
-      .toArray();
+    const resolveScopedInterceptors = (wrappers: InstanceWrapper[]) =>
+      iterate(wrappers)
+        .map(wrapper =>
+          wrapper.getInstanceByContextId(
+            this.getContextId(contextId, wrapper),
+            inquirerId,
+          ),
+        )
+        .filter(host => !!host)
+        .map(host => {
+          // A scoped instance only exists here, once per context
+          if (host.isConstructorCalled) {
+            assertEnhancer(host.instance, 'interceptor');
+          }
+          return host.instance;
+        })
+        .toArray();
 
-    return globalInterceptors.concat(scopedInterceptors) as T;
+    // Global enhancers (static and request-scoped) run before the
+    // module-scoped ones, matching the order against `@UseInterceptors()`.
+    return globalInterceptors.concat(
+      resolveScopedInterceptors(
+        this.config.getGlobalRequestInterceptors(),
+      ) as T,
+      moduleInterceptors,
+      resolveScopedInterceptors(
+        this.config.getModuleRequestInterceptors(this.moduleContext),
+      ) as T,
+    ) as T;
   }
 }

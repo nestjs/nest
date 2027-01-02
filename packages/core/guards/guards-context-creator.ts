@@ -123,28 +123,38 @@ export class GuardsContextCreator extends ContextCreator {
       return [] as unknown[] as T;
     }
     const globalGuards = this.config.getGlobalGuards() as T;
+    // Module-scoped guards run after the global ones and before any
+    // `@UseGuards()` metadata (see `ContextCreator#createContext`).
+    const moduleGuards = this.config.getModuleGuards(this.moduleContext) as T;
     if (contextId === STATIC_CONTEXT && !inquirerId) {
-      return globalGuards;
+      return globalGuards.concat(moduleGuards) as T;
     }
-    const scopedGuardWrappers =
-      this.config.getGlobalRequestGuards() as InstanceWrapper[];
-    const scopedGuards = iterate(scopedGuardWrappers)
-      .map(wrapper =>
-        wrapper.getInstanceByContextId(
-          this.getContextId(contextId, wrapper),
-          inquirerId,
-        ),
-      )
-      .filter(host => !!host)
-      .map(host => {
-        // A scoped instance only exists here, once per context
-        if (host.isConstructorCalled) {
-          assertEnhancer(host.instance, 'guard');
-        }
-        return host.instance;
-      })
-      .toArray();
+    const resolveScopedGuards = (wrappers: InstanceWrapper[]) =>
+      iterate(wrappers)
+        .map(wrapper =>
+          wrapper.getInstanceByContextId(
+            this.getContextId(contextId, wrapper),
+            inquirerId,
+          ),
+        )
+        .filter(host => !!host)
+        .map(host => {
+          // A scoped instance only exists here, once per context
+          if (host.isConstructorCalled) {
+            assertEnhancer(host.instance, 'guard');
+          }
+          return host.instance;
+        })
+        .toArray();
 
-    return globalGuards.concat(scopedGuards) as T;
+    // Global enhancers (static and request-scoped) run before the
+    // module-scoped ones, matching the order against `@UseGuards()`.
+    return globalGuards.concat(
+      resolveScopedGuards(this.config.getGlobalRequestGuards()) as T,
+      moduleGuards,
+      resolveScopedGuards(
+        this.config.getModuleRequestGuards(this.moduleContext),
+      ) as T,
+    ) as T;
   }
 }

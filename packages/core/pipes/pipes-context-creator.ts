@@ -114,29 +114,39 @@ export class PipesContextCreator extends ContextCreator {
       return [] as unknown[] as T;
     }
     const globalPipes = this.config.getGlobalPipes() as T;
+    // Module-scoped pipes run after the global ones and before any
+    // `@UsePipes()` metadata (see `ContextCreator#createContext`).
+    const modulePipes = this.config.getModulePipes(this.moduleContext) as T;
     if (contextId === STATIC_CONTEXT && !inquirerId) {
-      return globalPipes;
+      return globalPipes.concat(modulePipes) as T;
     }
-    const scopedPipeWrappers =
-      this.config.getGlobalRequestPipes() as InstanceWrapper[];
-    const scopedPipes = iterate(scopedPipeWrappers)
-      .map(wrapper =>
-        wrapper.getInstanceByContextId(
-          this.getContextId(contextId, wrapper),
-          inquirerId,
-        ),
-      )
-      .filter(host => !!host)
-      .map(host => {
-        // A scoped instance only exists here, once per context
-        if (host.isConstructorCalled) {
-          assertEnhancer(host.instance, 'pipe');
-        }
-        return host.instance;
-      })
-      .toArray();
+    const resolveScopedPipes = (wrappers: InstanceWrapper[]) =>
+      iterate(wrappers)
+        .map(wrapper =>
+          wrapper.getInstanceByContextId(
+            this.getContextId(contextId, wrapper),
+            inquirerId,
+          ),
+        )
+        .filter(host => !!host)
+        .map(host => {
+          // A scoped instance only exists here, once per context
+          if (host.isConstructorCalled) {
+            assertEnhancer(host.instance, 'pipe');
+          }
+          return host.instance;
+        })
+        .toArray();
 
-    return globalPipes.concat(scopedPipes) as T;
+    // Global enhancers (static and request-scoped) run before the
+    // module-scoped ones, matching the order against `@UsePipes()`.
+    return globalPipes.concat(
+      resolveScopedPipes(this.config.getGlobalRequestPipes()) as T,
+      modulePipes,
+      resolveScopedPipes(
+        this.config.getModuleRequestPipes(this.moduleContext),
+      ) as T,
+    ) as T;
   }
 
   public setModuleContext(context: string) {
