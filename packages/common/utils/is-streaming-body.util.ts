@@ -32,7 +32,7 @@ function isByteStream(value: unknown): boolean {
  * Whether the transport sends this value, which the router would stream, as
  * one object (e.g. a page of results that can also be iterated). Microservices
  * and gateways do so with all but streams of bytes. GraphQL also iterates what
- * a subscription returns, and iterators such as generators.
+ * a subscription returns and, since graphql 17, the value of a list field.
  */
 export function isSentWhole(
   context: ExecutionContext,
@@ -47,7 +47,7 @@ export function isSentWhole(
     const info = context.getArgByIndex?.(3);
     return (
       info?.operation?.operation !== 'subscription' &&
-      !isFunction((value as Record<string, unknown>).next)
+      !String(info?.returnType).startsWith('[')
     );
   }
   return contextType === 'rpc' || contextType === 'ws';

@@ -325,23 +325,21 @@ describe('ClassSerializerInterceptor', () => {
         },
       );
 
-      it.each<[string, string, () => unknown]>([
-        ['a generator', 'query', () => (async function* () {})()],
-        [
-          'an iterable without next()',
-          'subscription',
-          () => ({ async *[Symbol.asyncIterator]() {} }),
-        ],
+      it.each([
+        ['a subscription', 'subscription', 'User'],
+        ['a list field', 'query', '[User!]!'],
       ])(
-        'should leave %s of a GraphQL %s alone',
-        async (_, operation, create) => {
+        'should leave an iterable alone for %s of GraphQL',
+        async (_, operation, returnType) => {
           const context = {
             ...mockExecutionContext,
             getType: () => 'graphql',
             getArgByIndex: (index: number) =>
-              [undefined, {}, {}, { operation: { operation } }][index],
+              [undefined, {}, {}, { operation: { operation }, returnType }][
+                index
+              ],
           } as ExecutionContext;
-          const response = create();
+          const response = { async *[Symbol.asyncIterator]() {} };
           const next: CallHandler = { handle: () => of(response) };
 
           const result = await firstValueFrom(
