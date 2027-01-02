@@ -523,6 +523,23 @@ describe('ServerTCP', () => {
       });
     });
   });
+  describe('no delay', () => {
+    it.each([
+      ['TCP', {}],
+      ['TLS', { tlsOptions: {} }],
+    ])(
+      'should send replies over %s without waiting for earlier ones to be acknowledged',
+      (_, options) => {
+        const netServer = new ServerTCP(options).unwrap<any>();
+        expect(netServer.noDelay).toBe(true);
+      },
+    );
+    it('should let "tlsOptions" turn it off', () => {
+      const tlsServer = new ServerTCP({ tlsOptions: { noDelay: false } });
+      expect(tlsServer.unwrap<any>().noDelay).toBe(false);
+    });
+  });
+
   describe('trackOpenSocket', () => {
     it('should keep a reference to an accepted socket', () => {
       const socket = { on: vi.fn(), destroy: vi.fn() };

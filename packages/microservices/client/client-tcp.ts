@@ -166,6 +166,10 @@ export class ClientTCP extends ClientProxy<TcpEvents, TcpStatus> {
     } else {
       socket = new net.Socket();
     }
+    // With Nagle's algorithm, a request sent while the server has yet to
+    // acknowledge an earlier one waits for that acknowledgment, which a peer
+    // with nothing to send may delay for 40ms and more
+    socket.setNoDelay(true);
     // Pass the framing options only if socketClass is JsonSocket
     // For custom socket classes, users should handle them in their own implementation
     if (this.socketClass === JsonSocket) {
