@@ -17,6 +17,11 @@
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
+    "./adapters": "./adapters/index.js",
+    "./interfaces": "./interfaces/index.js",
+    "./multer": "./multer/index.js",
+    "./multer/interceptors": "./multer/interceptors/index.js",
+    "./multer/interfaces": "./multer/interfaces/index.js",
     "./*.js": "./*.js",
     "./*": "./*.js"
   },

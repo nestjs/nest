@@ -15,6 +15,10 @@
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
+    "./adapters": "./adapters/index.js",
+    "./decorators": "./decorators/index.js",
+    "./interfaces": "./interfaces/index.js",
+    "./interfaces/external": "./interfaces/external/index.js",
     "./multipart": "./multipart/index.js",
     "./*.js": "./*.js",
     "./*": "./*.js"

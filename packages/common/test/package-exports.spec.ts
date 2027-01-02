@@ -1,5 +1,6 @@
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -54,19 +55,45 @@ describe('package.json "exports" map', () => {
     },
   );
 
-  it('should allow resolving the "@nestjs/common/interfaces" directory', () => {
-    const interfacesDir = join(
-      sandboxDir,
-      'node_modules',
-      '@nestjs',
-      'common',
-      'interfaces',
-    );
-    mkdirSync(interfacesDir);
-    writeFileSync(join(interfacesDir, 'index.js'), '');
+  it.each([
+    'common/decorators',
+    'common/enums',
+    'common/exceptions',
+    'common/interfaces',
+    'common/pipes',
+    'common/services',
+    'core/helpers/interfaces',
+    'core/injector/internal-core-module',
+    'core/router',
+    'microservices/enums',
+    'microservices/interfaces',
+    'platform-express/multer',
+    'platform-fastify/multipart',
+    'websockets/interfaces',
+  ])('should allow resolving the "@nestjs/%s" directory', path => {
+    const directory = join(sandboxDir, 'node_modules', '@nestjs', path);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'index.js'), '');
 
-    expect(sandboxRequire.resolve('@nestjs/common/interfaces')).toBe(
-      join(interfacesDir, 'index.js'),
+    expect(sandboxRequire.resolve(`@nestjs/${path}`)).toBe(
+      join(directory, 'index.js'),
     );
   });
+
+  it.each(packageNames)(
+    'should only list existing directories of "@nestjs/%s"',
+    name => {
+      const exportsMap = sandboxRequire(`@nestjs/${name}/package.json`).exports;
+      const directories = Object.keys(exportsMap).filter(path =>
+        exportsMap[path].endsWith('/index.js'),
+      );
+
+      for (const path of directories.filter(path => path !== '.')) {
+        expect(exportsMap[path]).toBe(`${path}/index.js`);
+        expect(existsSync(join(packagesDir, name, path, 'index.ts'))).toBe(
+          true,
+        );
+      }
+    },
+  );
 });
