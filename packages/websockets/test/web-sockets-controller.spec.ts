@@ -1,3 +1,4 @@
+import { EventEmitter } from 'events';
 import { Scope } from '@nestjs/common';
 import { REQUEST } from '@nestjs/core';
 import { STATIC_CONTEXT } from '@nestjs/core/injector/constants.js';
@@ -396,8 +397,30 @@ describe('WebSocketsController', () => {
       expect(subscribeInitEvent).toHaveBeenCalledWith(gateway, server.init);
     });
     it('should bind connection handler to server', () => {
+      const connectionHandler = vi.fn();
+      getConnectionHandler.mockReturnValue(connectionHandler);
       instance.subscribeEvents({ instance: gateway } as any, handlers, server);
-      expect(onSpy).toHaveBeenCalledWith('connection', 'connection-handler');
+      expect(onSpy).toHaveBeenCalledWith('connection', expect.any(Function));
+
+      const [, listener] = onSpy.mock.calls[0];
+      listener('client', 'request');
+      expect(connectionHandler).toHaveBeenCalledWith('client', 'request');
+    });
+    it('should bind the connection handlers of the gateways on a server once', () => {
+      const calls: string[] = [];
+      for (const name of ['first', 'second']) {
+        getConnectionHandler.mockReturnValue(() => calls.push(name));
+        instance.subscribeEvents(
+          { instance: gateway } as any,
+          handlers,
+          server,
+        );
+      }
+      expect(onSpy).toHaveBeenCalledOnce();
+
+      const [, listener] = onSpy.mock.calls[0];
+      listener('client');
+      expect(calls).toEqual(['first', 'second']);
     });
     it('should call "getConnectionHandler" with expected arguments', () => {
       instance.subscribeEvents({ instance: gateway } as any, handlers, server);
@@ -2020,6 +2043,29 @@ describe('WebSocketsController', () => {
     });
     it('should call "on" method of client object with expected arguments', () => {
       expect(onSpy).toHaveBeenCalled();
+    });
+    it('should listen once for the disconnect of a client gateways share', () => {
+      const disconnect = new Subject<any>();
+      const disconnected = vi.fn();
+      disconnect.subscribe(disconnected);
+      const sharedClient = new EventEmitter();
+
+      for (let i = 0; i < 2; i++) {
+        instance.getConnectionHandler(
+          instance,
+          gateway,
+          handlers,
+          disconnect,
+          connection,
+        )(sharedClient);
+      }
+      expect(sharedClient.listenerCount('disconnect')).toBe(1);
+
+      sharedClient.emit('disconnect', 'transport close');
+      expect(disconnected).toHaveBeenCalledExactlyOnceWith({
+        client: sharedClient,
+        reason: 'transport close',
+      });
     });
     it('should close a client instead of handling it until clients are accepted', () => {
       const closeClientSpy = vi

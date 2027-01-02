@@ -65,6 +65,18 @@ export class WebSocketsController {
     InstanceWrapper<NestGateway>,
     WeakMap<object, Promise<void>>
   >();
+  // The gateways that share a server handle its clients one after another,
+  // from a single "connection" listener
+  private readonly connectionHandlers = new WeakMap<
+    ServerAndEventStreamsHost,
+    ((...args: unknown[]) => void)[]
+  >();
+  // They share the stream of disconnections too, so the first of them listens
+  // for the disconnect of a client for all of them
+  private readonly trackedClients = new WeakMap<
+    Subject<any>,
+    WeakSet<object>
+  >();
 
   constructor(
     private readonly socketServerProvider: SocketServerProvider,
@@ -269,7 +281,16 @@ export class WebSocketsController {
       disconnect,
       connection,
     );
-    adapter.bindClientConnect(server, handler);
+    const connectionHandlers = this.connectionHandlers.get(observableServer);
+    if (connectionHandlers) {
+      connectionHandlers.push(handler);
+    } else {
+      const handlers = [handler];
+      this.connectionHandlers.set(observableServer, handlers);
+      adapter.bindClientConnect(server, (...args: unknown[]) =>
+        handlers.forEach(handleConnection => handleConnection(...args)),
+      );
+    }
     this.printSubscriptionLogs(instance, subscribersMap);
   }
 
@@ -299,6 +320,7 @@ export class WebSocketsController {
       let heldDisconnect: { reason?: string } | undefined;
       const disconnectHook = adapter.bindClientDisconnect;
       disconnectHook &&
+        this.trackClient(disconnect, client) &&
         disconnectHook.call(adapter, client, (reason?: string) => {
           if (isConnecting) {
             heldDisconnect = { reason };
@@ -316,6 +338,25 @@ export class WebSocketsController {
           disconnect.next({ client, reason: heldDisconnect.reason });
       }
     };
+  }
+
+  /**
+   * Returns false when the disconnect of the client is listened for already.
+   */
+  private trackClient(disconnect: Subject<any>, client: unknown): boolean {
+    if (!disconnect || !canBeHeldWeakly(client)) {
+      return true;
+    }
+    let clients = this.trackedClients.get(disconnect);
+    if (!clients) {
+      clients = new WeakSet();
+      this.trackedClients.set(disconnect, clients);
+    }
+    if (clients.has(client)) {
+      return false;
+    }
+    clients.add(client);
+    return true;
   }
 
   public subscribeInitEvent(instance: NestGateway, event: Subject<any>) {
