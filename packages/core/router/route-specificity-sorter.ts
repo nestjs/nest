@@ -41,13 +41,21 @@ export class RouteSpecificitySorter {
    * declaration order.
    */
   public static sort(routes: ResolvedRoute[]): ResolvedRoute[] {
-    const decoratedRoutes = routes.map((route, declarationIndex) => ({
-      route,
-      declarationIndex,
-      segments: RouteConflictDetector.tokenizePath(route.path),
-    }));
+    const decoratedRoutes = routes.map((route, declarationIndex) => {
+      const segments = RouteConflictDetector.tokenizePath(route.path);
+      const exact = segments.every(
+        segment => segment.kind === 'literal' && !segment.optional,
+      );
+      return { route, declarationIndex, segments, exact };
+    });
 
     decoratedRoutes.sort((leftEntry, rightEntry) => {
+      // Put exact paths before patterns that can also match them. Between
+      // patterns, an optional literal still beats a parameter, as in
+      // /cats{/new/form} and /cats/new/:id.
+      if (leftEntry.exact !== rightEntry.exact) {
+        return leftEntry.exact ? -1 : 1;
+      }
       const specificityDelta = RouteSpecificitySorter.comparePathSpecificity(
         leftEntry.segments,
         rightEntry.segments,

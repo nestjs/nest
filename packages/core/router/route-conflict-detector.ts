@@ -30,6 +30,7 @@ export interface PathSegment {
   kind: SegmentKind;
   value: string;
   requiredTextLength?: number;
+  optional?: boolean;
 }
 
 /**
@@ -527,6 +528,7 @@ export class RouteConflictDetector {
       return {
         kind: 'literal',
         value: tokens.map(token => token.value).join(''),
+        optional: parts.some(part => part.optional) || undefined,
       };
     }
     // An optional suffix does not narrow a param down: `:id{.:format}`
