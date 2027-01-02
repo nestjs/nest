@@ -133,7 +133,7 @@
     "mqtt": "5.18.1",
     "multer": "2.5.0",
     "mysql2": "3.27.0",
-    "oxlint": "1.97.0",
+    "oxlint": "1.99.0",
     "prettier": "^3.7.4",
     "redis": "6.4.0",
     "socket.io-client": "4.8.4",
