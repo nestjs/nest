@@ -5,9 +5,11 @@ import { NestContainer } from '@nestjs/core/injector/container';
 import { Module } from '@nestjs/core/injector/module';
 import { NestApplicationContext } from '@nestjs/core';
 import { NoopGraphInspector } from '@nestjs/core/inspector/noop-graph-inspector';
+import * as internal from '@nestjs/common/internal';
 import { tryLoadPackage } from '@nestjs/common/internal';
 import { Test } from '../test.js';
 import { TestingModule as TM } from '../testing-module.js';
+import * as requirePackageUtil from '../utils/require-package.util.js';
 
 class MockNestMicroservice {
   constructor(
@@ -47,6 +49,60 @@ describe('TestingModule', () => {
         new ApplicationConfig(),
       );
       expect(module).toBeInstanceOf(NestApplicationContext);
+    });
+  });
+
+  describe('optional packages', () => {
+    const compile = () => Test.createTestingModule({}).compile();
+
+    it('should be preloaded when require() returns other modules than import', async () => {
+      vi.spyOn(requirePackageUtil, 'canRequireImportedModules').mockReturnValue(
+        false,
+      );
+      const tryLoad = vi
+        .spyOn(internal, 'tryLoadPackage')
+        .mockResolvedValue(null);
+
+      await compile();
+
+      expect(tryLoad.mock.calls.map(([name]) => name)).toEqual([
+        '@nestjs/platform-express',
+        '@nestjs/microservices',
+      ]);
+    });
+
+    it('should only be loaded once an application needs them', async () => {
+      class MockExpressAdapter {
+        patch() {}
+        initHttpServer() {}
+        getHttpServer() {}
+      }
+      vi.spyOn(requirePackageUtil, 'canRequireImportedModules').mockReturnValue(
+        true,
+      );
+      const tryLoad = vi.spyOn(internal, 'tryLoadPackage');
+      const requirePackage = vi
+        .spyOn(requirePackageUtil, 'requirePackage')
+        .mockImplementation(name =>
+          name === '@nestjs/platform-express'
+            ? { ExpressAdapter: MockExpressAdapter }
+            : { NestMicroservice: MockNestMicroservice },
+        );
+      vi.spyOn(internal, 'loadPackageSync').mockImplementation(
+        (_name, _context, loaderFn) => loaderFn!(),
+      );
+
+      const module = await compile();
+      expect(tryLoad).not.toHaveBeenCalled();
+      expect(requirePackage).not.toHaveBeenCalled();
+
+      const app = module.createNestApplication();
+      expect(app.getHttpAdapter()).toBeInstanceOf(MockExpressAdapter);
+      expect(requirePackage.mock.calls).toEqual([['@nestjs/platform-express']]);
+
+      expect(module.createNestMicroservice({})).toBeInstanceOf(
+        MockNestMicroservice,
+      );
     });
   });
 

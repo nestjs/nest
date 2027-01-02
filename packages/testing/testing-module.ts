@@ -16,7 +16,7 @@ import {
   type NestMicroserviceOptions,
   type NestApplicationContextOptions,
   tryLoadPackage,
-  loadPackageCached,
+  loadPackageSync,
   isFunction,
   isNil,
 } from '@nestjs/common/internal';
@@ -26,6 +26,10 @@ import type {
   GraphInspector,
 } from '@nestjs/core';
 import type { Module } from '@nestjs/core/internal';
+import {
+  canRequireImportedModules,
+  requirePackage,
+} from './utils/require-package.util.js';
 
 type ApplicationFromAdapter<TAdapter extends AbstractHttpAdapter> =
   TAdapter extends AbstractHttpAdapter<any, any, any, infer TApplication>
@@ -55,8 +59,15 @@ export class TestingModule extends NestApplicationContext {
    * Pre-load optional packages so that createNestApplication,
    * createNestMicroservice and createHttpAdapter can stay synchronous.
    * Called from TestingModuleBuilder.compile().
+   *
+   * Only where these methods cannot load the packages themselves: most unit
+   * tests never call them, and loading Express and the microservices takes far
+   * longer than the rest of compile(), in every test file.
    */
   private async preloadLazyPackages(): Promise<void> {
+    if (canRequireImportedModules()) {
+      return;
+    }
     await tryLoadPackage(
       '@nestjs/platform-express',
       () => import('@nestjs/platform-express'),
@@ -129,9 +140,10 @@ export class TestingModule extends NestApplicationContext {
   public createNestMicroservice<T extends object>(
     options: NestMicroserviceOptions & T,
   ): INestMicroservice {
-    const { NestMicroservice } = loadPackageCached(
+    const { NestMicroservice } = loadPackageSync(
       '@nestjs/microservices',
       'TestingModule',
+      () => requirePackage('@nestjs/microservices'),
     );
     this.applyLogger(options);
     return new NestMicroservice(
@@ -158,9 +170,10 @@ export class TestingModule extends NestApplicationContext {
   }
 
   private createHttpAdapter<T = any>(httpServer?: T): AbstractHttpAdapter {
-    const { ExpressAdapter } = loadPackageCached(
+    const { ExpressAdapter } = loadPackageSync(
       '@nestjs/platform-express',
       'TestingModule',
+      () => requirePackage('@nestjs/platform-express'),
     );
     return new ExpressAdapter(httpServer);
   }
