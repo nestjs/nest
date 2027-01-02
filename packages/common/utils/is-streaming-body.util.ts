@@ -1,3 +1,4 @@
+import type { ExecutionContext } from '../interfaces/index.js';
 import { isFunction, isObject } from './shared.utils.js';
 
 /**
@@ -18,11 +19,36 @@ export function isStreamingBody(value: unknown): boolean {
  * web `Response` or `ReadableStream`, or a Node stream), rather than an object
  * that can also be iterated (e.g. a page of results).
  */
-export function isByteStream(value: unknown): boolean {
+function isByteStream(value: unknown): boolean {
   return (
     isStreamingBody(value) &&
     (Object.prototype.toString.call(value) === '[object Response]' ||
       isFunction((value as Record<string, unknown>).getReader) ||
       isFunction((value as Record<string, unknown>).pipe))
   );
+}
+
+/**
+ * Whether the transport sends this value, which the router would stream, as
+ * one object (e.g. a page of results that can also be iterated). Microservices
+ * and gateways do so with all but streams of bytes. GraphQL also iterates what
+ * a subscription returns, and iterators such as generators.
+ */
+export function isSentWhole(
+  context: ExecutionContext,
+  value: unknown,
+): boolean {
+  if (!isStreamingBody(value) || isByteStream(value)) {
+    return false;
+  }
+  const contextType = context.getType?.<string>();
+  if (contextType === 'graphql') {
+    // The fourth argument of a resolver is its "GraphQLResolveInfo"
+    const info = context.getArgByIndex?.(3);
+    return (
+      info?.operation?.operation !== 'subscription' &&
+      !isFunction((value as Record<string, unknown>).next)
+    );
+  }
+  return contextType === 'rpc' || contextType === 'ws';
 }

@@ -301,7 +301,7 @@ describe('ClassSerializerInterceptor', () => {
         expect(result).toBe(stream);
       });
 
-      it.each(['rpc', 'ws'])(
+      it.each(['rpc', 'ws', 'graphql'])(
         'should serialize an object that can also be iterated for %s',
         async type => {
           class UserPage {
@@ -322,6 +322,33 @@ describe('ClassSerializerInterceptor', () => {
           );
 
           expect(result).toEqual({ users: [{ id: 1 }, { id: 2 }] });
+        },
+      );
+
+      it.each<[string, string, () => unknown]>([
+        ['a generator', 'query', () => (async function* () {})()],
+        [
+          'an iterable without next()',
+          'subscription',
+          () => ({ async *[Symbol.asyncIterator]() {} }),
+        ],
+      ])(
+        'should leave %s of a GraphQL %s alone',
+        async (_, operation, create) => {
+          const context = {
+            ...mockExecutionContext,
+            getType: () => 'graphql',
+            getArgByIndex: (index: number) =>
+              [undefined, {}, {}, { operation: { operation } }][index],
+          } as ExecutionContext;
+          const response = create();
+          const next: CallHandler = { handle: () => of(response) };
+
+          const result = await firstValueFrom(
+            await interceptor.intercept(context, next),
+          );
+
+          expect(result).toBe(response);
         },
       );
 

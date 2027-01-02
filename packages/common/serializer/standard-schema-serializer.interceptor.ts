@@ -12,7 +12,7 @@ import {
   OMITTED_ERRORS_MESSAGE,
 } from '../pipes/validation-errors.constants.js';
 import {
-  isByteStream,
+  isSentWhole,
   isStreamingBody,
 } from '../utils/is-streaming-body.util.js';
 import {
@@ -183,12 +183,10 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
 
     // The router sends each object a stream yields as a line of JSON, so these
     // are serialized as the stream yields them. Other transports leave what a
-    // stream yields to whatever consumes it (e.g. a GraphQL subscription).
-    // Microservices and gateways send the value whole, as JSON, so an object
-    // that can also be iterated (e.g. a page of results) is serialized there.
-    const contextType = context.getType?.();
-    const isHttp = contextType === 'http';
-    const isMessage = contextType === 'rpc' || contextType === 'ws';
+    // stream yields to whatever consumes it (e.g. a GraphQL subscription), but
+    // send an object that can also be iterated (e.g. a page of results) whole,
+    // so it is serialized there.
+    const isHttp = context.getType?.() === 'http';
     return next
       .handle()
       .pipe(
@@ -202,10 +200,7 @@ export class StandardSchemaSerializerInterceptor implements NestInterceptor {
                     validateOptions,
                   ),
                 )
-              : schema &&
-                  isMessage &&
-                  isStreamingBody(res) &&
-                  !isByteStream(res)
+              : schema && isSentWhole(context, res)
                 ? this.transformToPlain(res, schema, validateOptions)
                 : this.serialize(res, schema, validateOptions),
         ),
