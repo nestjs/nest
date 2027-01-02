@@ -15,6 +15,7 @@ import express from 'express';
 import type { Server } from 'http';
 import * as http from 'http';
 import * as https from 'https';
+import { isAnyArrayBuffer } from 'util/types';
 import { pathToRegexp } from 'path-to-regexp';
 import { Duplex, Readable, Transform, Writable } from 'stream';
 import { types } from 'util';
@@ -270,6 +271,20 @@ export class ExpressAdapter extends AbstractHttpAdapter<
       return this.toWritableChunks(stream)
         .pipe<Writable>(response)
         .on('error', (err: Error) => body.errorLogger(err));
+    }
+    if (isAnyArrayBuffer(body)) {
+      // Not a view, so express would serialize it to `{}` and lose its bytes
+      body = Buffer.from(body);
+    }
+    if (ArrayBuffer.isView(body)) {
+      // Binary payloads (Buffer, Uint8Array, ...) are objects, so `response.json()`
+      // would run them through `JSON.stringify` and serve a Buffer as
+      // `{"type":"Buffer","data":[...]}` with an `application/json` content type.
+      // Express copies other views element by element, which empties a `DataView`
+      // and truncates a `Uint16Array`, so it gets a Buffer over the same bytes.
+      return response.send(
+        Buffer.from(body.buffer, body.byteOffset, body.byteLength),
+      );
     }
     // response.json() serializes the enumerable properties of an Error, e.g.
     // the request config of an HTTP client error.
