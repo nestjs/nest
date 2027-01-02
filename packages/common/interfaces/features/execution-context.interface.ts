@@ -8,7 +8,9 @@ import { ArgumentsHost } from './arguments-host.interface.js';
  *
  * @publicApi
  */
-export interface ExecutionContext extends ArgumentsHost {
+export interface ExecutionContext<
+  TAdapter = never,
+> extends ArgumentsHost<TAdapter> {
   /**
    * Returns the *type* of the controller class which the current handler belongs to.
    */

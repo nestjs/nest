@@ -6,7 +6,9 @@ import type {
   WsArgumentsHost,
 } from '@nestjs/common/internal';
 
-export class ExecutionContextHost implements ExecutionContext {
+export class ExecutionContextHost<
+  TAdapter = never,
+> implements ExecutionContext<TAdapter> {
   private contextType = 'http';
 
   constructor(
@@ -46,7 +48,7 @@ export class ExecutionContextHost implements ExecutionContext {
     });
   }
 
-  switchToHttp(): HttpArgumentsHost {
+  switchToHttp(): HttpArgumentsHost<TAdapter> {
     return Object.assign(this, {
       getRequest: () => this.getArgByIndex(0),
       getResponse: () => this.getArgByIndex(1),
