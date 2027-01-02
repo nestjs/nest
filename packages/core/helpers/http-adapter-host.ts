@@ -44,7 +44,7 @@ export class HttpAdapterHost<
   }
 
   /**
-   * Observable that allows to subscribe to the `listen` event.
+   * Observable that allows you to subscribe to the `listen` event.
    * This event is emitted when the HTTP application is listening for incoming requests.
    */
   get listen$(): Observable<void> {
@@ -52,7 +52,7 @@ export class HttpAdapterHost<
   }
 
   /**
-   * Observable that allows to subscribe to the `init` event.
+   * Observable that allows you to subscribe to the `init` event.
    * This event is emitted when the HTTP application is initialized.
    */
   get init$(): Observable<void> {
