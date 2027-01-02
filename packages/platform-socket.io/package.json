@@ -17,6 +17,7 @@
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
+    "./adapters": "./adapters/index.js",
     "./*.js": "./*.js",
     "./*": "./*.js"
   },
