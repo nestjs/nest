@@ -214,21 +214,58 @@ describe('StandardSchemaSerializerInterceptor', () => {
         value: { users: value.users.map(({ id }: any) => ({ id })) },
       }));
 
-      it.each(['rpc', 'ws'])('should serialize it for %s', async type => {
-        interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
-          schema,
-        });
-        (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
-          of(new UserPage()),
-        );
-        const context = { ...mockExecutionContext, getType: () => type };
+      it.each(['rpc', 'ws', 'graphql'])(
+        'should serialize it for %s',
+        async type => {
+          interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+            schema,
+          });
+          (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+            of(new UserPage()),
+          );
+          const context = { ...mockExecutionContext, getType: () => type };
 
-        expect(
-          await lastValueFrom(
-            interceptor.intercept(context as ExecutionContext, mockCallHandler),
-          ),
-        ).toEqual({ users: [{ id: 1 }] });
-      });
+          expect(
+            await lastValueFrom(
+              interceptor.intercept(
+                context as ExecutionContext,
+                mockCallHandler,
+              ),
+            ),
+          ).toEqual({ users: [{ id: 1 }] });
+        },
+      );
+
+      it.each([
+        ['a subscription', 'subscription', 'UserPage'],
+        ['a list field', 'query', '[User!]!'],
+      ])(
+        'should leave it alone for %s of GraphQL',
+        async (_, operation, returnType) => {
+          interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {
+            schema,
+          });
+          const events = new UserPage();
+          (mockCallHandler.handle as ReturnType<typeof vi.fn>).mockReturnValue(
+            of(events),
+          );
+          const info = { operation: { operation }, returnType };
+          const context = {
+            ...mockExecutionContext,
+            getType: () => 'graphql',
+            getArgByIndex: (index: number) => [undefined, {}, {}, info][index],
+          };
+
+          expect(
+            await lastValueFrom(
+              interceptor.intercept(
+                context as ExecutionContext,
+                mockCallHandler,
+              ),
+            ),
+          ).toBe(events);
+        },
+      );
 
       it('should leave a byte stream alone for rpc', async () => {
         interceptor = new StandardSchemaSerializerInterceptor(mockReflector, {

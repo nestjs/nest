@@ -11,7 +11,7 @@ import {
 } from '../interfaces/index.js';
 import { loadPackage } from '../utils/load-package.util.js';
 import {
-  isByteStream,
+  isSentWhole,
   isStreamingBody,
 } from '../utils/is-streaming-body.util.js';
 import {
@@ -89,12 +89,10 @@ export class ClassSerializerInterceptor implements NestInterceptor {
     };
     // The router sends each object a stream yields as a line of JSON, so these
     // are serialized as the stream yields them. Other transports leave what a
-    // stream yields to whatever consumes it (e.g. a GraphQL subscription).
-    // Microservices and gateways send the value whole, as JSON, so an object
-    // that can also be iterated (e.g. a page of results) is serialized there.
-    const contextType = context.getType?.();
-    const isHttp = contextType === 'http';
-    const isMessage = contextType === 'rpc' || contextType === 'ws';
+    // stream yields to whatever consumes it (e.g. a GraphQL subscription), but
+    // send an object that can also be iterated (e.g. a page of results) whole,
+    // so it is serialized there.
+    const isHttp = context.getType?.() === 'http';
     return next
       .handle()
       .pipe(
@@ -103,7 +101,7 @@ export class ClassSerializerInterceptor implements NestInterceptor {
             ? mapStreamingBody(res, chunk =>
                 this.serialize(chunk as PlainLiteralObject, options),
               )
-            : isMessage && isStreamingBody(res) && !isByteStream(res)
+            : isSentWhole(context, res)
               ? this.transformToPlain(res, options)
               : this.serialize(res, options),
         ),
