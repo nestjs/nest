@@ -561,7 +561,7 @@ function checkJsonFieldSize(part: MultipartPart, budget: FieldBudget) {
   try {
     size = Buffer.byteLength(JSON.stringify(part.value) ?? '');
   } catch {
-    // Nested deeper than the call stack allows to serialize
+    // Nested deeper than the call stack allows serializing
     throw new MultipartError('LIMIT_JSON_FIELDS_SIZE', part.fieldname);
   }
   budget.jsonFieldsSize -= size;
