@@ -1790,13 +1790,15 @@ describe('NodeAdapter', () => {
       });
 
       it('should send res.sendFile() without the header', async () => {
-        const path = join(import.meta.dirname, 'node-adapter.spec.ts');
-        const port = await serve(res => res.sendFile(path));
+        // Keep the checkout path out of send's dotfile check.
+        const root = import.meta.dirname;
+        const name = 'node-adapter.spec.ts';
+        const port = await serve(res => res.sendFile(name, { root }));
 
         const res = await request(port);
 
         expect(res.status).toBe(200);
-        expect(res.body.equals(readFileSync(path))).toBe(true);
+        expect(res.body.equals(readFileSync(join(root, name)))).toBe(true);
         expect(res.headers.trailer).toBeUndefined();
       });
 
