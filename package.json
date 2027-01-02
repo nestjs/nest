@@ -108,7 +108,7 @@
     "@vitest/coverage-istanbul": "5.1.2",
     "@vitest/coverage-v8": "5.1.2",
     "amqp-connection-manager": "5.0.1",
-    "amqplib": "2.4.4",
+    "amqplib": "2.4.6",
     "body-parser": "2.4.0",
     "conventional-changelog": "8.1.3",
     "delete-empty": "3.0.0",
